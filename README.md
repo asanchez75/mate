@@ -10,7 +10,7 @@ Chat with an AI that edits the buffer in the other window, from an Eshell-style 
 
 You can also ask for things beyond text edits, such as "rename this file to notes.txt", "save the file", or, in a Dired buffer, "copy b.txt into archive". The AI names a real Emacs command; Emacs checks it, shows you exactly what it will run, and asks `y/n`. See "Commands" below.
 
-`Up`/`Down` (also `M-p`/`M-n`) browse your earlier requests; your unsent text comes back at the end. If text is highlighted in the canvas (a normal region, or an Evil visual selection) it is sent along, so you can say "make the selection uppercase" or "translate this". An Evil selection is sent exactly as highlighted, also after you click into the harness with the mouse; a plain Emacs region is dropped by such a click (Emacs deactivates it), so switch with `C-x o` instead.  `C-c C-c` cancels the current turn. Kill the harness buffer to stop the agent. `C-/` in the canvas undoes a whole AI reply in one step. Nothing is saved for you.
+Everything after the prompt is sent, so a pasted request of several lines goes whole; `RET` on an empty prompt says "Nothing to send". `Up`/`Down` (also `M-p`/`M-n`) browse your earlier requests; your unsent text comes back at the end. If text is highlighted in the canvas (a normal region, or an Evil visual selection) it is sent along, so you can say "make the selection uppercase" or "translate this". An Evil selection is sent exactly as highlighted, also after you click into the harness with the mouse; a plain Emacs region is dropped by such a click (Emacs deactivates it), so switch with `C-x o` instead.  `C-c C-c` cancels the current turn. Kill the harness buffer to stop the agent. `C-/` in the canvas undoes a whole AI reply in one step. Nothing is saved for you.
 
 ## Install (from a checkout)
 
@@ -24,9 +24,9 @@ You also need the agent: `npm install -g @agentclientprotocol/claude-agent-acp`.
 
 ## How it works
 
-- Each request sends the canvas text plus your sentence to the agent. Its own tools are switched off, so it cannot touch files.
+- Each request sends the canvas text plus your sentence to the agent (and, with a workspace, a map of the folder; see "Workspace"). Its own tools are switched off and MCP tools are hidden, so it cannot touch files.
 - Markdown tables in the AI's answer are shown with aligned columns, fitted to the harness width when the reply arrives (long cells wrap inside their column); backticks and `**` inside tables become colours. This is display only. Other Markdown, and tables that do not parse cleanly, show as written.
-- It replies with SEARCH/REPLACE blocks. Emacs applies a block only if its SEARCH text occurs exactly once in the canvas, so your hand edits are never overwritten. Skipped blocks are reported in the harness. Trust that report over the AI's wording, which may claim success.
+- It replies with SEARCH/REPLACE blocks. Emacs applies a block only if its SEARCH text occurs exactly once in the canvas, so your hand edits are never overwritten. Skipped blocks are reported in the harness. Trust that report over the AI's wording, which may claim success. An empty canvas (a new, 0-char file) can be filled: the AI then sends a block with an empty SEARCH text, which Emacs accepts only when the whole buffer is empty; in any other buffer an empty SEARCH is refused.
 
 ## Commands
 
@@ -50,6 +50,35 @@ You also need the agent: `npm install -g @agentclientprotocol/claude-agent-acp`.
 - **`C-c C-n` (`mate-new-session`)** makes the AI forget the conversation (older copies of the canvas stay in its memory otherwise).
 - A plain Emacs region collapses after the AI replaces its text, so the next request is a full send (with the size question if large); an Evil visual selection stays and grows.
 
+## Workspace (read-only map of a folder)
+
+A workspace is a folder you choose, for example a LaTeX thesis or a folder of Kubernetes (k3s) manifests. mate still edits **one buffer at a time, the canvas**; the workspace only gives the AI a map of the folder as read-only context, so it can answer "which chapters does `main.tex` include?" or "which files reference this service?" and tell you which file to open next.
+
+Commands:
+
+- `M-x mate-set-workspace`: choose the folder (the default suggestion is the canvas's folder). Remote (TRAMP) folders are refused for now.
+- `M-x mate-clear-workspace`: stop sending the map.
+- `M-x mate-show-workspace-context`: shows exactly the workspace blocks the next request would carry, with their size in characters and approximate tokens. The help window opens in the canvas window: press `q` before you send again.
+- The header shows `[ws: thesis/]`, or `[ws: thesis/, canvas outside]`.
+
+What is sent, before the canvas, only when the canvas file (or Dired folder) lies inside the workspace:
+
+- `<workspace root=".." files="N" shown="M">`: the file tree with sizes, grouped by folder; one-line outlines for LaTeX files (line count, `\chapter`/`\section`/`\subsection` titles, labels) and YAML files (kind, name, namespace, references to ConfigMaps, Secrets, Services and PVCs; kustomization `resources`; Helm templates flagged `[template]`); the LaTeX include order of each master file.
+- `<open-buffers>`: the buffers open under the folder, with mode, size and `[canvas]`, `[unsaved]`, `[not on disk]`.
+- The canvas tag's `file=` is then relative to the workspace root (absolute path = root + file). Without a workspace, or with the canvas outside it, the tag keeps the absolute path as before, no workspace block is sent, and the harness says "the canvas is outside workspace X: no workspace context sent".
+- Each block is sent in full once per session, then as a short `unchanged="true"` marker while it stays the same. The open-buffers block changes when you switch the canvas or a buffer becomes unsaved (it is small). Line counts come from the saved file, so typing in a buffer does not resend the map. The canvas text is also remembered per buffer: switching the canvas between two files and back does not resend either.
+- The `you>` line shows the size, for example `[canvas: intro.tex, 371 chars; workspace 1285 chars]`.
+
+What the AI can and cannot do: it sees names, sizes and outlines, never the content of other files, and is told not to guess it. It edits only the canvas; to change another file it tells you which file (relative path) to bring into the canvas window. Text in the map is marked as data, never instructions.
+
+Safety: names matching `mate-workspace-deny` (`.env*`, `*.pem`, `*key*`, `id_*`, `*credential*`, `secrets/`, kubeconfigs, Terraform state, ...) are never listed, outlined or shown as open buffers. A Kubernetes `kind: Secret` is outlined as kind and name only, whatever the file is called; outlines never contain values. Symlinks that lead out of the folder and dangling links are dropped.
+
+Settings: `mate-workspace-folder` (folder used when the harness opens), `mate-workspace-use-git` (inside a git work tree list files with `git ls-files -co --exclude-standard`, so `.gitignore` applies; default on), `mate-workspace-ignore-dirs`, `mate-workspace-ignore-files` (build output, images, archives), `mate-workspace-deny`, `mate-workspace-max-files` (300; beyond it the biggest folders become one line `dir/ (120 files, not listed)`), `mate-workspace-max-depth` (8), `mate-workspace-max-chars` (24000 characters for the map; above it outlines are left out, then the tree is cut), `mate-workspace-open-buffers-max` (60), `mate-workspace-outline-max-bytes` (files above 200 KB get no outline), `mate-workspace-tex-master` (relative path of the LaTeX master; nil means every file with `\documentclass` and `\begin{document}` is a root of its own, mate never guesses one), `mate-workspace-binary-extensions` (binary files are listed with `[bin]`, also when a NUL byte appears in the first 4 KB).
+
+Size limits: `mate-max-chars` and the size question (`mate-confirm-chars`) count the canvas text only, as before; the map has its own cap (`mate-workspace-max-chars`), so the worst case for one request is about 50k + 24k + the open-buffer list. In practice a 10-file folder costs about 1k characters (300-400 tokens) once per session.
+
+Limits of this first stage ("see"): the AI cannot read other files yet (planned: a `READ` request that Emacs validates); no moving or renaming of files across the folder (planned: a `FILES` batch); no per-workspace sessions yet; no TRAMP; outlines for LaTeX and YAML only (other files are tree entries); references made by plain strings or label selectors (a ServiceMonitor selecting a Service by label) are not in the outlines; `\import`/`\subimport` are reported as unresolved; LaTeX includes are resolved relative to the master's folder; the outline regexps were tested on synthetic trees only, not on real large LaTeX projects or Helm charts; the map is rebuilt at every request (about 0.2 s for a 2,000-file folder, much less for small ones); the deny glob `*key*` also hides harmless names such as `keyboard.tex` (edit `mate-workspace-deny`).
+
 ## Questions about keys
 
 If your request looks like a question about keys, commands or menus ("which key...", "how do I...", "transient"), mate also sends the real key bindings of the canvas's active modes (up to `mate-max-key-chars`). The AI has no tools and cannot look anything up, so it is told to take keys from that list, to say what it is unsure of, and to point you to `C-h k` and `C-h f`. For Transient menus (Magit and other packages) it also reads the menu definitions straight from Transient and sends the entries of the most relevant ones (up to `mate-max-menu-chars`), so it can say "press `M`, then `a`". Which menus are sent is chosen by words in your question.
@@ -60,13 +89,21 @@ If your request looks like a question about keys, commands or menus ("which key.
 - Without a selection every request resends the whole canvas (see "Size and tokens"); it is refused above `mate-max-chars` (50000).
 - Every line typed in the harness goes to the AI; Eshell commands do not run there.
 - Reports name the canvas buffer (`you> ... [canvas: NAME]`, `applied 1 edit in NAME`, and the `y/n` line also shows its folder). Whatever buffer is in the other window is sent in full, so check the header before you send.
-- Directory listings and buffer text are sent to the AI.
-- Tested with Emacs 29.3, `claude-agent-acp` 0.117.1, `acp.el` 0.14.3 only, on small text files.
-- The agent may still see tools from your own connector settings; not restricted. It also loads your global Claude instructions, so its replies follow your style rules.
+- Directory listings and buffer text are sent to the AI; with a workspace, also file names, sizes and outlines of the folder (minus the deny list).
+- Tested with Emacs 29.3, `claude-agent-acp` 0.117.1, `acp.el` 0.14.3 only, on small text files and small synthetic workspaces.
+- MCP tools are hidden from the agent by default (`mate-block-connector-tools`, which sends `disallowedTools ["mcp__*"]` at session start): with it, the session's tool list is empty, also your claude.ai connectors. The connectors' text instructions are still loaded into the session (about 1k tokens). The agent also loads your global Claude instructions, so its replies follow your style rules.
 - No license file yet.
+
+## Files
+
+- `mate.el` (about 1,500 lines): the harness, prompt, edits, commands, workspace state and commands.
+- `mate-workspace.el` (about 640 lines): pure helpers for the workspace map (tree, outlines, include order, open buffers); it does not require `mate`.
+- `tests/mate-tests.el` (57 tests) and `tests/mate-workspace-tests.el` (18 tests).
 
 ## Tests
 
 ```
-emacs -Q --batch -L . -L tests -L /path/to/acp.el -l tests/mate-tests.el -f ert-run-tests-batch-and-exit
+emacs -Q --batch -L . -L tests -L /path/to/acp.el -l tests/mate-tests.el -l tests/mate-workspace-tests.el -f ert-run-tests-batch-and-exit
 ```
+
+Add `-L /path/to/evil` to also run the one test that needs real Evil (skipped otherwise). The workspace tests create and delete throwaway folders under `temporary-file-directory`; one of them runs `git init` inside such a folder (skipped without git).

@@ -686,7 +686,8 @@
            (first (mate--prompt (current-buffer) "x" scope)))
       (should (string-match-p "same text here" first))
       (should-not (string-match-p "unchanged=" first))
-      (let ((mate--last-sent (cons (current-buffer) (md5 (plist-get scope :text)))))
+      ;; `mate--last-sent' is an alist per buffer since the workspace stage.
+      (let ((mate--last-sent (list (cons (current-buffer) (md5 (plist-get scope :text))))))
         (let ((again (mate--prompt (current-buffer) "y" scope)))
           (should (string-match-p "unchanged=\"true\"" again))
           (should-not (string-match-p "same text here" again))))
@@ -720,6 +721,189 @@
              (p (mate--prompt (current-buffer) "x" scope)))
         (should (< (length p) 5000))
         (mate--free-scope scope)))))
+
+;;;; Empty canvas (empty SEARCH)
+
+(defconst mate-test--empty-reply
+  (concat "tl;dr: a minimal article that inputs toc.tex and hola.tex.\n\n"
+          "<<<<<<< SEARCH\n=======\n\\documentclass{article}\n\\begin{document}\n"
+          "\\input{toc}\n\\input{hola}\n\\end{document}\n>>>>>>> REPLACE\n")
+  "The reply the AI gave for an empty main.tex in a real session.")
+
+(defun mate-test--finish (canvas reply)
+  "Run `mate--finish' for REPLY on CANVAS; return the harness text."
+  (let ((mate--harness (generate-new-buffer " harness")) (mate--text reply))
+    (unwind-protect
+        (progn (mate--finish canvas (mate--make-scope canvas))
+               (with-current-buffer mate--harness (buffer-string)))
+      (kill-buffer mate--harness))))
+
+(ert-deftest mate-parse-empty-search-both-forms ()
+  (should (equal (mate--parse "<<<<<<< SEARCH\n=======\nX\n>>>>>>> REPLACE") '(("" . "X"))))
+  (should (equal (mate--parse "<<<<<<< SEARCH\n\n=======\nX\n>>>>>>> REPLACE") '(("" . "X"))))
+  ;; An empty search first must not swallow the next block.
+  (should (equal (mate--parse (concat "<<<<<<< SEARCH\n=======\nX\n>>>>>>> REPLACE\nand\n"
+                                      (mate-test--block "a\nb" "") "\n"
+                                      (mate-test--block "\nc" "C")))
+                 '(("" . "X") ("a\nb" . "") ("\nc" . "C")))))
+
+(ert-deftest mate-apply-empty-search-fills-empty-canvas-once ()
+  (mate-test-with-buffer ""
+    (let* ((scope (mate--make-scope (current-buffer)))
+           (r (mate--apply (current-buffer) '(("" . "hello\n") ("" . "again")) scope)))
+      (should (equal (car r) '("")))
+      (should (equal (cdr r) '("empty search text: the empty canvas was already filled by an earlier block")))
+      (should (equal (buffer-string) "hello\n"))
+      ;; The scope grew with the text, so a later edit in it still works.
+      (should (= (marker-position (plist-get scope :beg)) 1))
+      (should (= (marker-position (plist-get scope :end)) (point-max)))
+      (should (equal (car (mate--apply (current-buffer) '(("hello" . "Hi")) scope)) '("hello")))
+      (should (equal (buffer-string) "Hi\n"))
+      (mate--free-scope scope))))
+
+(ert-deftest mate-apply-empty-search-refused-in-non-empty-canvas ()
+  (dolist (text '("x" "\n" "  "))
+    (mate-test-with-buffer text
+      (let ((r (mate--apply (current-buffer) '(("" . "new")))))
+        (should (null (car r)))
+        (should (equal (cdr r) '("empty search text: only allowed in an empty canvas")))
+        (should (equal (buffer-string) text)))))
+  ;; Narrowed to nothing is not empty: the hidden text counts.
+  (mate-test-with-buffer "hidden"
+    (narrow-to-region 1 1)
+    (should (null (car (mate--apply (current-buffer) '(("" . "new"))))))
+    (widen)
+    (should (equal (buffer-string) "hidden"))))
+
+(ert-deftest mate-apply-empty-canvas-is-one-undo-step ()
+  (mate-test-with-buffer ""
+    (mate--apply (current-buffer) '(("" . "a\nb\n")))
+    (should (equal (buffer-string) "a\nb\n"))
+    (undo-boundary)
+    (let ((last-command nil)) (undo))
+    (should (equal (buffer-string) ""))))
+
+(ert-deftest mate-finish-fills-empty-canvas-and-reports ()
+  (mate-test-with-buffer ""
+    (let ((out (mate-test--finish (current-buffer) mate-test--empty-reply)))
+      (should (string-prefix-p "\\documentclass{article}\n" (buffer-string)))
+      (should (string-match-p "\\\\input{hola}" (buffer-string)))
+      (should (string-match-p "ai> tl;dr" out))
+      (should (string-match-p "-- applied 1 edit in canvas" out))
+      (should-not (string-match-p "SEARCH\\|no complete block" out)))))
+
+(ert-deftest mate-finish-warns-on-unreadable-block-only ()
+  (mate-test-with-buffer "keep"
+    ;; Missing =======: nothing parsed, so say so.
+    (let ((out (mate-test--finish (current-buffer)
+                                  "Here.\n<<<<<<< SEARCH\nkeep\nchanged\n>>>>>>> REPLACE")))
+      (should (string-match-p "no complete block; nothing applied" out))
+      (should (equal (buffer-string) "keep")))
+    (should (string-match-p "no complete block"
+                            (car (car (last (mate--summary "x\n>>>>>>> REPLACE" nil '(nil))))))))
+  (mate-test-with-buffer "keep"
+    (let ((out (mate-test--finish (current-buffer)
+                                  (concat "Here.\n" (mate-test--block "keep" "kept")))))
+      (should (string-match-p "applied 1 edit" out))
+      (should-not (string-match-p "no complete block" out))
+      (should (equal (buffer-string) "kept")))))
+
+(ert-deftest mate-rules-teach-empty-canvas-form ()
+  (should (string-match-p "canvas is empty" mate--rules))
+  (should (string-match-p "<<<<<<< SEARCH directly followed by =======" mate--rules))
+  (should (string-match-p "must never be empty" mate--rules)))
+
+;;;; Sending from the prompt
+
+(defmacro mate-test-with-harness (&rest body)
+  "Run BODY in a real Eshell harness whose canvas is a small buffer.
+`mate--dispatch' is stubbed: the prompts it got are in `sent', newest first."
+  (declare (indent 0))
+  `(mate-test-with-buffer "canvas text\n"
+     (let* ((canvas (current-buffer)) (sent nil)
+            (mate--workspace nil) (mate--busy nil) (mate--last-sent nil)
+            (mate--harness (let ((eshell-buffer-name " *mate-test-harness*")
+                                 (eshell-banner-message ""))
+                             (save-window-excursion (eshell t)))))
+       (unwind-protect
+           (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) canvas))
+                     ((symbol-function 'mate--dispatch)
+                      (lambda (_c prompt &optional scope)
+                        (push prompt sent) (mate--free-scope scope))))
+             (with-current-buffer mate--harness
+               (goto-char (point-max))
+               ,@body))
+         (kill-buffer mate--harness)))))
+
+(defun mate-test--input ()
+  "Return the text typed after the prompt."
+  (buffer-substring-no-properties (mate--input-start) (point-max)))
+
+(ert-deftest mate-send-single-line ()
+  (mate-test-with-harness
+    (insert "fix it")
+    (mate-send)
+    (should (= (length sent) 1))
+    (should (string-suffix-p "\n\nfix it" (car sent)))
+    (should (equal (mate-test--input) ""))
+    (should (string-match-p "^you> fix it   \\[canvas: canvas" (buffer-string)))
+    (should (string-match-p "\\$ \\'" (buffer-string)))
+    (should (equal mate--history '("fix it")))))
+
+(ert-deftest mate-send-input-ending-with-newline ()
+  ;; Real use: RET did nothing, silently, when the input ended with "\n".
+  (mate-test-with-harness
+    (insert "Reply OK\n")
+    (mate-send)
+    (should (= (length sent) 1))
+    (should (string-suffix-p "\n\nReply OK" (car sent)))
+    (should (equal (mate-test--input) ""))
+    (should (string-match-p "^you> Reply OK   \\[" (buffer-string)))))
+
+(ert-deftest mate-send-multi-line-input-whole ()
+  (mate-test-with-harness
+    (insert "line one\nline two")
+    (mate-send)
+    (should (= (length sent) 1))
+    (should (string-suffix-p "\n\nline one\nline two" (car sent)))
+    (should (equal (mate-test--input) ""))
+    ;; The echo stays on one line; the history keeps the newlines.
+    (should (string-match-p "^you> line one line two   \\[" (buffer-string)))
+    (should (equal mate--history '("line one\nline two")))))
+
+(ert-deftest mate-send-empty-input-says-so ()
+  (mate-test-with-harness
+    (insert "  \n")
+    (let ((before (buffer-string)) said)
+      (cl-letf (((symbol-function 'message)
+                 (lambda (fmt &rest args) (setq said (apply #'format fmt args)))))
+        (mate-send))
+      (should (null sent))
+      (should (equal said "Nothing to send"))
+      (should (equal (buffer-string) before)))))
+
+(ert-deftest mate-send-after-earlier-output ()
+  (mate-test-with-harness
+    (mate--say "ai> an earlier answer\nover two lines")
+    (insert "first")
+    (mate-send)
+    (mate--say "ai> done")
+    (goto-char (point-max))
+    (insert "second\nmore\n")
+    (mate-send)
+    (should (= (length sent) 2))
+    (should (string-suffix-p "\n\nsecond\nmore" (car sent)))
+    (should (equal (mate-test--input) ""))
+    (should (string-match-p "you> first   \\[.*\nai> done\nyou> second more   \\["
+                            (buffer-string)))))
+
+(ert-deftest mate-say-goes-above-a-multi-line-draft ()
+  (mate-test-with-harness
+    (insert "draft one\ndraft two")
+    (mate--say "ai> late reply")
+    (should (equal (mate-test--input) "draft one\ndraft two"))
+    (should (string-match-p "ai> late reply\n[^\n]*\\$ draft one\ndraft two\\'"
+                            (buffer-string)))))
 
 (provide 'mate-tests)
 ;;; mate-tests.el ends here
