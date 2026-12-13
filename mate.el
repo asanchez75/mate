@@ -1,0 +1,947 @@
+;;; mate.el --- Chat with an AI that edits the buffer in the other window  -*- lexical-binding: t; -*-
+
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "29.1") (acp "0.14"))
+;; Keywords: tools, convenience, ai
+
+;;; Commentary:
+
+;; Split the frame yourself (C-x 2 or C-x 3), then run M-x mate
+;; in the new window.  It becomes a conversational harness, an Eshell
+;; buffer where every line you type goes to the AI.  The buffer in the
+;; other window is the "canvas": the AI edits it; you keep editing it by
+;; hand.
+;;
+;; How it works:
+;;  - Each request sends the canvas text plus your sentence to an ACP
+;;    agent (default `claude-agent-acp', using your Claude login).
+;;  - The agent's own tools are switched off, so it cannot touch files.
+;;    It answers with SEARCH/REPLACE blocks, which Emacs applies to the
+;;    canvas buffer.  A block is applied only if its SEARCH text occurs
+;;    exactly once, so edits you made by hand in the meantime are never
+;;    overwritten; skipped blocks are reported.
+;;  - One reply is one undo step in the canvas.  Nothing is saved.
+;;  - The AI can also ask Emacs to run one of its own interactive
+;;    commands (rename or save the file, Dired operations, anything the
+;;    buffer's major or minor modes offer) with a RUN block.  Emacs
+;;    checks the command name locally, shows you what it will run and
+;;    asks y/n; it then runs the real command, answering the command's
+;;    prompts with the AI's answers.  Deletes always go to the trash.
+;;
+;; Keys in the harness: RET sends, C-c C-c cancels the current turn.
+;; Kill the harness buffer to stop the agent.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'map)
+(require 'seq)
+(require 'subr-x)
+(require 'eshell)
+(require 'esh-mode)
+(require 'em-banner)
+(require 'dired)
+(require 'json)
+(require 'acp)
+
+(defgroup mate nil
+  "Conversational harness that edits the other window's buffer."
+  :group 'tools
+  :prefix "mate-")
+
+(defcustom mate-agent-command '("claude-agent-acp")
+  "Command (and arguments) that starts the ACP agent."
+  :type '(repeat string))
+
+(defcustom mate-agent-environment '("ANTHROPIC_API_KEY=")
+  "Extra environment for the agent.
+The default blanks the API key so the agent uses your subscription login."
+  :type '(repeat string))
+
+(defcustom mate-max-chars 50000
+  "Largest canvas, in characters, that is sent with a request."
+  :type 'integer)
+
+(defcustom mate-max-key-chars 6000
+  "Most characters of key bindings attached to a question about keys."
+  :type 'integer)
+
+(defcustom mate-max-menu-chars 5000
+  "Most characters of Transient menus attached to a question about keys."
+  :type 'integer)
+
+(defcustom mate-buffer-name "*mate*"
+  "Name of the harness buffer."
+  :type 'string)
+
+;; Used by `mate--check-run'.
+(defcustom mate-command-scope 'strict
+  "Which commands the AI may ask Emacs to run.
+`strict': commands of the canvas buffer's active major and minor modes,
+plus `mate-file-commands' when the buffer visits a file.
+`any': any interactive command.  Either way, every command is shown to
+you and needs a y/n confirmation before it runs."
+  :type '(choice (const :tag "Active modes only" strict)
+                 (const :tag "Any interactive command" any)))
+
+(defcustom mate-file-commands
+  '(save-buffer write-file rename-visited-file revert-buffer)
+  "Global commands also allowed, in strict scope, when the canvas visits a file."
+  :type '(repeat symbol))
+
+;; The AI's command string is shown to you before you confirm.
+(defcustom mate-extra-commands '(shell-command)
+  "Global commands always allowed in strict scope, after your y/n.
+`shell-command' is `M-!': the AI gives the shell command as its answer."
+  :type '(repeat symbol))
+
+(defconst mate--rules
+  "You help the user edit the buffer shown in an Emacs window. Each message holds the buffer \
+between <canvas> tags (the tag names its file, major mode and active minor modes), then the \
+user's request. You have no tools and cannot run code.
+If a <selection> follows the canvas, it is the text the user has highlighted in the canvas, \
+and the request is about it: change only that text, using an edit block whose SEARCH is taken \
+from the selection (for example to change case, rewrite or translate it).
+When the user asks how to do something in Emacs, or which key or command does something, you \
+cannot look anything up, so answer only from what you are sure of. If a <keys> list follows the \
+canvas, it holds the real key bindings of the buffer's modes (KEY  COMMAND): take keys from it, \
+never from memory, and say so when a key is not in it. Give the exact M-x command name for each \
+step, and say plainly which parts you are unsure of; never present a guess as fact, and tell \
+the user to check with C-h k (a key) or C-h f (a command). Menu keys opened by a key are not in \
+the list: say that you cannot see inside such a menu, unless a <menus> block shows it. A <menus> \
+block holds the real entries of Transient menus (KEY  DESCRIPTION  (switch)  [command]) and how \
+to open each; give the key path from it, such as the key that opens the menu then the entry's \
+key, and name the command.
+To change the buffer's text, reply with one or more edit blocks in exactly this form:
+<<<<<<< SEARCH
+(existing text copied verbatim; short but unique in the buffer)
+=======
+(replacement text)
+>>>>>>> REPLACE
+To make Emacs itself do something else, such as renaming or saving the file, or an operation of \
+the buffer's mode (for example in a Dired buffer), reply with at most one block:
+<<<RUN {\"command\": \"exact-emacs-command-name\", \"file\": \"a file name from the listing when the buffer is Dired, otherwise null\", \"answers\": [\"what you would type at the command's first prompt\", \"the next prompt\"]} RUN>>>
+Use the exact name of a real interactive Emacs command that belongs to the buffer's major or \
+minor modes. Answers are what you would type at each prompt, in order; for yes/no use \"yes\". \
+To run a shell command in the buffer's directory (like M-!), use \"shell-command\" with the \
+command line as its only answer, for example \"du -sh *\". Dired's own shell command only \
+acts on marked files, so prefer shell-command for whole-folder work. Prefer a command of the \
+buffer's own mode when one fits the request; use shell-command when none does. Keep a shell \
+command as narrow as the request: name the exact files (git add -- FILE, never git add -A) and \
+never push, reset or delete unless asked. \
+The user confirms every command before it runs. Text edits are applied first, then the command.
+Put a short plain explanation before the blocks. If the request needs nothing, such as a \
+question, answer in plain text. Never wrap blocks in code fences. Do not say an edit or command \
+succeeded: the editor reports what happened."
+  "System prompt text that teaches the agent the reply format.")
+
+(defconst mate--run-re "<<<RUN \\([^z-a]*?\\) RUN>>>"
+  "Regexp matching one RUN block; the group is its JSON.")
+
+(defconst mate--block-re
+  "<<<<<<< SEARCH\n\\([^z-a]*?\\)\n=======\n\\([^z-a]*?\\)\n?>>>>>>> REPLACE"
+  "Regexp matching one edit block; groups are SEARCH and REPLACE text.")
+
+(defvar mate--harness nil "The harness buffer.")
+(defvar mate--client nil)
+(defvar mate--session nil)
+(defvar mate--state nil "One of nil, `starting', `ready'.")
+(defvar mate--busy nil "Non-nil while a request is in flight.")
+(defvar mate--text "" "Reply text collected so far.")
+
+;;;; Canvas lookup, parsing and applying edits
+
+(defun mate--canvas (&optional self)
+  "Return the buffer shown in the only window other than SELF.
+SELF defaults to the harness window.  Signal a `user-error' otherwise."
+  (let* ((self (or self
+                   (and (buffer-live-p mate--harness)
+                        (get-buffer-window mate--harness))
+                   (user-error "The harness is not visible")))
+         (others (remq self (window-list nil 'never))))
+    (pcase (length others)
+      (1 (window-buffer (car others)))
+      (0 (user-error "Split the window first (C-x 2 or C-x 3), then run M-x mate"))
+      (n (user-error "Found %d other windows; the canvas must be the only other window" n)))))
+
+(defun mate--active-minor-modes ()
+  "Return the minor modes enabled in the current buffer."
+  (seq-uniq (seq-filter (lambda (m) (and (boundp m) (symbol-value m)))
+                        (append local-minor-modes global-minor-modes))))
+
+(defun mate--mode-chain (mode)
+  "Return MODE followed by the major modes it derives from."
+  (let (chain)
+    (while mode
+      (push mode chain)
+      (setq mode (get mode 'derived-mode-parent)))
+    (nreverse chain)))
+
+(defvar evil-visual-beginning)
+(defvar evil-visual-end)
+(declare-function evil-visual-state-p "evil-states")
+
+(defun mate--selection (canvas)
+  "Return the active selection of CANVAS as (BEG . END), or nil.
+In Evil visual state, use Evil's own `evil-visual-beginning' and
+`evil-visual-end' markers: they span exactly what Evil highlights
+\(whole lines for visual-line, the character under the cursor included)
+and stay valid after leaving the window.  Mark and point do not:
+clicking another window with the mouse deactivates the mark while the
+canvas stays in visual state, and Evil leaves point moved to the line
+after a visual-line selection.  Otherwise use the active region, with
+the window's own point, since the buffer's point is stale when its
+window is not selected."
+  (with-current-buffer canvas
+    (let ((range
+           (cond
+            ((and (fboundp 'evil-visual-state-p) (evil-visual-state-p)
+                  (markerp evil-visual-beginning) (markerp evil-visual-end)
+                  (eq (marker-buffer evil-visual-beginning) canvas))
+             (cons (marker-position evil-visual-beginning)
+                   (marker-position evil-visual-end)))
+            ((and mark-active (mark t))
+             (let* ((win (get-buffer-window canvas))
+                    (pt (if win (window-point win) (point))))
+               (cons (min pt (mark t)) (max pt (mark t))))))))
+      (and range (< (car range) (cdr range)) range))))
+
+;; Answers about "which key does X" must come from Emacs, not from the
+;; AI's memory: without tools it can only guess, and it guessed wrong.
+(defconst mate--question-re
+  (rx (or "key" "shortcut" "binding" "bound" "press" "menu" "transient" "popup"
+          (seq "how " (or "do" "can" "to" "would"))
+          (seq "what " (or "is" "are" "does") " the")
+          "which command"))
+  "Requests matching this get the buffer's key bindings attached.")
+
+(defun mate--key-list (canvas)
+  "Return \"KEY  COMMAND\" lines for the non-global keys active in CANVAS.
+Walks the active keymaps except the global one (major mode, minor modes,
+Evil states), two levels deep, capped at `mate-max-key-chars'."
+  (with-current-buffer canvas
+    (let (lines (seen (make-hash-table :test 'equal)))
+      (cl-labels ((add (prefix map depth)
+                    (map-keymap
+                     (lambda (ev def)
+                       (when (or (integerp ev) (symbolp ev))
+                         (let ((key (string-trim (concat prefix " " (key-description (vector ev))))))
+                           (cond
+                            ((and (symbolp def) def (commandp def))
+                             (let ((line (format "%s  %s" key def)))
+                               (unless (gethash line seen)
+                                 (puthash line t seen) (push line lines))))
+                            ((and (keymapp def) (< depth 2))
+                             (add key def (1+ depth)))))))
+                     map)))
+        (dolist (map (remq (current-global-map) (current-active-maps)))
+          (add "" map 1)))
+      (let ((text (mapconcat #'identity (nreverse lines) "\n")))
+        (if (> (length text) mate-max-key-chars)
+            (concat (substring text 0 mate-max-key-chars) "\n...")
+          text)))))
+
+;;; Transient menus (read from their definitions, not from memory)
+
+(defconst mate--stop-words
+  '("what" "are" "the" "how" "which" "key" "keys" "menu" "menus" "transient" "command"
+    "commands" "popup" "can" "does" "for" "and" "with" "from" "this" "that" "git" "use"
+    "press" "bound" "binding" "shortcut" "would" "should" "there" "any" "your" "have"
+    "into" "about" "when" "where")
+  "Words of a question that say nothing about which menu it concerns.")
+
+(defun mate--layout-lines (layout)
+  "Return \"KEY  DESCRIPTION  [COMMAND]\" lines for a Transient LAYOUT.
+LAYOUT is the tree stored on a prefix command; unknown shapes are skipped."
+  (let (lines)
+    (cl-labels
+        ((plist-of (x)
+           ;; Newer Transient: (CLASS :key ...); older: (LEVEL CLASS (:key ...)).
+           (cond ((and (consp x) (symbolp (car x)) (plist-member (cdr x) :key)) (cdr x))
+                 ((and (consp x) (integerp (car x)) (symbolp (cadr x))
+                       (listp (nth 2 x)) (plist-member (nth 2 x) :key))
+                  (nth 2 x))))
+         (walk (x)
+           (let ((pl (plist-of x)))
+             (cond
+              (pl
+               (let ((cmd (plist-get pl :command))
+                     (desc (plist-get pl :description))
+                     (arg (plist-get pl :argument)))
+                 (push (string-join
+                        (delq nil
+                              (list (plist-get pl :key)
+                                    (and (stringp desc) desc)
+                                    (and (stringp arg) (format "(%s)" arg))
+                                    (and (symbolp cmd) cmd
+                                         (not (string-prefix-p "transient:" (symbol-name cmd)))
+                                         (format "[%s]" cmd))))
+                        "  ")
+                       lines)))
+              ((vectorp x) (mapc #'walk x))
+              ((and (consp x) (proper-list-p x)) (mapc #'walk x))))))
+      (walk layout))
+    (nreverse lines)))
+
+(defun mate--menu (prefix)
+  "Return the text lines of the Transient menu PREFIX, or nil."
+  (when-let* ((layout (and (symbolp prefix) (get prefix 'transient--layout))))
+    (ignore-errors (mate--layout-lines layout))))
+
+(defun mate--menu-suffix-commands (prefix)
+  "Return the commands PREFIX's menu offers."
+  (delq nil (mapcar (lambda (l) (and (string-match "\\[\\([^] ]+\\)\\]\\'" l)
+                                     (intern-soft (match-string 1 l))))
+                    (mate--menu prefix))))
+
+(defun mate--transient-prefix-p (cmd)
+  "Non-nil if CMD opens a Transient menu."
+  (and (symbolp cmd) (get cmd 'transient--prefix) (get cmd 'transient--layout) t))
+
+(defun mate--stem (word)
+  "Return WORD without a common English ending, so \"amends\" finds \"Amend\"."
+  (let ((w (replace-regexp-in-string "\\(?:ing\\|ed\\|es\\|s\\)\\'" "" word)))
+    (if (>= (length w) 3) w word)))
+
+(defun mate--question-words (text)
+  "Return the meaningful lowercase word stems (3+ letters) of the question TEXT."
+  (seq-uniq (mapcar #'mate--stem
+                    (seq-remove (lambda (w) (member w mate--stop-words))
+                                (seq-filter (lambda (w) (>= (length w) 3))
+                                            (split-string (downcase text) "[^[:alpha:]]+" t))))))
+
+(defun mate--menu-score (words lines)
+  "Score the menu LINES against the question WORDS (stems).
+A word found whole counts 20, as the start of a longer word 10; each
+line that mentions any word adds 1 (at most 5)."
+  (let ((score 0) (hit-lines 0))
+    (dolist (w words)
+      (let ((q (regexp-quote w)))
+        (cond ((seq-some (lambda (l) (string-match-p (concat "\\<" q "\\(?:s\\|es\\|ed\\|ing\\)?\\>") (downcase l))) lines)
+               (cl-incf score 20))
+              ((seq-some (lambda (l) (string-match-p (concat "\\<" q) (downcase l))) lines)
+               (cl-incf score 10)))))
+    (dolist (l lines)
+      (when (seq-some (lambda (w) (string-match-p (concat "\\<" (regexp-quote w)) (downcase l))) words)
+        (cl-incf hit-lines)))
+    (+ score (min hit-lines 5))))
+
+(defun mate--relevant-menus (canvas text)
+  "Return the most relevant Transient menus for TEXT in CANVAS as a string.
+Candidates are the menus the buffer's keys open, plus the menus those
+menus offer.  A menu is shown when its entries share words with TEXT;
+at most four, best first, within `mate-max-menu-chars'."
+  (let* ((keys (split-string (mate--key-list canvas) "\n" t))
+         (open-keys (make-hash-table :test 'eq))
+         (words (mate--question-words text))
+         cands)
+    (dolist (l keys)
+      (when (string-match "\\`\\(.+?\\)  \\(\\S-+\\)\\'" l)
+        (let ((cmd (intern-soft (match-string 2 l))))
+          (when (and (mate--transient-prefix-p cmd) (not (gethash cmd open-keys)))
+            (puthash cmd (format "`%s`" (match-string 1 l)) open-keys)))))
+    (maphash (lambda (cmd how)
+               (dolist (sub (mate--menu-suffix-commands cmd))
+                 (when (and (mate--transient-prefix-p sub) (not (gethash sub open-keys)))
+                   (let ((key (seq-some (lambda (l) (and (string-match "\\`\\(\\S-+\\)  .*\\[\\(.+\\)\\]\\'" l)
+                                                         (string= (match-string 2 l) (symbol-name sub))
+                                                         (match-string 1 l)))
+                                        (mate--menu cmd))))
+                     (when key (puthash sub (format "%s then `%s`" how key) open-keys))))))
+             (copy-hash-table open-keys))
+    (maphash (lambda (cmd how)
+               (let* ((lines (mate--menu cmd))
+                      (score (mate--menu-score
+                              words (cons (symbol-name cmd) lines))))
+                 (when (and lines (> score 0)) (push (list score cmd how lines) cands))))
+             open-keys)
+    (setq cands (seq-take (sort cands (lambda (a b) (or (> (car a) (car b))
+                                                        (and (= (car a) (car b))
+                                                             (< (length (nth 3 a)) (length (nth 3 b)))))))
+                          4))
+    (let ((out (mapconcat (lambda (c)
+                            (format "== %s (open with %s)\n%s" (nth 1 c) (nth 2 c)
+                                    (mapconcat #'identity (nth 3 c) "\n")))
+                          cands "\n\n")))
+      (if (> (length out) mate-max-menu-chars)
+          (concat (substring out 0 mate-max-menu-chars) "\n...")
+        out))))
+
+(defun mate--prompt (canvas text)
+  "Return the message for CANVAS (a buffer) and the user's request TEXT."
+  (with-current-buffer canvas
+    (let ((size (buffer-size)))
+      (when (> size mate-max-chars)
+        (user-error "Canvas has %d chars; the limit is %d (`mate-max-chars')"
+                    size mate-max-chars))
+      (format "<canvas name=\"%s\" file=\"%s\" mode=\"%s\" minor-modes=\"%s\">\n%s\n</canvas>\n\n%s"
+              (buffer-name)
+              (or buffer-file-name (and (derived-mode-p 'dired-mode) default-directory) "none")
+              major-mode
+              (mapconcat #'symbol-name (mate--active-minor-modes) ", ")
+              (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))
+              (concat
+               (let ((sel (mate--selection canvas)))
+                 (if sel
+                     (format "<selection>\n%s\n</selection>\n\n"
+                             (buffer-substring-no-properties (car sel) (cdr sel)))
+                   ""))
+               (if (string-match-p mate--question-re text)
+                   (let ((menus (mate--relevant-menus canvas text)))
+                     (concat (format "<keys>\n%s\n</keys>\n\n" (mate--key-list canvas))
+                             (if (string-empty-p menus) ""
+                               (format "<menus>\n%s\n</menus>\n\n" menus))))
+                 "")
+               text)))))
+
+(defun mate--parse (reply)
+  "Return the list of (SEARCH . REPLACE) edit blocks found in REPLY."
+  (let (blocks (pos 0))
+    (while (string-match mate--block-re reply pos)
+      (push (cons (match-string 1 reply) (match-string 2 reply)) blocks)
+      (setq pos (match-end 0)))
+    (nreverse blocks)))
+
+(defun mate--snippet (text)
+  "Return TEXT shortened to one line for messages."
+  (let ((one (replace-regexp-in-string "\n" "\\\\n" text)))
+    (format "\"%s\"" (truncate-string-to-width one 40 nil nil "..."))))
+
+(defun mate--hits (text)
+  "Return the start positions of TEXT in the current buffer."
+  (let ((case-fold-search nil) hits)
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char (point-min))
+        (while (search-forward text nil t)
+          (push (match-beginning 0) hits))))
+    hits))
+
+(defun mate--apply (canvas blocks)
+  "Apply BLOCKS to CANVAS as one undo step.
+Return (APPLIED . SKIPPED): the SEARCH texts applied, and reasons skipped."
+  (let (applied skipped)
+    (with-current-buffer canvas
+      (let ((cg (prepare-change-group)))
+        (activate-change-group cg)
+        (unwind-protect
+            (pcase-dolist (`(,old . ,new) blocks)
+              (condition-case err
+                  (let ((hits (unless (string-empty-p old) (mate--hits old))))
+                    (cond
+                     ((string-empty-p old) (push "empty search text" skipped))
+                     ((null hits)
+                      (push (format "text not found: %s" (mate--snippet old)) skipped))
+                     ((cdr hits)
+                      (push (format "text matches %d places: %s" (length hits)
+                                    (mate--snippet old))
+                            skipped))
+                     (t (save-excursion
+                          (save-restriction
+                            (widen)
+                            (goto-char (car hits))
+                            (delete-region (car hits) (+ (car hits) (length old)))
+                            (insert new)))
+                        (push old applied))))
+                (error (push (format "%s: %s" (error-message-string err)
+                                     (mate--snippet old))
+                             skipped))))
+          (undo-amalgamate-change-group cg)
+          (accept-change-group cg))))
+    (cons (nreverse applied) (nreverse skipped))))
+
+(defun mate--summary (reply blocks result)
+  "Return harness lines (TEXT . FACE) for REPLY, BLOCKS and apply RESULT."
+  (let* ((prose (string-trim (replace-regexp-in-string
+                              mate--run-re ""
+                              (replace-regexp-in-string mate--block-re "" reply))))
+         (applied (length (car result)))
+         (skipped (cdr result)))
+    (append
+     (unless (string-empty-p prose) (list (cons (concat "ai> " prose) 'font-lock-doc-face)))
+     (cond
+      ((and (null blocks) (string-match-p "<<<<<<<" reply))
+       (list (cons "-- the reply had an edit marker but no complete block; nothing applied" 'warning)))
+      ((and (null blocks) (string-match-p "<<<RUN" reply)) nil)
+      ((null blocks) (list (cons "-- no edits" 'shadow)))
+      (skipped
+       (cons (cons (format "-- applied %d, SKIPPED %d (the AI's wording may claim otherwise):"
+                           applied (length skipped))
+                   'warning)
+             (mapcar (lambda (s) (cons (concat "   " s) 'warning)) skipped)))
+      (t (list (cons (format "-- applied %d edit%s; C-/ in the canvas undoes them"
+                             applied (if (= applied 1) "" "s"))
+                     'success)))))))
+
+;;;; Running Emacs commands
+
+(defun mate--parse-run (reply)
+  "Parse the RUN block in REPLY.
+Return nil if there is none, else (OK . DATA): DATA is a plist with
+:command, :file, :answers and :extra (more RUN blocks present), or, when
+OK is nil, a reason string."
+  (cond
+   ((string-match mate--run-re reply)
+    (let ((json (match-string 1 reply))
+          (extra (and (string-match mate--run-re reply (match-end 0)) t)))
+      (condition-case nil
+          (let* ((j (json-parse-string json :object-type 'alist :array-type 'list
+                                       :null-object nil))
+                 (cmd (map-elt j 'command))
+                 (file (map-elt j 'file))
+                 (answers (map-elt j 'answers)))
+            (cond ((not (stringp cmd)) (cons nil "no command name"))
+                  ((and file (not (stringp file))) (cons nil "file must be a string or null"))
+                  ((not (and (listp answers) (seq-every-p #'stringp answers)))
+                   (cons nil "answers must be a list of strings"))
+                  (t (cons t (list :command cmd :file file :answers answers :extra extra)))))
+        (error (cons nil "invalid JSON")))))
+   ((string-match-p "<<<RUN" reply) (cons nil "unterminated block"))))
+
+(defun mate--keymap-commands (map)
+  "Return the commands bound anywhere in keymap MAP, including its parents."
+  (let ((seen (make-hash-table :test 'eq)) out)
+    (cl-labels ((walk (def)
+                  (cond ((and (symbolp def) def (commandp def)) (push def out))
+                        ((keymapp def)
+                         (unless (gethash def seen)
+                           (puthash def t seen)
+                           (map-keymap (lambda (_key d) (walk d)) def)))
+                        ((and (consp def) (eq (car def) 'menu-item)) (walk (nth 2 def)))
+                        ((and (consp def) (stringp (car def))) (walk (cdr def))))))
+      (walk map))
+    out))
+
+(defun mate--allowed-commands (canvas)
+  "Return the commands of CANVAS's active modes that the AI may run (strict scope).
+Three sources: commands bound in the buffer's active keymaps (major and
+minor modes, but not the global map), the toggle commands of active minor
+modes, and commands named after an active mode, such as `dired-...' for
+`dired-mode' (this catches commands that have no key binding)."
+  (with-current-buffer canvas
+    (let* ((majors (remq 'fundamental-mode (mate--mode-chain major-mode)))
+           (minors (mate--active-minor-modes))
+           (prefixes (mapcar (lambda (m) (concat (string-remove-suffix "-mode" (symbol-name m)) "-"))
+                             (append majors minors)))
+           cmds)
+      (dolist (map (remq (current-global-map) (current-active-maps)))
+        (setq cmds (nconc (mate--keymap-commands map) cmds)))
+      (dolist (m minors) (when (commandp m) (push m cmds)))
+      (mapatoms (lambda (sym)
+                  (let ((name (symbol-name sym)))
+                    (when (and (seq-some (lambda (p) (string-prefix-p p name)) prefixes)
+                               (commandp sym))
+                      (push sym cmds)))))
+      (setq cmds (append mate-extra-commands cmds))
+      (when buffer-file-name (setq cmds (append mate-file-commands cmds)))
+      (delete-dups cmds))))
+
+(defun mate--goto-listed-file (file)
+  "Move to FILE in the current Dired buffer; return its position or nil.
+Unlike `expand-file-name', this keeps \".\" and \"..\" findable."
+  (dired-goto-file (if (file-name-absolute-p file)
+                       file
+                     (concat (dired-current-directory) file))))
+
+(defun mate--dired-has-file-p (canvas file)
+  "Return non-nil if FILE is listed in the Dired buffer CANVAS.\nThe cursor is not moved."
+  (with-current-buffer canvas
+    (save-excursion
+      (and (derived-mode-p 'dired-mode)
+           (mate--goto-listed-file file)))))
+
+(defun mate--check-run (canvas run)
+  "Return nil if RUN may go ahead on CANVAS, else the reason it is refused."
+  (let* ((name (plist-get run :command))
+         (cmd (intern-soft name))
+         (file (plist-get run :file)))
+    (cond
+     ((or (null cmd) (not (commandp cmd)))
+      (format "%s is not a known Emacs command (its library may not be loaded)" name))
+     ((and (eq mate-command-scope 'strict)
+           (not (memq cmd (mate--allowed-commands canvas))))
+      (format "%s is not a command of this buffer's modes (see `mate-command-scope')" name))
+     ((and file (not (with-current-buffer canvas (derived-mode-p 'dired-mode))))
+      "a file name only applies to a Dired buffer")
+     ((and file (not (mate--dired-has-file-p canvas file)))
+      (format "%s is not in the directory listing" file)))))
+
+(defvar mate--answers nil "Answers still to be given to the running command.")
+
+(defun mate--next-answer (prompt)
+  "Return the next scripted answer for PROMPT or signal an error."
+  (if mate--answers
+      (pop mate--answers)
+    (error "The command asked for more input than the AI gave: %s" (string-trim prompt))))
+
+(defun mate--answer-string (_orig prompt &rest _)
+  "Advice: answer a text prompt PROMPT from the scripted answers."
+  (mate--next-answer prompt))
+
+(defun mate--answer-yes-or-no (_orig prompt &rest _)
+  "Advice: answer a yes/no prompt PROMPT from the scripted answers."
+  (and (member (downcase (mate--next-answer prompt)) '("y" "yes")) t))
+
+(defconst mate--answered-prompts
+  '((read-file-name . mate--answer-string)
+    (read-directory-name . mate--answer-string)
+    (read-string . mate--answer-string)
+    (read-from-minibuffer . mate--answer-string)
+    (completing-read . mate--answer-string)
+    (y-or-n-p . mate--answer-yes-or-no)
+    (yes-or-no-p . mate--answer-yes-or-no))
+  "Prompt functions answered from the AI's answers while its command runs.
+Other kinds of prompt, such as single-key choices, still reach the user.")
+
+(defun mate--confirm (command file)
+  "Ask the user whether to run COMMAND on FILE."
+  (y-or-n-p (format "Run `%s'%s? " command (if file (format " on %s" file) ""))))
+
+(defun mate--describe-run (run)
+  "Return a one-line description of RUN for the harness."
+  (let* ((cmd (intern (plist-get run :command)))
+         (doc (car (split-string (or (ignore-errors (documentation cmd t)) "") "\n"))))
+    (format "AI proposes `%s'%s%s%s%s" cmd
+            (if (plist-get run :file) (format " on %s" (plist-get run :file)) "")
+            (if (plist-get run :answers) (format " with answers %S" (plist-get run :answers)) "")
+            (if (string-empty-p doc) "" (format "  (%s)" doc))
+            (if (plist-get run :extra) "  [only the first command is used]" ""))))
+
+(declare-function magit-refresh "magit-mode")
+
+(defun mate--refresh-canvas ()
+  "Refresh the current buffer if a command may have changed what it shows.
+Only Magit buffers need this: a shell command run from them (such as
+git add) does not update them by itself."
+  (when (and (derived-mode-p 'magit-mode) (fboundp 'magit-refresh))
+    (magit-refresh)))
+
+(defun mate--execute (canvas run)
+  "Run RUN in CANVAS with the AI's answers.  Return a (TEXT . FACE) line.
+Deletes go to the trash; if that is impossible the command fails."
+  (let ((cmd (intern (plist-get run :command)))
+        (file (plist-get run :file)))
+    (with-current-buffer canvas
+      (if (and file (not (mate--goto-listed-file file)))
+          (cons (format "!! %s is no longer in the listing; nothing ran" file) 'error)
+        (let ((mate--answers (copy-sequence (plist-get run :answers)))
+              (delete-by-moving-to-trash t))
+          (pcase-dolist (`(,fn . ,advice) mate--answered-prompts)
+            (advice-add fn :around advice))
+          (unwind-protect
+              (condition-case err
+                  (progn
+                    (call-interactively cmd)
+                    (mate--refresh-canvas)
+                    (cons (format "-- ran `%s'%s" cmd
+                                  (if mate--answers
+                                      (format " (%d of the AI's answers were not used)"
+                                              (length mate--answers))
+                                    ""))
+                          'success))
+                (quit (cons (format "-- `%s' was interrupted" cmd) 'warning))
+                (error (cons (format "!! `%s' failed: %s" cmd (error-message-string err)) 'error)))
+            (pcase-dolist (`(,fn . ,advice) mate--answered-prompts)
+              (advice-remove fn advice))))))))
+
+(defun mate--run-reply (canvas parsed)
+  "Handle PARSED, the result of `mate--parse-run', for CANVAS.
+Report in the harness.  Return a list of the lines said."
+  (let ((say (lambda (text face) (mate--say text face) (cons text face))))
+    (if (not (car parsed))
+        (list (funcall say (format "-- the reply had a RUN block I could not use (%s); nothing ran"
+                                   (cdr parsed))
+                       'warning))
+      (let* ((run (cdr parsed))
+             (why (mate--check-run canvas run)))
+        (if why
+            (list (funcall say (format "-- REFUSED: %s" why) 'warning))
+          (let ((lines (list (funcall say (concat "-- " (mate--describe-run run)) 'bold))))
+            (redisplay t)
+            (if (mate--confirm (intern (plist-get run :command)) (plist-get run :file))
+                (let ((r (mate--execute canvas run)))
+                  (mate--say (car r) (cdr r))
+                  (append lines (list r)))
+              (append lines (list (funcall say "-- you declined; nothing ran" 'shadow))))))))))
+
+;;;; Harness buffer
+
+(defun mate--say (text &optional face)
+  "Insert TEXT above the prompt in the harness, in FACE."
+  (when (buffer-live-p mate--harness)
+    (with-current-buffer mate--harness
+      (let* ((inhibit-read-only t)
+             (at (save-excursion (goto-char (point-max)) (forward-line 0) (point)))
+             (starts (mapcar (lambda (w) (cons w (window-start w)))
+                             (get-buffer-window-list nil nil t))))
+        (save-excursion
+          (goto-char at)
+          (insert-before-markers (propertize (concat text "\n") 'face face)))
+        ;; `insert-before-markers' also drags a window start sitting at the
+        ;; prompt below the new text; put it back so the text stays visible.
+        (pcase-dolist (`(,w . ,start) starts)
+          (when (= start at) (set-window-start w at)))))))
+
+(defun mate--log (fmt &rest args)
+  "Append a line to the hidden agent log buffer."
+  (with-current-buffer (get-buffer-create " *mate-log*")
+    (goto-char (point-max))
+    (insert (format-time-string "%H:%M:%S ") (apply #'format fmt args) "\n")))
+
+(defun mate--header ()
+  "Header line for the harness."
+  (format " canvas: %s   agent: %s"
+          (condition-case err
+              (buffer-name (mate--canvas))
+            (user-error (concat "(" (error-message-string err) ")")))
+          (cond (mate--busy "working")
+                ((eq mate--state 'ready) "ready")
+                ((eq mate--state 'starting) "starting")
+                (t "off"))))
+
+;;;; Agent connection
+
+(defun mate--reset ()
+  "Forget the connection state."
+  (setq mate--state nil mate--busy nil
+        mate--client nil mate--session nil))
+
+(defun mate--fail (what err)
+  "Report failure WHAT with ERR in the harness and reset."
+  (mate--say (format "!! %s failed: %s" what (or (and (listp err) (map-elt err 'message)) err))
+                      'error)
+  (mate--log "%s failed: %S" what err)
+  (mate--stop)
+  (force-mode-line-update t))
+
+(defun mate--on-notification (note)
+  "Collect agent message text from NOTE."
+  (let ((upd (map-nested-elt note '(params update))))
+    (when (equal (map-elt upd 'sessionUpdate) "agent_message_chunk")
+      (setq mate--text
+            (concat mate--text (or (map-nested-elt upd '(content text)) ""))))))
+
+(defun mate--on-request (req)
+  "Refuse any request from the agent REQ; it should not need the client."
+  (mate--log "refused request %s" (map-elt req 'method))
+  (acp-send-response
+   :client mate--client
+   :response (if (equal (map-elt req 'method) "session/request_permission")
+                 (acp-make-session-request-permission-response
+                  :request-id (map-elt req 'id) :cancelled t)
+               `((:request-id . ,(map-elt req 'id))
+                 (:error . ,(acp-make-error :code -32601 :message "unsupported"))))))
+
+(defun mate--start (then)
+  "Start the agent and a session, then call THEN."
+  (setq mate--state 'starting
+        mate--client
+        (acp-make-client :command (car mate-agent-command)
+                         :command-params (cdr mate-agent-command)
+                         :environment-variables mate-agent-environment
+                         :context-buffer (get-buffer-create " *mate-acp*")))
+  (let ((client mate--client))
+    (acp-subscribe-to-notifications :client client :on-notification #'mate--on-notification)
+    (acp-subscribe-to-requests :client client :on-request #'mate--on-request)
+    ;; Agent stderr and progress logs arrive here; keep them out of the way.
+    (acp-subscribe-to-errors :client client
+                             :on-error (lambda (e) (mate--log "agent: %s" (map-elt e 'message))))
+    (acp-send-request
+     :client client
+     :request (acp-make-initialize-request
+               :protocol-version 1
+               :client-info '((name . "mate") (version . "0.1.0")))
+     :on-failure (lambda (e) (mate--fail "initialize" e))
+     :on-success
+     (lambda (_)
+       (acp-send-request
+        :client client
+        :request (acp-make-session-new-request
+                  :cwd temporary-file-directory
+                  :meta `((claudeCode . ((options . ((tools . [])))))
+                          (systemPrompt . ((append . ,mate--rules)))))
+        :on-failure (lambda (e) (mate--fail "session/new" e))
+        :on-success (lambda (r)
+                      (setq mate--session (map-elt r 'sessionId)
+                            mate--state 'ready)
+                      (funcall then)))))))
+
+(defun mate--finish (canvas)
+  "Apply the collected reply to CANVAS and report it."
+  (setq mate--busy nil)
+  (let* ((reply mate--text)
+         (blocks (mate--parse reply))
+         (parsed (mate--parse-run reply)))
+    (mate--log "reply: %S" reply)
+    (if (not (buffer-live-p canvas))
+        (mate--say "!! the canvas buffer is gone; nothing applied" 'error)
+      (dolist (line (mate--summary reply blocks (mate--apply canvas blocks)))
+        (mate--say (car line) (cdr line)))
+      (when parsed
+        (mate--run-reply canvas parsed))))
+  (force-mode-line-update t))
+
+(defun mate--dispatch (canvas prompt)
+  "Send PROMPT about CANVAS to the agent, starting it if needed."
+  (setq mate--busy t mate--text "")
+  (let ((send (lambda ()
+                (acp-send-request
+                 :client mate--client
+                 :request (acp-make-session-prompt-request
+                           :session-id mate--session
+                           :prompt (list `((type . "text") (text . ,prompt))))
+                 :on-failure (lambda (e) (mate--fail "request" e))
+                 :on-success (lambda (_) (mate--finish canvas))))))
+    (if (and (eq mate--state 'ready)
+             mate--client
+             (process-live-p (map-elt mate--client :process)))
+        (funcall send)
+      (mate--start send)))
+  (force-mode-line-update t))
+
+(defun mate--stop ()
+  "Stop the agent, making sure its processes are gone."
+  (when mate--client
+    (let ((proc (map-elt mate--client :process)))
+      (ignore-errors (acp-shutdown :client mate--client))
+      (when (processp proc)
+        (let ((err (get-process (concat (process-name proc) " stderr"))))
+          (when (process-live-p proc) (delete-process proc))
+          (when (and err (process-live-p err)) (delete-process err))))))
+  (mate--reset))
+
+;;;; Commands
+
+;;;; Prompt history
+
+(defvar-local mate--history nil "Sent requests, newest first.")
+(defvar-local mate--history-pos nil
+  "Index in `mate--history' being shown, or nil when typing.")
+(defvar-local mate--history-draft ""
+  "What was typed before browsing the history.")
+
+(defun mate--input-start ()
+  "Return the buffer position where the input after the prompt starts."
+  (save-excursion (goto-char (point-max)) (eshell-bol) (point)))
+
+(defun mate--show-input (text)
+  "Replace the current input with TEXT."
+  (let ((start (mate--input-start)))
+    (delete-region start (point-max))
+    (goto-char start)
+    (insert text)))
+
+(defun mate--on-input-line-p ()
+  "Return non-nil when point is on the last line, where the input is."
+  (>= (point) (save-excursion (goto-char (point-max)) (line-beginning-position))))
+
+(defun mate-previous-input ()
+  "Show the previous request; elsewhere in the buffer, move up a line."
+  (interactive)
+  (if (not (mate--on-input-line-p))
+      (call-interactively #'previous-line)
+    (let ((next (1+ (or mate--history-pos -1))))
+      (if (>= next (length mate--history))
+          (message "Beginning of history")
+        (unless mate--history-pos
+          (setq mate--history-draft
+                (buffer-substring-no-properties (mate--input-start) (point-max))))
+        (setq mate--history-pos next)
+        (mate--show-input (nth next mate--history))))))
+
+(defun mate-next-input ()
+  "Show the next request; elsewhere in the buffer, move down a line."
+  (interactive)
+  (cond
+   ((not (mate--on-input-line-p)) (call-interactively #'next-line))
+   ((null mate--history-pos) (message "End of history"))
+   (t (let ((prev (1- mate--history-pos)))
+        (setq mate--history-pos (and (>= prev 0) prev))
+        (mate--show-input
+         (if (>= prev 0) (nth prev mate--history) mate--history-draft))))))
+
+(defun mate--remember (text)
+  "Add TEXT to the history and stop browsing."
+  (unless (equal text (car mate--history))
+    (push text mate--history))
+  (setq mate--history-pos nil
+        mate--history-draft ""))
+
+(defun mate-send ()
+  "Send the line at the prompt to the AI."
+  (interactive)
+  (let* ((start (save-excursion (goto-char (point-max)) (eshell-bol) (point)))
+         (text (string-trim (buffer-substring-no-properties start (point-max)))))
+    (unless (string-empty-p text)
+      (when mate--busy
+        (user-error "Still working; C-c C-c cancels"))
+      (let* ((canvas (mate--canvas))
+             (prompt (mate--prompt canvas text)))
+        (delete-region start (point-max))
+        (mate--remember text)
+        (mate--say (concat "you> " text) 'bold)
+        (mate--dispatch canvas prompt)))))
+
+(defun mate-cancel ()
+  "Ask the agent to stop the current turn."
+  (interactive)
+  (if (and mate--busy mate--session)
+      (progn (acp-send-notification
+              :client mate--client
+              :notification (acp-make-session-cancel-notification
+                             :session-id mate--session :reason "user"))
+             (mate--say "-- cancel requested" 'shadow))
+    (message "Nothing to cancel")))
+
+(defvar-keymap mate-map
+  :doc "Keys in the harness buffer."
+  "RET" #'mate-send
+  "<up>" #'mate-previous-input
+  "<down>" #'mate-next-input
+  "M-p" #'mate-previous-input
+  "M-n" #'mate-next-input
+  "C-c C-c" #'mate-cancel)
+
+;; A minor mode, so these keys win over Eshell's own history keys
+;; (`eshell-hist-mode' binds <up> and M-p).
+(define-minor-mode mate-mode
+  "Keys of the AI harness buffer."
+  :keymap mate-map)
+
+(declare-function evil-local-set-key "evil-core")
+
+(defun mate--bind-evil-keys ()
+  "With Evil, make the arrow keys browse the history in normal state too."
+  (when (and (fboundp 'evil-local-set-key) (bound-and-true-p evil-local-mode))
+    (dolist (state '(normal insert))
+      (evil-local-set-key state (kbd "<up>") #'mate-previous-input)
+      (evil-local-set-key state (kbd "<down>") #'mate-next-input))))
+
+;;;###autoload
+(defun mate ()
+  "Open the AI harness in the selected window.
+Split the frame first (C-x 2 or C-x 3).  The buffer in the only other
+window is the canvas the AI edits."
+  (interactive)
+  (mate--canvas (selected-window))
+  (if (buffer-live-p mate--harness)
+      (switch-to-buffer mate--harness)
+    (let ((eshell-buffer-name mate-buffer-name)
+          (eshell-banner-message ""))
+      (eshell))
+    (setq mate--harness (current-buffer))
+    (visual-line-mode 1)
+    (mate-mode 1)
+    (mate--bind-evil-keys)
+    (setq-local header-line-format '(:eval (mate--header)))
+    (add-hook 'kill-buffer-hook #'mate--on-kill nil t)
+    (mate--say "Type a request and press RET. C-c C-c cancels." 'shadow)))
+
+(defun mate--on-kill ()
+  "Stop the agent when the harness is killed."
+  (mate--stop)
+  (setq mate--harness nil))
+
+(provide 'mate)
+;;; mate.el ends here

@@ -1,0 +1,490 @@
+;;; mate-tests.el --- Tests for mate  -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'ert)
+(require 'mate)
+
+(defmacro mate-test-with-buffer (text &rest body)
+  "Run BODY in a fresh, undo-enabled buffer named `canvas' holding TEXT."
+  (declare (indent 1))
+  `(let ((buf (generate-new-buffer "canvas")))
+     (unwind-protect
+         (with-current-buffer buf
+           (buffer-enable-undo)
+           (insert ,text)
+           (setq buffer-undo-list nil)
+           ,@body)
+       (kill-buffer buf))))
+
+(defun mate-test--block (old new)
+  (format "<<<<<<< SEARCH\n%s\n=======\n%s\n>>>>>>> REPLACE" old new))
+
+(ert-deftest mate-parse-blocks ()
+  (let ((reply (concat "Fixed it.\n\n"
+                       (mate-test--block "a\nb" "A\nB") "\n\nand\n\n"
+                       (mate-test--block "x" "") "\n")))
+    (should (equal (mate--parse reply) '(("a\nb" . "A\nB") ("x" . ""))))))
+
+(ert-deftest mate-parse-none-and-malformed ()
+  (should (null (mate--parse "Just an answer.")))
+  (should (null (mate--parse "<<<<<<< SEARCH\nx\n=======\ny\n"))))
+
+(ert-deftest mate-apply-unique ()
+  (mate-test-with-buffer "- Fridya\n- budjet\n- Monday\n"
+    (let ((r (mate--apply (current-buffer) '(("Fridya" . "Friday") ("budjet" . "budget")))))
+      (should (equal (car r) '("Fridya" "budjet")))
+      (should (null (cdr r)))
+      (should (equal (buffer-string) "- Friday\n- budget\n- Monday\n")))))
+
+(ert-deftest mate-apply-skips-missing-and-ambiguous ()
+  (mate-test-with-buffer "aa bb aa"
+    (let ((r (mate--apply (current-buffer) '(("zz" . "x") ("aa" . "x") ("" . "x") ("bb" . "BB")))))
+      (should (equal (car r) '("bb")))
+      (should (= (length (cdr r)) 3))
+      (should (string-match-p "not found" (nth 0 (cdr r))))
+      (should (string-match-p "2 places" (nth 1 (cdr r))))
+      (should (string-match-p "empty" (nth 2 (cdr r))))
+      (should (equal (buffer-string) "aa BB aa")))))
+
+(ert-deftest mate-apply-respects-hand-edit ()
+  "The AI read `world'; the user then changed it by hand."
+  (mate-test-with-buffer "hello there"
+    (let ((r (mate--apply (current-buffer) '(("world" . "moon")))))
+      (should (null (car r)))
+      (should (equal (buffer-string) "hello there")))))
+
+(ert-deftest mate-apply-read-only-is-skipped-not-fatal ()
+  (mate-test-with-buffer "keep"
+    (setq buffer-read-only t)
+    (let ((r (mate--apply (current-buffer) '(("keep" . "lose")))))
+      (should (null (car r)))
+      (should (string-match-p "read-only" (car (cdr r))))
+      (should (equal (buffer-string) "keep")))))
+
+(ert-deftest mate-apply-is-one-undo-step ()
+  (mate-test-with-buffer "one two three"
+    (let ((before (buffer-string)))
+      (mate--apply (current-buffer) '(("one" . "1") ("two" . "2") ("three" . "3")))
+      (should (equal (buffer-string) "1 2 3"))
+      ;; The command loop adds this boundary before `C-/'; batch Emacs has none.
+      (undo-boundary)
+      (let ((last-command nil)) (undo))
+      (should (equal (buffer-string) before)))))
+
+(ert-deftest mate-apply-ignores-narrowing ()
+  (mate-test-with-buffer "alpha\nbeta\ngamma\n"
+    (narrow-to-region 1 6)
+    (mate--apply (current-buffer) '(("gamma" . "GAMMA")))
+    (widen)
+    (should (equal (buffer-string) "alpha\nbeta\nGAMMA\n"))))
+
+(ert-deftest mate-prompt-contains-canvas-and-request ()
+  (mate-test-with-buffer "some text"
+    (let ((p (mate--prompt (current-buffer) "fix it")))
+      (should (string-match-p "<canvas name=\"canvas" p))
+      (should (string-match-p "some text" p))
+      (should (string-suffix-p "fix it" p)))))
+
+(ert-deftest mate-prompt-refuses-large-canvas ()
+  (mate-test-with-buffer (make-string 20 ?x)
+    (let ((mate-max-chars 10))
+      (should-error (mate--prompt (current-buffer) "x") :type 'user-error))))
+
+(ert-deftest mate-summary-reports-skips-and-malformed ()
+  (let* ((reply (concat "Done.\n" (mate-test--block "a" "b")))
+         (ok (mate--summary reply (mate--parse reply) '(("a") . nil)))
+         (bad (mate--summary reply (mate--parse reply) '(nil . ("text not found: \"a\""))))
+         (mal (mate--summary "<<<<<<< SEARCH\nx" nil '(nil . nil)))
+         (none (mate--summary "Just talk." nil '(nil . nil))))
+    (should (string-match-p "applied 1 edit;" (car (nth 1 ok))))
+    (should (string-match-p "SKIPPED 1" (car (nth 1 bad))))
+    (should (string-match-p "text not found" (car (nth 2 bad))))
+    (should (string-match-p "no complete block" (car (nth 1 mal))))
+    (should (equal (car (car none)) "ai> Just talk."))
+    (should (equal (car (nth 1 none)) "-- no edits"))))
+
+(ert-deftest mate-canvas-is-the-only-other-window ()
+  (let ((other (generate-new-buffer "other")))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (let ((self (selected-window)))
+            (should-error (mate--canvas self) :type 'user-error)
+            (let ((w2 (split-window-right)))
+              (set-window-buffer w2 other)
+              (should (eq (mate--canvas self) other))
+              (let ((w3 (split-window w2 nil 'below)))
+                (set-window-buffer w3 (current-buffer))
+                (should-error (mate--canvas self) :type 'user-error)))))
+      (kill-buffer other))))
+
+;;;; RUN blocks: parsing, allowed commands, checks, execution
+
+(defun mate-test--run (json)
+  (format "Text.\n<<<RUN %s RUN>>>\n" json))
+
+(ert-deftest mate-parse-run ()
+  (should (null (mate--parse-run "Just text.")))
+  (let ((r (mate--parse-run
+            (mate-test--run
+             "{\"command\": \"dired-do-rename\", \"file\": \"a.txt\", \"answers\": [\"b.txt\"]}"))))
+    (should (car r))
+    (should (equal (plist-get (cdr r) :command) "dired-do-rename"))
+    (should (equal (plist-get (cdr r) :file) "a.txt"))
+    (should (equal (plist-get (cdr r) :answers) '("b.txt"))))
+  (let ((r (mate--parse-run
+            (mate-test--run "{\"command\": \"save-buffer\", \"file\": null, \"answers\": []}"))))
+    (should (car r))
+    (should (null (plist-get (cdr r) :file)))
+    (should (null (plist-get (cdr r) :extra))))
+  (should-not (car (mate--parse-run (mate-test--run "{not json}"))))
+  (should-not (car (mate--parse-run (mate-test--run "{\"answers\": []}"))))
+  (should-not (car (mate--parse-run
+                    (mate-test--run "{\"command\": \"x\", \"answers\": [1]}"))))
+  (should-not (car (mate--parse-run "<<<RUN {\"command\": \"x\"}")))
+  (let ((r (mate--parse-run
+            (concat (mate-test--run "{\"command\": \"a\"}")
+                    (mate-test--run "{\"command\": \"b\"}")))))
+    (should (equal (plist-get (cdr r) :command) "a"))
+    (should (plist-get (cdr r) :extra))))
+
+(ert-deftest mate-summary-hides-run-block-and-no-edits-line ()
+  (let ((lines (mate--summary
+                (mate-test--run "{\"command\": \"save-buffer\"}") nil '(nil . nil))))
+    (should (equal (mapcar #'car lines) '("ai> Text.")))))
+
+(ert-deftest mate-prompt-names-file-and-modes ()
+  (mate-test-with-buffer "hi"
+    (text-mode)
+    (visual-line-mode 1)
+    (setq buffer-file-name "/tmp/some-file.txt")
+    (let ((p (mate--prompt (current-buffer) "x")))
+      (should (string-match-p "file=\"/tmp/some-file.txt\"" p))
+      (should (string-match-p "mode=\"text-mode\"" p))
+      (should (string-match-p "minor-modes=\"[^\"]*visual-line-mode" p)))
+    (set-buffer-modified-p nil)
+    (setq buffer-file-name nil)))
+
+(ert-deftest mate-mode-chain ()
+  (should (equal (mate--mode-chain 'emacs-lisp-mode)
+                 (list 'emacs-lisp-mode 'lisp-data-mode 'prog-mode))))
+
+(defmacro mate-test-with-dir (&rest body)
+  "Run BODY with `dir' bound to a temp directory holding a.txt, b.txt, notes.md."
+  (declare (indent 0))
+  `(let* ((dir (file-name-as-directory (make-temp-file "ecanvas" t)))
+          (trash (file-name-as-directory (make-temp-file "ecanvas-trash" t)))
+          (trash-directory trash)
+          (kill-buffer-query-functions nil))
+     (unwind-protect
+         (progn
+           (write-region "tiny\n" nil (concat dir "a.txt") nil 'silent)
+           (write-region "bbbb\n" nil (concat dir "b.txt") nil 'silent)
+           (write-region "nnnn\n" nil (concat dir "notes.md") nil 'silent)
+           ,@body)
+       (ignore-errors (kill-buffer (get-buffer (file-name-nondirectory (directory-file-name dir)))))
+       (delete-directory dir t)
+       (delete-directory trash t))))
+
+(defun mate-test--run-plist (cmd file answers)
+  (list :command cmd :file file :answers answers))
+
+(ert-deftest mate-allowed-commands-strict ()
+  (mate-test-with-dir
+    (let ((buf (dired-noselect dir)))
+      (unwind-protect
+          (let ((allowed (mate--allowed-commands buf)))
+            (should (memq 'dired-do-rename allowed))
+            (should (memq 'dired-create-directory allowed))
+            (should (memq 'shell-command allowed))
+            (should-not (memq 'eval-expression allowed))
+            (should-not (memq 'save-buffer allowed)))
+        (kill-buffer buf)))))
+
+(ert-deftest mate-allowed-commands-file-and-minor-modes ()
+  (mate-test-with-buffer "x"
+    (text-mode)
+    (visual-line-mode 1)
+    (let ((allowed (mate--allowed-commands (current-buffer))))
+      (should (memq 'visual-line-mode allowed))
+      (should-not (memq 'save-buffer allowed))
+      (should (memq 'shell-command allowed)))
+    (setq buffer-file-name "/tmp/x.txt")
+    (let ((allowed (mate--allowed-commands (current-buffer))))
+      (should (memq 'rename-visited-file allowed))
+      (should (memq 'save-buffer allowed)))
+    (set-buffer-modified-p nil)
+    (setq buffer-file-name nil)))
+
+(ert-deftest mate-check-run ()
+  (mate-test-with-dir
+    (let ((buf (dired-noselect dir)))
+      (unwind-protect
+          (let ((ok (lambda (cmd file) (mate--check-run
+                                        buf (mate-test--run-plist cmd file nil)))))
+            (should (null (funcall ok "dired-do-rename" "a.txt")))
+            (should (null (funcall ok "dired-do-rename" ".")))
+            (should (string-match-p "not in the directory listing" (funcall ok "dired-do-rename" "nope.txt")))
+            (should (string-match-p "not in the directory listing" (funcall ok "dired-do-rename" "../x")))
+            (should (string-match-p "not a known Emacs command" (funcall ok "no-such-command-xyz" nil)))
+            (should (string-match-p "not a known Emacs command" (funcall ok "dired-get-filename" nil)))
+            (should (string-match-p "not a command of this buffer" (funcall ok "eval-expression" nil)))
+            (let ((mate-command-scope 'any))
+              (should (null (funcall ok "eval-expression" nil))))
+            (with-temp-buffer
+              (setq-local mate-command-scope 'any)
+              (should (string-match-p "only applies to a Dired"
+                                      (mate--check-run
+                                       (current-buffer)
+                                       (mate-test--run-plist "save-buffer" "a.txt" nil))))))
+        (kill-buffer buf)))))
+
+(defun mate-test--execute (buf cmd file answers &optional confirm)
+  "Execute CMD in Dired BUF; CONFIRM (default t) is the user's answer."
+  (cl-letf (((symbol-function 'mate--confirm) (lambda (&rest _) (if (eq confirm 'no) nil t))))
+    (let ((run (mate-test--run-plist cmd file answers)))
+      (if (mate--confirm (intern cmd) file)
+          (mate--execute buf run)
+        (cons "declined" 'shadow)))))
+
+(ert-deftest mate-execute-rename-mkdir-copy ()
+  (mate-test-with-dir
+    (let ((buf (dired-noselect dir)))
+      (unwind-protect
+          (progn
+            (should (eq (cdr (mate-test--execute buf "dired-do-rename" "a.txt" '("alpha.txt")))
+                        'success))
+            (should (file-exists-p (concat dir "alpha.txt")))
+            (should-not (file-exists-p (concat dir "a.txt")))
+            (should (eq (cdr (mate-test--execute buf "dired-create-directory" nil '("box")))
+                        'success))
+            (should (file-directory-p (concat dir "box")))
+            (should (eq (cdr (mate-test--execute buf "dired-do-copy" "b.txt" '("box/")))
+                        'success))
+            (should (file-exists-p (concat dir "box/b.txt")))
+            (should (file-exists-p (concat dir "b.txt"))))
+        (kill-buffer buf)))))
+
+(ert-deftest mate-execute-delete-goes-to-trash ()
+  (mate-test-with-dir
+    (let ((buf (dired-noselect dir))
+          (delete-by-moving-to-trash nil))
+      (unwind-protect
+          (progn
+            (should (eq (cdr (mate-test--execute buf "dired-do-delete" "notes.md" '("yes")))
+                        'success))
+            (should-not (file-exists-p (concat dir "notes.md")))
+            (should (directory-files trash nil "notes")))
+        (kill-buffer buf)))))
+
+(ert-deftest mate-execute-declined-runs-nothing ()
+  (mate-test-with-dir
+    (let ((buf (dired-noselect dir)))
+      (unwind-protect
+          (progn
+            (mate-test--execute buf "dired-do-delete" "notes.md" '("yes") 'no)
+            (should (file-exists-p (concat dir "notes.md"))))
+        (kill-buffer buf)))))
+
+(ert-deftest mate-execute-missing-and-unused-answers ()
+  (mate-test-with-dir
+    (let ((buf (dired-noselect dir)))
+      (unwind-protect
+          (progn
+            (let ((r (mate-test--execute buf "dired-do-rename" "a.txt" nil)))
+              (should (eq (cdr r) 'error))
+              (should (string-match-p "more input than the AI gave" (car r)))
+              (should (file-exists-p (concat dir "a.txt"))))
+            (let ((r (mate-test--execute buf "dired-do-rename" "a.txt" '("z.txt" "extra"))))
+              (should (eq (cdr r) 'success))
+              (should (string-match-p "1 of the AI's answers were not used" (car r))))
+            (dolist (pair mate--answered-prompts)
+              (should-not (advice-member-p (cdr pair) (car pair)))))
+        (kill-buffer buf)))))
+
+(ert-deftest mate-execute-shell-command-whole-folder ()
+  (mate-test-with-dir
+    (let ((buf (dired-noselect dir)))
+      (unwind-protect
+          (progn
+            (should (null (mate--check-run
+                           buf (mate-test--run-plist "shell-command" nil '("ls")))))
+            (let ((r (mate-test--execute buf "shell-command" nil '("ls"))))
+              (should (eq (cdr r) 'success))
+              (with-current-buffer "*Shell Command Output*"
+                (should (string-match-p "a.txt" (buffer-string)))
+                (should (string-match-p "notes.md" (buffer-string))))))
+        (kill-buffer buf)))))
+
+(ert-deftest mate-execute-refuses-vanished-file ()
+  (mate-test-with-dir
+    (let ((buf (dired-noselect dir)))
+      (unwind-protect
+          (progn
+            (delete-file (concat dir "a.txt"))
+            (with-current-buffer buf (revert-buffer))
+            (let ((r (mate-test--execute buf "dired-do-rename" "a.txt" '("x"))))
+              (should (eq (cdr r) 'error))
+              (should (string-match-p "no longer in the listing" (car r)))))
+        (kill-buffer buf)))))
+
+(ert-deftest mate-execute-file-buffer-rename ()
+  (mate-test-with-dir
+    (let ((buf (find-file-noselect (concat dir "a.txt"))))
+      (unwind-protect
+          (progn
+            (should (null (mate--check-run
+                           buf (mate-test--run-plist "rename-visited-file" nil '("renamed.txt")))))
+            (should (eq (cdr (mate-test--execute buf "rename-visited-file" nil '("renamed.txt")))
+                        'success))
+            (should (file-exists-p (concat dir "renamed.txt")))
+            (should-not (file-exists-p (concat dir "a.txt")))
+            (should (equal (buffer-file-name buf) (concat dir "renamed.txt"))))
+        (kill-buffer buf)))))
+
+(ert-deftest mate-history-browse ()
+  (with-temp-buffer
+    (setq-local mate--history nil)
+    (insert "$ ")
+    (cl-letf (((symbol-function 'eshell-bol) (lambda () (goto-char 3))))
+      (let ((input (lambda () (buffer-substring-no-properties 3 (point-max)))))
+        (mate--remember "first")
+        (mate--remember "second")
+        (mate--remember "second")
+        (should (equal mate--history '("second" "first")))
+        (insert "draft")
+        (mate-previous-input)
+        (should (equal (funcall input) "second"))
+        (mate-previous-input)
+        (should (equal (funcall input) "first"))
+        (mate-previous-input)
+        (should (equal (funcall input) "first"))
+        (mate-next-input)
+        (should (equal (funcall input) "second"))
+        (mate-next-input)
+        (should (equal (funcall input) "draft"))
+        (mate-next-input)
+        (should (equal (funcall input) "draft"))))))
+
+(ert-deftest mate-prompt-includes-selection ()
+  (mate-test-with-buffer "alpha beta gamma"
+    (should-not (string-match-p "<selection>" (mate--prompt (current-buffer) "x")))
+    (set-mark 7)
+    (goto-char 11)
+    (setq mark-active t)
+    (should (equal (mate--selection (current-buffer)) '(7 . 11)))
+    (let ((p (mate--prompt (current-buffer) "upcase it")))
+      (should (string-match-p "<selection>\nbeta\n</selection>\n\nupcase it\\'" p)))
+    (setq mark-active nil)
+    (should-not (mate--selection (current-buffer)))))
+
+(defvar evil-visual-beginning)
+(defvar evil-visual-end)
+
+(ert-deftest mate-selection-uses-evil-visual-markers ()
+  ;; What a mouse click into the harness leaves behind: the canvas is
+  ;; still in visual state (and highlighted), but the mark is inactive
+  ;; and point sits elsewhere.  Evil's markers are what is shown.
+  (mate-test-with-buffer "one\ntwo\nthree\nfour\n"
+    (set-mark 1)
+    (goto-char 15)
+    (setq mark-active nil)
+    (setq-local evil-visual-beginning (copy-marker 5))
+    (setq-local evil-visual-end (copy-marker 15))
+    (cl-letf (((symbol-function 'evil-visual-state-p) (lambda (&rest _) t)))
+      (should (equal (mate--selection (current-buffer)) '(5 . 15)))
+      (should (string-match-p "<selection>\ntwo\nthree\n\n</selection>"
+                              (mate--prompt (current-buffer) "x"))))
+    ;; Out of visual state the stale markers are ignored.
+    (cl-letf (((symbol-function 'evil-visual-state-p) (lambda (&rest _) nil)))
+      (should-not (mate--selection (current-buffer))))))
+
+(ert-deftest mate-selection-real-evil-visual-line ()
+  (skip-unless (require 'evil nil t))
+  (mate-test-with-buffer "one\ntwo\nthree\nfour\n"
+    (switch-to-buffer (current-buffer))
+    (evil-local-mode 1)
+    (goto-char 5)
+    (evil-visual-line)
+    (evil-next-line)
+    (evil-visual-refresh)
+    ;; Simulate leaving the window by a mouse click.
+    (setq mark-active nil)
+    (goto-char 15)
+    (should (equal (mate--selection (current-buffer)) '(5 . 15)))))
+
+(ert-deftest mate-refresh-canvas-only-for-magit ()
+  (let (calls)
+    (cl-letf (((symbol-function 'magit-refresh) (lambda () (push 'refreshed calls))))
+      (with-temp-buffer (mate--refresh-canvas))
+      (should-not calls)
+      (with-temp-buffer
+        (define-derived-mode mate-test-magit-mode special-mode "x")
+        (put 'mate-test-magit-mode 'derived-mode-parent 'magit-mode)
+        (mate-test-magit-mode)
+        (mate--refresh-canvas)
+        (should (equal calls '(refreshed)))))))
+
+(ert-deftest mate-key-list-and-question-prompt ()
+  (let ((map (make-sparse-keymap)) (inner (make-sparse-keymap)))
+    (define-key map (kbd "M") #'forward-word)
+    (define-key inner (kbd "a") #'backward-word)
+    (define-key map (kbd "x") inner)
+    (mate-test-with-buffer "text"
+      (use-local-map map)
+      (let ((keys (mate--key-list (current-buffer))))
+        (should (string-match-p "^M  forward-word$" keys))
+        (should (string-match-p "^x a  backward-word$" keys)))
+      (should (string-match-p "<keys>\n[^<]*M  forward-word"
+                              (mate--prompt (current-buffer) "which key adds a remote?")))
+      (should-not (string-match-p "<keys>" (mate--prompt (current-buffer) "fix the typo")))
+      (let ((mate-max-key-chars 5))
+        (should (string-suffix-p "..." (mate--key-list (current-buffer))))))))
+
+(ert-deftest mate-layout-lines-reads-transient-layout ()
+  (let ((layout [2 nil ([transient-column (:description "Args")
+                         ((transient-switch :key "-f" :description "Fetch after add"
+                                            :argument "-f" :command transient:x:-f))]
+                        [transient-column nil
+                         ((transient-suffix :key "a" :description "Add" :command my-add)
+                          (transient-suffix :key "r" :command my-rename))])]))
+    (should (equal (mate--layout-lines layout)
+                   '("-f  Fetch after add  (-f)" "a  Add  [my-add]" "r  [my-rename]")))))
+
+(ert-deftest mate-layout-lines-reads-older-transient-layout ()
+  ;; Emacs 29's built-in Transient stores suffixes as (LEVEL CLASS PLIST).
+  (let ((layout '([1 transient-columns nil
+                   ([1 transient-column (:description "Actions")
+                    ((1 transient-suffix (:key "a" :description "Add" :command my-add))
+                     (1 transient-switch (:key "-f" :description "Fetch" :argument "--fetch"
+                                               :command transient:m:--fetch)))])])))
+    (should (equal (mate--layout-lines layout)
+                   '("a  Add  [my-add]" "-f  Fetch  (--fetch)")))))
+
+(ert-deftest mate-menu-ranking-uses-stems-and-whole-words ()
+  (should (equal (mate--question-words "which key amends the last commit")
+                 '("amend" "last" "commit")))
+  (should (> (mate--menu-score '("amend") '("a  Amend  [m-amend]"))
+             (mate--menu-score '("amend") '("a  Amendment  [m-x]"))))
+  (should (= 0 (mate--menu-score '("zzz") '("a  Add  [m-add]")))))
+
+(ert-deftest mate-relevant-menus-from-real-transient ()
+  (skip-unless (and (require 'transient nil t) (fboundp 'transient-define-prefix)))
+  ;; `eval': the macro must not be expanded before `transient' is loaded.
+  (eval '(transient-define-prefix mate-test-menu ()
+           "Test menu."
+           [["Actions" ("a" "Add a remote" mate-test-add)
+             ("r" "Rename it" mate-test-rename)]])
+        t)
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "M") #'mate-test-menu)
+    (mate-test-with-buffer "x"
+      (use-local-map map)
+      (let ((m (mate--relevant-menus (current-buffer) "which key adds a remote")))
+        (should (string-match-p "== mate-test-menu (open with `M`)" m))
+        (should (string-match-p "a  Add a remote  \\[mate-test-add\\]" m)))
+      (should (string-empty-p (mate--relevant-menus (current-buffer) "zzzz qqqq"))))))
+
+(provide 'mate-tests)
+;;; mate-tests.el ends here
