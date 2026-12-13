@@ -486,5 +486,86 @@
         (should (string-match-p "a  Add a remote  \\[mate-test-add\\]" m)))
       (should (string-empty-p (mate--relevant-menus (current-buffer) "zzzz qqqq"))))))
 
+;;;; Markdown tables in replies
+
+(defconst mate-test--table
+  "| # | Command | Key |\n|---|---|---|\n| 1 | `dired-find-file` | `RET` |\n| 10 | **up** | ^ |")
+
+(ert-deftest mate-tables-align-columns-and-strip-markers ()
+  (let ((out (mate--render-tables mate-test--table 80)))
+    (should (equal (split-string out "\n")
+                   '(" #  │ Command         │ Key"
+                     "────┼─────────────────┼────"
+                     " 1  │ dired-find-file │ RET"
+                     " 10 │ up              │ ^")))
+    (should (eq (get-text-property (string-search "dired" out) 'face out)
+                'font-lock-constant-face))
+    (should (memq 'bold (ensure-list (get-text-property 1 'face out))))))
+
+(ert-deftest mate-tables-wide-characters-and-alignment ()
+  (should (equal (split-string
+                  (mate--render-tables "| Ñame | Été | 日本 |\n|:--|:-:|--:|\n| ñañaña | é | x |" 80)
+                  "\n")
+                 '(" Ñame   │ Été │ 日本"
+                   "────────┼─────┼─────"
+                   " ñañaña │  é  │    x"))))
+
+(ert-deftest mate-tables-wrap-cells-to-width ()
+  (let* ((text "| k | what |\n|---|---|\n| a | one two three four five six |\n| b | x |")
+         (lines (split-string (mate--render-tables text 20) "\n")))
+    (should (seq-every-p (lambda (l) (<= (string-width l) 20)) lines))
+    (should (equal (car lines) " k │ what"))
+    (should (member " a │ one two three" lines))
+    (should (member "   │ four five six" lines))
+    ;; Header rule, then a rule between rows because one wraps.
+    (should (= 2 (seq-count (lambda (l) (string-prefix-p "─" l)) lines)))))
+
+(ert-deftest mate-tables-malformed-are-left-alone ()
+  (dolist (text '("| a | b |\n| 1 | 2 |"              ; no separator row
+                  "| a | b |\n|---|---|\n| 1 |"       ; ragged
+                  "| a | b |\n|---|---|"              ; no body
+                  "| a | b |\n|-x-|---|\n| 1 | 2 |"   ; bad separator
+                  "```\n| a | b |\n|---|---|\n| 1 | 2 |\n```" ; code fence
+                  "Plain text, no table.\n- a bullet\n**bold** and `code`\n"
+                  "|"))
+    (should (equal (mate--render-tables text 40) text))))
+
+(ert-deftest mate-tables-escaped-and-code-pipes-and-empty-cells ()
+  (should (equal (split-string
+                  (mate--render-tables "| a | b |\n|---|---|\n| x \\| y | `p|q` |\n|  | z |" 80)
+                  "\n")
+                 '(" a     │ b" "───────┼────" " x | y │ p|q" "       │ z"))))
+
+(ert-deftest mate-tables-two-tables-and-end-without-newline ()
+  (let ((out (mate--render-tables
+              (concat "Intro\n" mate-test--table "\n\nMiddle\n" mate-test--table) 80)))
+    (should (= 2 (seq-count (lambda (l) (string-prefix-p "────┼" l)) (split-string out "\n"))))
+    (should (string-prefix-p "Intro\n #  │" out))
+    (should (string-match-p "\n\nMiddle\n #  │" out))
+    (should (string-suffix-p " 10 │ up              │ ^" out))))
+
+(ert-deftest mate-summary-renders-tables-only-for-display ()
+  (let* ((reply (concat mate-test--table "\n" (mate-test--block "a" "b")))
+         (lines (mate--summary reply (mate--parse reply) '(("a") . nil))))
+    (should (string-prefix-p "ai>\n #  │ Command" (car (car lines))))
+    ;; The edit itself is untouched.
+    (should (equal (mate--parse reply) '(("a" . "b"))))))
+
+(ert-deftest mate-reports-name-the-canvas ()
+  (let* ((reply "Done.\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE")
+         (named (mate--summary reply (mate--parse reply) '(("a") . nil) "test.org"))
+         (plain (mate--summary reply (mate--parse reply) '(("a") . nil))))
+    (should (string-match-p "applied 1 edit in test.org;" (car (car (last named)))))
+    (should (string-match-p "applied 1 edit; C-/" (car (car (last plain))))))
+  (with-temp-buffer
+    (rename-buffer "magit: test")
+    (let ((run '(:command "shell-command" :file nil :answers ("ls"))))
+      (should (string-match-p "in magit: test" (mate--describe-run run (current-buffer))))
+      (should-not (string-match-p " in " (mate--describe-run run))))
+    (let (asked)
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (p) (setq asked p) nil)))
+        (mate--confirm 'shell-command nil (current-buffer)))
+      (should (string-match-p "Run `shell-command' in magit: test (" asked)))))
+
 (provide 'mate-tests)
 ;;; mate-tests.el ends here

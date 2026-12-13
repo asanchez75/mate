@@ -25,6 +25,7 @@ You also need the agent: `npm install -g @agentclientprotocol/claude-agent-acp`.
 ## How it works
 
 - Each request sends the canvas text plus your sentence to the agent. Its own tools are switched off, so it cannot touch files.
+- Markdown tables in the AI's answer are shown with aligned columns, fitted to the harness width when the reply arrives (long cells wrap inside their column); backticks and `**` inside tables become colours. This is display only. Other Markdown, and tables that do not parse cleanly, show as written.
 - It replies with SEARCH/REPLACE blocks. Emacs applies a block only if its SEARCH text occurs exactly once in the canvas, so your hand edits are never overwritten. Skipped blocks are reported in the harness. Trust that report over the AI's wording, which may claim success.
 
 ## Commands

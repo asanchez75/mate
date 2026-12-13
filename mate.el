@@ -451,27 +451,187 @@ Return (APPLIED . SKIPPED): the SEARCH texts applied, and reasons skipped."
           (accept-change-group cg))))
     (cons (nreverse applied) (nreverse skipped))))
 
-(defun mate--summary (reply blocks result)
-  "Return harness lines (TEXT . FACE) for REPLY, BLOCKS and apply RESULT."
-  (let* ((prose (string-trim (replace-regexp-in-string
+;;;; Markdown tables in replies (display only)
+
+(defun mate--table-cells (line)
+  "Split the pipe-table row LINE into trimmed cells, or return nil.
+A pipe escaped as \\| or inside backticks does not split a cell."
+  (when (string-match "\\`[ \t]*|" line)
+    (let ((i (match-end 0)) (n (length line)) cell cells code)
+      (while (< i n)
+        (let ((c (aref line i)))
+          (cond ((and (eq c ?\\) (< (1+ i) n) (eq (aref line (1+ i)) ?|))
+                 (push ?| cell) (setq i (1+ i)))
+                ((and (eq c ?|) (not code))
+                 (push (string-trim (concat (nreverse cell))) cells)
+                 (setq cell nil))
+                (t (when (eq c ?`) (setq code (not code)))
+                   (push c cell))))
+        (setq i (1+ i)))
+      (unless (string-blank-p (concat cell))
+        (push (string-trim (concat (nreverse cell))) cells))
+      (nreverse cells))))
+
+(defun mate--table-inline (cell)
+  "Return CELL with `code' and **bold** markers replaced by faces."
+  (let ((start 0) out)
+    (while (string-match "`\\([^`]+\\)`\\|\\*\\*\\([^*]+\\)\\*\\*" cell start)
+      (push (substring cell start (match-beginning 0)) out)
+      (push (if (match-beginning 1)
+                (propertize (match-string 1 cell) 'face 'font-lock-constant-face)
+              (propertize (match-string 2 cell) 'face 'bold))
+            out)
+      (setq start (match-end 0)))
+    (apply #'concat (nreverse (cons (substring cell start) out)))))
+
+(defun mate--wrap-cell (s width)
+  "Return the lines of S word-wrapped to WIDTH columns (at least one line)."
+  (let (lines cur)
+    (dolist (w (split-string s " +" t))
+      (while (> (string-width w) width)
+        (when cur (push cur lines) (setq cur nil))
+        (let ((head (truncate-string-to-width w width)))
+          (when (string-empty-p head) (setq head (substring w 0 1)))
+          (push head lines)
+          (setq w (substring w (length head)))))
+      (cond ((null cur) (setq cur w))
+            ((<= (+ (string-width cur) 1 (string-width w)) width)
+             (setq cur (concat cur " " w)))
+            (t (push cur lines) (setq cur w))))
+    (nreverse (cons (or cur "") lines))))
+
+(defun mate--table-widths (natural minimum avail)
+  "Return column widths that sum to at most AVAIL, or nil if none is readable.
+NATURAL are the widths without wrapping, MINIMUM those of each column's
+longest word.  The widest columns are narrowed first, not below MINIMUM
+if that fits, else not below 4 (long words are then cut)."
+  (if (<= (apply #'+ natural) avail)
+      natural
+    (let* ((words-fit (<= (apply #'+ minimum) avail))
+           (lo (if words-fit minimum (make-list (length natural) 0)))
+           (fit (lambda (cap) (cl-mapcar (lambda (w l) (max l (min w cap))) natural lo)))
+           (cap (apply #'max natural)))
+      (while (and (> cap 1) (> (apply #'+ (funcall fit cap)) avail))
+        (setq cap (1- cap)))
+      (when (and (<= (apply #'+ (funcall fit cap)) avail) (or words-fit (>= cap 4)))
+        (let ((spare (- avail (apply #'+ (funcall fit cap)))))
+          (cl-mapcar (lambda (w l)
+                       (let ((x (max l (min w cap))))
+                         (if (and (< x w) (> spare 0)) (progn (setq spare (1- spare)) (1+ x)) x)))
+                     natural lo))))))
+
+(defun mate--table (lines width)
+  "Lay out the pipe table LINES in at most WIDTH columns; nil if malformed.
+Cells too wide for WIDTH are word-wrapped inside their column."
+  (let* ((rows (mapcar #'mate--table-cells lines))
+         (n (length (car rows)))
+         (sep (nth 1 rows)))
+    (when (and (> n 0) (cddr rows)
+               (seq-every-p (lambda (r) (= (length r) n)) rows)
+               (seq-every-p (lambda (c) (string-match-p "\\`:?-+:?\\'" c)) sep))
+      (let* ((aligns (mapcar (lambda (c) (cond ((string-match-p "\\`:.*:\\'" c) 'center)
+                                               ((string-suffix-p ":" c) 'right)))
+                             sep))
+             (rows (mapcar (lambda (r) (mapcar #'mate--table-inline r))
+                           (cons (car rows) (cddr rows))))
+             (word-of (lambda (c) (apply #'max 0 (mapcar #'string-width (split-string c " +" t)))))
+             (col-max (lambda (f rs) (apply #'cl-mapcar
+                                            (lambda (&rest col) (apply #'max 1 (mapcar f col)))
+                                            rs)))
+             (natural (funcall col-max #'string-width rows))
+             (avail (- width 1 (* 3 (1- n))))
+             ;; When narrowing, headers may wrap at their spaces first.
+             (ws (if (<= (apply #'+ natural) avail)
+                     natural
+                   (or (mate--table-widths
+                        (cl-mapcar #'max (funcall col-max word-of (list (car rows)))
+                                   (funcall col-max #'string-width (cdr rows)))
+                        (funcall col-max word-of rows) avail)
+                       natural)))
+             (bar (propertize " │ " 'face 'shadow))
+             (rule (propertize (concat "─" (mapconcat (lambda (w) (make-string w ?─)) ws "─┼─"))
+                               'face 'shadow))
+             (cells (mapcar (lambda (r) (cl-mapcar #'mate--wrap-cell r ws)) rows))
+             (multi (seq-some (lambda (r) (seq-some #'cdr r)) (cdr cells)))
+             out)
+        (dolist (c (car cells))
+          (dolist (l c) (add-face-text-property 0 (length l) 'bold t l)))
+        (seq-do-indexed
+         (lambda (row i)
+           (when (or (= i 1) (and multi (> i 1))) (push rule out))
+           (dotimes (k (apply #'max (mapcar #'length row)))
+             (push (string-trim-right
+                    (concat " " (mapconcat
+                                 (lambda (cw)
+                                   (let* ((s (or (nth k (car cw)) ""))
+                                          (pad (- (nth 1 cw) (string-width s)))
+                                          (left (pcase (nth 2 cw)
+                                                  ('right pad) ('center (/ pad 2)) (_ 0))))
+                                     (concat (make-string left ?\s) s
+                                             (make-string (- pad left) ?\s))))
+                                 (cl-mapcar #'list row ws aligns)
+                                 bar)))
+                   out)))
+         cells)
+        (string-join (nreverse out) "\n")))))
+
+(defun mate--render-tables (text width)
+  "Return TEXT with its Markdown pipe tables laid out in at most WIDTH columns.
+Only for display.  Text outside tables, tables inside code fences and
+tables that do not parse cleanly are returned unchanged."
+  (if (not (string-match-p "^[ \t]*|" text))
+      text
+    (let ((lines (split-string text "\n")) out fence)
+      (while lines
+        (let ((line (pop lines)))
+          (cond ((string-match-p "\\`[ \t]*```" line)
+                 (setq fence (not fence))
+                 (push line out))
+                ((and (not fence) (string-match-p "\\`[ \t]*|" line))
+                 (let ((block (list line)))
+                   (while (and lines (string-match-p "\\`[ \t]*|" (car lines)))
+                     (push (pop lines) block))
+                   (setq block (nreverse block))
+                   (push (or (ignore-errors (mate--table block width))
+                             (string-join block "\n"))
+                         out)))
+                (t (push line out)))))
+      (string-join (nreverse out) "\n"))))
+
+(defun mate--harness-width ()
+  "Return the usable text width of the harness window, or 80."
+  (let ((w (and (buffer-live-p mate--harness) (get-buffer-window mate--harness t))))
+    (if w (window-max-chars-per-line w) 80)))
+
+(defun mate--summary (reply blocks result &optional canvas-name)
+  "Return harness lines (TEXT . FACE) for REPLY, BLOCKS and apply RESULT.
+CANVAS-NAME, if given, is named in the report of the applied edits."
+  (let* ((where (if canvas-name (format " in %s" canvas-name) ""))
+         (prose (string-trim (replace-regexp-in-string
                               mate--run-re ""
                               (replace-regexp-in-string mate--block-re "" reply))))
+         (shown (mate--render-tables prose (mate--harness-width)))
          (applied (length (car result)))
          (skipped (cdr result)))
     (append
-     (unless (string-empty-p prose) (list (cons (concat "ai> " prose) 'font-lock-doc-face)))
+     (unless (string-empty-p prose)
+       ;; A table at the very start goes on its own line, below "ai>".
+       (list (cons (concat (if (and (string-prefix-p "|" prose) (not (string-prefix-p "|" shown)))
+                               "ai>\n" "ai> ")
+                           shown)
+                   'font-lock-doc-face)))
      (cond
       ((and (null blocks) (string-match-p "<<<<<<<" reply))
        (list (cons "-- the reply had an edit marker but no complete block; nothing applied" 'warning)))
       ((and (null blocks) (string-match-p "<<<RUN" reply)) nil)
       ((null blocks) (list (cons "-- no edits" 'shadow)))
       (skipped
-       (cons (cons (format "-- applied %d, SKIPPED %d (the AI's wording may claim otherwise):"
-                           applied (length skipped))
+       (cons (cons (format "-- applied %d%s, SKIPPED %d (the AI's wording may claim otherwise):"
+                           applied where (length skipped))
                    'warning)
              (mapcar (lambda (s) (cons (concat "   " s) 'warning)) skipped)))
-      (t (list (cons (format "-- applied %d edit%s; C-/ in the canvas undoes them"
-                             applied (if (= applied 1) "" "s"))
+      (t (list (cons (format "-- applied %d edit%s%s; C-/ in the canvas undoes them"
+                             applied (if (= applied 1) "" "s") where)
                      'success)))))))
 
 ;;;; Running Emacs commands
@@ -594,16 +754,23 @@ Unlike `expand-file-name', this keeps \".\" and \"..\" findable."
   "Prompt functions answered from the AI's answers while its command runs.
 Other kinds of prompt, such as single-key choices, still reach the user.")
 
-(defun mate--confirm (command file)
-  "Ask the user whether to run COMMAND on FILE."
-  (y-or-n-p (format "Run `%s'%s? " command (if file (format " on %s" file) ""))))
+(defun mate--confirm (command file &optional canvas)
+  "Ask the user whether to run COMMAND on FILE, naming the CANVAS buffer.
+The directory is shown too, since that is where a shell command runs."
+  (y-or-n-p (format "Run `%s'%s%s? " command (if file (format " on %s" file) "")
+                    (if (buffer-live-p canvas)
+                        (format " in %s (%s)" (buffer-name canvas)
+                                (abbreviate-file-name
+                                 (buffer-local-value 'default-directory canvas)))
+                      ""))))
 
-(defun mate--describe-run (run)
-  "Return a one-line description of RUN for the harness."
+(defun mate--describe-run (run &optional canvas)
+  "Return a one-line description of RUN for the harness, naming CANVAS."
   (let* ((cmd (intern (plist-get run :command)))
          (doc (car (split-string (or (ignore-errors (documentation cmd t)) "") "\n"))))
-    (format "AI proposes `%s'%s%s%s%s" cmd
+    (format "AI proposes `%s'%s%s%s%s%s" cmd
             (if (plist-get run :file) (format " on %s" (plist-get run :file)) "")
+            (if (buffer-live-p canvas) (format " in %s" (buffer-name canvas)) "")
             (if (plist-get run :answers) (format " with answers %S" (plist-get run :answers)) "")
             (if (string-empty-p doc) "" (format "  (%s)" doc))
             (if (plist-get run :extra) "  [only the first command is used]" ""))))
@@ -657,9 +824,9 @@ Report in the harness.  Return a list of the lines said."
              (why (mate--check-run canvas run)))
         (if why
             (list (funcall say (format "-- REFUSED: %s" why) 'warning))
-          (let ((lines (list (funcall say (concat "-- " (mate--describe-run run)) 'bold))))
+          (let ((lines (list (funcall say (concat "-- " (mate--describe-run run canvas)) 'bold))))
             (redisplay t)
-            (if (mate--confirm (intern (plist-get run :command)) (plist-get run :file))
+            (if (mate--confirm (intern (plist-get run :command)) (plist-get run :file) canvas)
                 (let ((r (mate--execute canvas run)))
                   (mate--say (car r) (cdr r))
                   (append lines (list r)))
@@ -677,7 +844,10 @@ Report in the harness.  Return a list of the lines said."
                              (get-buffer-window-list nil nil t))))
         (save-excursion
           (goto-char at)
-          (insert-before-markers (propertize (concat text "\n") 'face face)))
+          ;; Append FACE so faces inside TEXT (rendered tables) still show.
+          (let ((s (concat text "\n")))
+            (when face (add-face-text-property 0 (length s) face t s))
+            (insert-before-markers s)))
         ;; `insert-before-markers' also drags a window start sitting at the
         ;; prompt below the new text; put it back so the text stays visible.
         (pcase-dolist (`(,w . ,start) starts)
@@ -776,7 +946,12 @@ Report in the harness.  Return a list of the lines said."
     (mate--log "reply: %S" reply)
     (if (not (buffer-live-p canvas))
         (mate--say "!! the canvas buffer is gone; nothing applied" 'error)
-      (dolist (line (mate--summary reply blocks (mate--apply canvas blocks)))
+      (unless (eq canvas (ignore-errors (mate--canvas)))
+        (mate--say (format "-- note: %s is no longer the buffer in the other window; the reply goes to it anyway"
+                           (buffer-name canvas))
+                   'warning))
+      (dolist (line (mate--summary reply blocks (mate--apply canvas blocks)
+                                   (buffer-name canvas)))
         (mate--say (car line) (cdr line)))
       (when parsed
         (mate--run-reply canvas parsed))))
@@ -880,7 +1055,7 @@ Report in the harness.  Return a list of the lines said."
              (prompt (mate--prompt canvas text)))
         (delete-region start (point-max))
         (mate--remember text)
-        (mate--say (concat "you> " text) 'bold)
+        (mate--say (format "you> %s   [canvas: %s]" text (buffer-name canvas)) 'bold)
         (mate--dispatch canvas prompt)))))
 
 (defun mate-cancel ()
