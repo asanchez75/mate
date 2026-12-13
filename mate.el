@@ -70,6 +70,27 @@ The default blanks the API key so the agent uses your subscription login."
   "Most characters of Transient menus attached to a question about keys."
   :type 'integer)
 
+(defcustom mate-send-scope 'excerpt
+  "What is sent to the AI when text is selected in the canvas.
+`excerpt': the selection plus `mate-context-lines' lines (at most
+`mate-context-chars' characters) on each side.  `full': always the whole
+accessible canvas (the way mate behaved before excerpts)."
+  :type '(choice (const :tag "Selection and its surroundings" excerpt)
+                 (const :tag "Whole canvas" full)))
+
+(defcustom mate-context-lines 20
+  "Lines of context sent before and after a selection."
+  :type 'integer)
+
+(defcustom mate-context-chars 2000
+  "Most characters of context sent before and after a selection."
+  :type 'integer)
+
+(defcustom mate-confirm-chars 20000
+  "Ask once per canvas buffer and session before sending more than this.
+Counts the characters of the canvas text actually sent."
+  :type 'integer)
+
 (defcustom mate-buffer-name "*mate*"
   "Name of the harness buffer."
   :type 'string)
@@ -99,6 +120,13 @@ you and needs a y/n confirmation before it runs."
   "You help the user edit the buffer shown in an Emacs window. Each message holds the buffer \
 between <canvas> tags (the tag names its file, major mode and active minor modes), then the \
 user's request. You have no tools and cannot run code.
+The <canvas> tag may say scope=\"excerpt: lines A-B of N\" or scope=\"narrowed: ...\": then you see \
+only part of the buffer, and lines like [... 230 lines omitted ...] stand for text you cannot \
+see. Never assume what is omitted and never write an omission marker in a replacement. If the \
+request needs a part you cannot see (the whole file, for example), say that you only see an \
+excerpt and ask the user to deselect it (for scope \"narrowed\" say widen the buffer instead; \
+never suggest widening for an excerpt). A SEARCH block may only quote text you were shown. If \
+the tag says unchanged=\"true\", the buffer is exactly as in your previous message.
 If a <selection> follows the canvas, it is the text the user has highlighted in the canvas, \
 and the request is about it: change only that text, using an edit block whose SEARCH is taken \
 from the selection (for example to change case, rewrite or translate it).
@@ -148,6 +176,12 @@ succeeded: the editor reports what happened."
 (defvar mate--state nil "One of nil, `starting', `ready'.")
 (defvar mate--busy nil "Non-nil while a request is in flight.")
 (defvar mate--text "" "Reply text collected so far.")
+(defvar mate--last-sent nil
+  "(BUFFER . MD5) of the canvas text last sent, to avoid resending it unchanged.")
+(defvar mate--confirmed nil
+  "Canvas buffers whose large send the user already approved this session.")
+(defvar mate--outside-count 0
+  "Edits of the last `mate--apply' that fell outside the user's selection.")
 
 ;;;; Canvas lookup, parsing and applying edits
 
@@ -367,25 +401,121 @@ at most four, best first, within `mate-max-menu-chars'."
           (concat (substring out 0 mate-max-menu-chars) "\n...")
         out))))
 
-(defun mate--prompt (canvas text)
-  "Return the message for CANVAS (a buffer) and the user's request TEXT."
+(defconst mate--omission-re "\\[\\.\\.\\. [0-9]+ lines? omitted \\.\\.\\.\\]"
+  "Matches the marker that stands for text left out of an excerpt.")
+
+(defun mate--excerpt-bounds (sel lo hi)
+  "Return (START . END) of the context around SEL = (BEG . END) in LO..HI.
+Current buffer.  Lines are `mate-context-lines', capped by
+`mate-context-chars'; the selection itself is always inside."
+  (save-excursion
+    (let (start end)
+      (goto-char (car sel))
+      (forward-line (- mate-context-lines))
+      (setq start (max lo (point) (- (car sel) mate-context-chars)))
+      (goto-char start)
+      (unless (bolp)
+        (forward-line 1)
+        (setq start (min (point) (car sel))))
+      (goto-char (cdr sel))
+      (forward-line mate-context-lines)
+      (end-of-line)
+      (setq end (min hi (point) (+ (cdr sel) mate-context-chars)))
+      (goto-char end)
+      (unless (or (eolp) (>= end hi))
+        (when (search-backward "\n" (cdr sel) t) (setq end (point))))
+      ;; Do not announce an omission of nothing but blank space.
+      (when (string-blank-p (buffer-substring-no-properties lo start)) (setq start lo))
+      (when (string-blank-p (buffer-substring-no-properties end hi)) (setq end hi))
+      (cons start end))))
+
+(defun mate--make-scope (canvas)
+  "Decide what of CANVAS is sent, and return it as a plist.
+:kind is `full', `narrowed' or `excerpt'; :beg and :end are markers around
+the text the AI is shown (edits may only touch it); :sel-beg/:sel-end
+mark the selection; :text is the canvas text to send; :lines describes
+the range.  The markers are valid until the reply is handled."
   (with-current-buffer canvas
-    (let ((size (buffer-size)))
-      (when (> size mate-max-chars)
-        (user-error "Canvas has %d chars; the limit is %d (`mate-max-chars')"
-                    size mate-max-chars))
-      (format "<canvas name=\"%s\" file=\"%s\" mode=\"%s\" minor-modes=\"%s\">\n%s\n</canvas>\n\n%s"
+    (let* ((lo (point-min)) (hi (point-max))
+           (sel (and (eq mate-send-scope 'excerpt)
+                     (let ((s (mate--selection canvas)))
+                       (and s (let ((b (max lo (car s))) (e (min hi (cdr s))))
+                                (and (< b e) (cons b e)))))))
+           (bounds (and sel (mate--excerpt-bounds sel lo hi)))
+           (excerpt (and bounds (or (> (car bounds) lo) (< (cdr bounds) hi))))
+           (start (if excerpt (car bounds) lo))
+           (end (if excerpt (cdr bounds) hi))
+           (line (lambda (pos) (line-number-at-pos pos t)))
+           (total (save-restriction (widen) (funcall line (point-max))))
+           (before (and excerpt (> start lo) (count-lines lo start)))
+           (after (and excerpt (< end hi) (count-lines (min (1+ end) hi) hi)))
+           (kind (cond (excerpt 'excerpt) ((buffer-narrowed-p) 'narrowed) (t 'full)))
+           (mk (lambda (pos type) (let ((m (copy-marker pos type))) m))))
+      (list :kind kind
+            :beg (funcall mk start nil) :end (funcall mk end t)
+            :sel-beg (and sel (funcall mk (car sel) nil))
+            :sel-end (and sel (funcall mk (cdr sel) t))
+            :lines (format "lines %d-%d of %d" (funcall line start) (funcall line end) total)
+            :text (concat
+                   (and before (format "[... %d line%s omitted ...]\n" before
+                                       (if (= before 1) "" "s")))
+                   (buffer-substring-no-properties start end)
+                   (and after (format "\n[... %d line%s omitted ...]" after
+                                      (if (= after 1) "" "s"))))))))
+
+(defun mate--size-note (chars)
+  "Return a short size description for CHARS characters sent."
+  (let ((k (lambda (n) (if (< n 10000)
+                           (replace-regexp-in-string "\\.0k" "k" (format "%.1fk" (/ n 1000.0)))
+                         (format "%dk" (/ n 1000))))))
+    (if (< chars 4000)
+        (format "%d chars" chars)
+      (format "%s chars, ~%s-%s tokens" (funcall k chars)
+              (funcall k (/ chars 4)) (funcall k (/ chars 3))))))
+
+(defun mate--scope-note (scope)
+  "Return the description of SCOPE shown in the harness."
+  (let ((kind (plist-get scope :kind)))
+    (format "%s%s"
+            (if (eq kind 'full) "" (format "%s %s, " kind (plist-get scope :lines)))
+            (mate--size-note (length (plist-get scope :text))))))
+
+(defun mate--prompt (canvas text &optional scope)
+  "Return the message for CANVAS (a buffer) and the user's request TEXT.
+SCOPE is what `mate--make-scope' returned; it is made here if nil."
+  (let* ((scope (or scope (mate--make-scope canvas)))
+         (kind (plist-get scope :kind))
+         (body (plist-get scope :text))
+         (digest (md5 body))
+         (unchanged (equal mate--last-sent (cons canvas digest))))
+    (when (> (length body) mate-max-chars)
+      (user-error "The canvas text to send has %d chars; the limit is %d (`mate-max-chars'); select the part you want edited"
+                  (length body) mate-max-chars))
+    (with-current-buffer canvas
+      (format "<canvas name=\"%s\" file=\"%s\" mode=\"%s\" minor-modes=\"%s\" scope=\"%s\"%s>\n%s\n</canvas>\n\n%s"
               (buffer-name)
               (or buffer-file-name (and (derived-mode-p 'dired-mode) default-directory) "none")
               major-mode
               (mapconcat #'symbol-name (mate--active-minor-modes) ", ")
-              (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))
+              (if (eq kind 'full) "full" (format "%s: %s" kind (plist-get scope :lines)))
+              (if unchanged " unchanged=\"true\"" "")
+              (if unchanged
+                  (format "(unchanged since your previous message: the same %d characters)"
+                          (length body))
+                body)
               (concat
-               (let ((sel (mate--selection canvas)))
-                 (if sel
-                     (format "<selection>\n%s\n</selection>\n\n"
-                             (buffer-substring-no-properties (car sel) (cdr sel)))
-                   ""))
+               (let ((sel (and (plist-get scope :sel-beg)
+                               (cons (marker-position (plist-get scope :sel-beg))
+                                     (marker-position (plist-get scope :sel-end))))))
+                 (if (and (null sel) (not (eq mate-send-scope 'excerpt)))
+                     (let ((s (mate--selection canvas)))
+                       (if s (format "<selection>\n%s\n</selection>\n\n"
+                                     (buffer-substring-no-properties (car s) (cdr s)))
+                         ""))
+                   (if sel
+                       (format "<selection>\n%s\n</selection>\n\n"
+                               (buffer-substring-no-properties (car sel) (cdr sel)))
+                     "")))
                (if (string-match-p mate--question-re text)
                    (let ((menus (mate--relevant-menus canvas text)))
                      (concat (format "<keys>\n%s\n</keys>\n\n" (mate--key-list canvas))
@@ -407,37 +537,63 @@ at most four, best first, within `mate-max-menu-chars'."
   (let ((one (replace-regexp-in-string "\n" "\\\\n" text)))
     (format "\"%s\"" (truncate-string-to-width one 40 nil nil "..."))))
 
-(defun mate--hits (text)
-  "Return the start positions of TEXT in the current buffer."
+(defun mate--hits (text &optional beg end)
+  "Return the start positions of TEXT in the current buffer, within BEG..END.
+BEG and END default to the whole buffer, narrowing ignored."
   (let ((case-fold-search nil) hits)
     (save-excursion
       (save-restriction
         (widen)
-        (goto-char (point-min))
-        (while (search-forward text nil t)
+        (goto-char (or beg (point-min)))
+        (while (search-forward text end t)
           (push (match-beginning 0) hits))))
     hits))
 
-(defun mate--apply (canvas blocks)
+(defun mate--apply (canvas blocks &optional scope)
   "Apply BLOCKS to CANVAS as one undo step.
-Return (APPLIED . SKIPPED): the SEARCH texts applied, and reasons skipped."
+Edits may only touch the text the AI was shown: the range between the
+markers of SCOPE (from `mate--make-scope'), or, without SCOPE, the
+accessible part of the buffer.  SEARCH is checked for uniqueness inside
+that range.  Return (APPLIED . SKIPPED): the SEARCH texts applied, and
+reasons skipped.  `mate--outside-count' is set to the number of applied
+edits outside the selection."
   (let (applied skipped)
+    (setq mate--outside-count 0)
     (with-current-buffer canvas
-      (let ((cg (prepare-change-group)))
+      (let* ((beg (if scope (marker-position (plist-get scope :beg)) (point-min)))
+             (end (if scope (marker-position (plist-get scope :end)) (point-max)))
+             (kind (and scope (plist-get scope :kind)))
+             (cg (prepare-change-group)))
         (activate-change-group cg)
         (unwind-protect
             (pcase-dolist (`(,old . ,new) blocks)
               (condition-case err
-                  (let ((hits (unless (string-empty-p old) (mate--hits old))))
+                  (let ((hits (unless (string-empty-p old) (mate--hits old beg end))))
                     (cond
                      ((string-empty-p old) (push "empty search text" skipped))
+                     ((string-match-p mate--omission-re new)
+                      (push (format "replacement contains an omission marker: %s"
+                                    (mate--snippet old))
+                            skipped))
                      ((null hits)
-                      (push (format "text not found: %s" (mate--snippet old)) skipped))
+                      (push (if (mate--hits old)
+                                (format "text found only outside what the AI was shown (%s): %s"
+                                        (if (eq kind 'narrowed)
+                                            "widen the buffer first"
+                                          "deselect to send the whole canvas")
+                                        (mate--snippet old))
+                              (format "text not found: %s" (mate--snippet old)))
+                            skipped))
                      ((cdr hits)
                       (push (format "text matches %d places: %s" (length hits)
                                     (mate--snippet old))
                             skipped))
-                     (t (save-excursion
+                     (t (when (and scope (plist-get scope :sel-beg)
+                                   (or (< (car hits) (marker-position (plist-get scope :sel-beg)))
+                                       (> (+ (car hits) (length old))
+                                          (marker-position (plist-get scope :sel-end)))))
+                          (cl-incf mate--outside-count))
+                        (save-excursion
                           (save-restriction
                             (widen)
                             (goto-char (car hits))
@@ -603,9 +759,10 @@ tables that do not parse cleanly are returned unchanged."
   (let ((w (and (buffer-live-p mate--harness) (get-buffer-window mate--harness t))))
     (if w (window-max-chars-per-line w) 80)))
 
-(defun mate--summary (reply blocks result &optional canvas-name)
+(defun mate--summary (reply blocks result &optional canvas-name outside)
   "Return harness lines (TEXT . FACE) for REPLY, BLOCKS and apply RESULT.
-CANVAS-NAME, if given, is named in the report of the applied edits."
+CANVAS-NAME, if given, is named in the report of the applied edits.
+OUTSIDE is the number of applied edits that fell outside the selection."
   (let* ((where (if canvas-name (format " in %s" canvas-name) ""))
          (prose (string-trim (replace-regexp-in-string
                               mate--run-re ""
@@ -630,9 +787,13 @@ CANVAS-NAME, if given, is named in the report of the applied edits."
                            applied where (length skipped))
                    'warning)
              (mapcar (lambda (s) (cons (concat "   " s) 'warning)) skipped)))
-      (t (list (cons (format "-- applied %d edit%s%s; C-/ in the canvas undoes them"
+      (t (cons (cons (format "-- applied %d edit%s%s; C-/ in the canvas undoes them"
                              applied (if (= applied 1) "" "s") where)
-                     'success)))))))
+                     'success)
+               (when (and outside (> outside 0))
+                 (list (cons (format "-- %d of them %s outside your selection (in the context around it)"
+                                     outside (if (= outside 1) "was" "were"))
+                             'warning)))))))))
 
 ;;;; Running Emacs commands
 
@@ -863,7 +1024,8 @@ Report in the harness.  Return a list of the lines said."
   "Header line for the harness."
   (format " canvas: %s   agent: %s"
           (condition-case err
-              (buffer-name (mate--canvas))
+              (let ((c (mate--canvas)))
+                (concat (buffer-name c) (if (mate--selection c) " [selection]" "")))
             (user-error (concat "(" (error-message-string err) ")")))
           (cond (mate--busy "working")
                 ((eq mate--state 'ready) "ready")
@@ -875,7 +1037,8 @@ Report in the harness.  Return a list of the lines said."
 (defun mate--reset ()
   "Forget the connection state."
   (setq mate--state nil mate--busy nil
-        mate--client nil mate--session nil))
+        mate--client nil mate--session nil
+        mate--last-sent nil mate--confirmed nil))
 
 (defun mate--fail (what err)
   "Report failure WHAT with ERR in the harness and reset."
@@ -937,8 +1100,9 @@ Report in the harness.  Return a list of the lines said."
                             mate--state 'ready)
                       (funcall then)))))))
 
-(defun mate--finish (canvas)
-  "Apply the collected reply to CANVAS and report it."
+(defun mate--finish (canvas &optional scope)
+  "Apply the collected reply to CANVAS and report it.
+SCOPE is what was sent (see `mate--make-scope')."
   (setq mate--busy nil)
   (let* ((reply mate--text)
          (blocks (mate--parse reply))
@@ -950,15 +1114,23 @@ Report in the harness.  Return a list of the lines said."
         (mate--say (format "-- note: %s is no longer the buffer in the other window; the reply goes to it anyway"
                            (buffer-name canvas))
                    'warning))
-      (dolist (line (mate--summary reply blocks (mate--apply canvas blocks)
-                                   (buffer-name canvas)))
-        (mate--say (car line) (cdr line)))
+      (let ((result (mate--apply canvas blocks scope)))
+        (mate--log "applied=%d skipped=%d outside=%d run=%s"
+                   (length (car result)) (length (cdr result)) mate--outside-count
+                   (and parsed t))
+        (dolist (line (mate--summary reply blocks result (buffer-name canvas)
+                                     mate--outside-count))
+          (mate--say (car line) (cdr line))))
       (when parsed
         (mate--run-reply canvas parsed))))
+  (when scope
+    (dolist (k '(:beg :end :sel-beg :sel-end))
+      (when (markerp (plist-get scope k)) (set-marker (plist-get scope k) nil))))
   (force-mode-line-update t))
 
-(defun mate--dispatch (canvas prompt)
-  "Send PROMPT about CANVAS to the agent, starting it if needed."
+(defun mate--dispatch (canvas prompt &optional scope)
+  "Send PROMPT about CANVAS to the agent, starting it if needed.
+SCOPE is passed on to `mate--finish'."
   (setq mate--busy t mate--text "")
   (let ((send (lambda ()
                 (acp-send-request
@@ -967,7 +1139,7 @@ Report in the harness.  Return a list of the lines said."
                            :session-id mate--session
                            :prompt (list `((type . "text") (text . ,prompt))))
                  :on-failure (lambda (e) (mate--fail "request" e))
-                 :on-success (lambda (_) (mate--finish canvas))))))
+                 :on-success (lambda (_) (mate--finish canvas scope))))))
     (if (and (eq mate--state 'ready)
              mate--client
              (process-live-p (map-elt mate--client :process)))
@@ -1043,6 +1215,29 @@ Report in the harness.  Return a list of the lines said."
   (setq mate--history-pos nil
         mate--history-draft ""))
 
+(defun mate--free-scope (scope)
+  "Release the markers of SCOPE."
+  (dolist (k '(:beg :end :sel-beg :sel-end))
+    (when (markerp (plist-get scope k)) (set-marker (plist-get scope k) nil))))
+
+(defun mate--confirm-size (canvas scope)
+  "Ask once per CANVAS and session before sending a large SCOPE.
+Signal a `user-error' when declined; the typed request stays at the prompt."
+  (let ((n (length (plist-get scope :text))))
+    (when (and (> n mate-confirm-chars) (not (memq canvas mate--confirmed)))
+      (if (y-or-n-p (format "Send %s of %s to the AI? " (mate--size-note n) (buffer-name canvas)))
+          (push canvas mate--confirmed)
+        (mate--free-scope scope)
+        (user-error "Not sent")))))
+
+(defun mate-new-session ()
+  "Make the AI forget this conversation, including old copies of the canvas.
+The harness stays open; the next request starts a fresh session."
+  (interactive)
+  (when mate--busy (user-error "Still working; C-c C-c cancels"))
+  (mate--stop)
+  (mate--say "-- new session: the AI starts fresh with your next request" 'shadow))
+
 (defun mate-send ()
   "Send the line at the prompt to the AI."
   (interactive)
@@ -1052,11 +1247,19 @@ Report in the harness.  Return a list of the lines said."
       (when mate--busy
         (user-error "Still working; C-c C-c cancels"))
       (let* ((canvas (mate--canvas))
-             (prompt (mate--prompt canvas text)))
+             (scope (mate--make-scope canvas))
+             (prompt (condition-case err (mate--prompt canvas text scope)
+                       (user-error (mate--free-scope scope) (signal (car err) (cdr err))))))
+        (mate--confirm-size canvas scope)
         (delete-region start (point-max))
         (mate--remember text)
-        (mate--say (format "you> %s   [canvas: %s]" text (buffer-name canvas)) 'bold)
-        (mate--dispatch canvas prompt)))))
+        (mate--say (format "you> %s   [canvas: %s, %s]" text (buffer-name canvas)
+                           (mate--scope-note scope))
+                   'bold)
+        (mate--log "send: kind=%s chars=%d" (plist-get scope :kind)
+                   (length (plist-get scope :text)))
+        (setq mate--last-sent (cons canvas (md5 (plist-get scope :text))))
+        (mate--dispatch canvas prompt scope)))))
 
 (defun mate-cancel ()
   "Ask the agent to stop the current turn."
@@ -1076,7 +1279,8 @@ Report in the harness.  Return a list of the lines said."
   "<down>" #'mate-next-input
   "M-p" #'mate-previous-input
   "M-n" #'mate-next-input
-  "C-c C-c" #'mate-cancel)
+  "C-c C-c" #'mate-cancel
+  "C-c C-n" #'mate-new-session)
 
 ;; A minor mode, so these keys win over Eshell's own history keys
 ;; (`eshell-hist-mode' binds <up> and M-p).

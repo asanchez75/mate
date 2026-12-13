@@ -72,12 +72,15 @@
       (let ((last-command nil)) (undo))
       (should (equal (buffer-string) before)))))
 
-(ert-deftest mate-apply-ignores-narrowing ()
-  (mate-test-with-buffer "alpha\nbeta\ngamma\n"
+(ert-deftest mate-apply-respects-narrowing ()
+  "Hidden text is neither sent nor edited."
+  (mate-test-with-buffer "alpha beta gamma"
     (narrow-to-region 1 6)
-    (mate--apply (current-buffer) '(("gamma" . "GAMMA")))
+    (let ((r (mate--apply (current-buffer) '(("gamma" . "GAMMA") ("alpha" . "ALPHA")))))
+      (should (equal (car r) '("alpha")))
+      (should (= 1 (length (cdr r)))))
     (widen)
-    (should (equal (buffer-string) "alpha\nbeta\nGAMMA\n"))))
+    (should (equal (buffer-string) "ALPHA beta gamma"))))
 
 (ert-deftest mate-prompt-contains-canvas-and-request ()
   (mate-test-with-buffer "some text"
@@ -566,6 +569,157 @@
       (cl-letf (((symbol-function 'y-or-n-p) (lambda (p) (setq asked p) nil)))
         (mate--confirm 'shell-command nil (current-buffer)))
       (should (string-match-p "Run `shell-command' in magit: test (" asked)))))
+
+;;;; Excerpts, scope, size
+
+(defun mate-test--lines (n &optional prefix)
+  "Return N numbered lines `PREFIX 1' ... as one string."
+  (mapconcat (lambda (i) (format "%s %d" (or prefix "line") i)) (number-sequence 1 n) "\n"))
+
+(defun mate-test--select-text (text)
+  "Make TEXT in the current buffer the active region."
+  (goto-char (point-min))
+  (search-forward text)
+  (set-mark (match-beginning 0))
+  (goto-char (match-end 0))
+  (setq mark-active t))
+
+(ert-deftest mate-scope-excerpt-around-selection ()
+  (mate-test-with-buffer (concat (mate-test--lines 100) "\n")
+    (mate-test--select-text "line 50")
+    (let* ((mate-context-lines 3)
+           (scope (mate--make-scope (current-buffer)))
+           (text (plist-get scope :text)))
+      (should (eq (plist-get scope :kind) 'excerpt))
+      (should (string-prefix-p "[... 46 lines omitted ...]\nline 47\nline 48" text))
+      (should (string-match-p "line 53\n\\[\\.\\.\\. 47 lines omitted \\.\\.\\.\\]\\'" text))
+      (should (equal (plist-get scope :lines) "lines 47-53 of 101"))
+      (mate--free-scope scope))))
+
+(ert-deftest mate-scope-whole-buffer-when-context-covers-it ()
+  (mate-test-with-buffer (concat (mate-test--lines 10) "\n")
+    (mate-test--select-text "line 5")
+    (let ((scope (mate--make-scope (current-buffer))))
+      (should (eq (plist-get scope :kind) 'full))
+      (should-not (string-match-p "omitted" (plist-get scope :text)))
+      (should (plist-get scope :sel-beg))
+      (mate--free-scope scope))))
+
+(ert-deftest mate-scope-character-cap-for-long-lines ()
+  (let ((long (make-string 5000 ?x)))
+    (mate-test-with-buffer (mapconcat #'identity (list long long "TARGET line" long long) "\n")
+      (mate-test--select-text "TARGET")
+      (let* ((mate-context-chars 100)
+             (scope (mate--make-scope (current-buffer)))
+             (text (plist-get scope :text)))
+        (should (< (length text) 400))
+        (should (string-match-p "TARGET" text))
+        (mate--free-scope scope)))))
+
+(ert-deftest mate-scope-send-full-switch-and-no-selection ()
+  (mate-test-with-buffer (concat (mate-test--lines 100) "\n")
+    (mate-test--select-text "line 50")
+    (let ((mate-send-scope 'full))
+      (let ((scope (mate--make-scope (current-buffer))))
+        (should (eq (plist-get scope :kind) 'full))
+        (should (string-match-p "line 1\n" (plist-get scope :text)))
+        (should (string-match-p "<selection>" (mate--prompt (current-buffer) "x" scope)))))
+    (setq mark-active nil)
+    (should (eq (plist-get (mate--make-scope (current-buffer)) :kind) 'full))))
+
+(ert-deftest mate-scope-narrowed-sends-only-visible-text ()
+  (mate-test-with-buffer (concat (mate-test--lines 20) "\n")
+    (goto-char (point-min)) (forward-line 4)
+    (let ((a (point))) (forward-line 3) (narrow-to-region a (point)))
+    (let* ((scope (mate--make-scope (current-buffer)))
+           (p (mate--prompt (current-buffer) "x" scope)))
+      (should (eq (plist-get scope :kind) 'narrowed))
+      (should (string-match-p "scope=\"narrowed: lines 5-8 of 21\"" p))
+      (should-not (string-match-p "line 1\n" p))
+      (should (string-match-p "line 6" p)))))
+
+(ert-deftest mate-apply-in-scope-unique-even-if-duplicated-outside ()
+  (mate-test-with-buffer (concat "return nil;\n" (mate-test--lines 30) "\nreturn nil;\n")
+    (mate-test--select-text "line 15")
+    (let* ((mate-context-lines 2)
+           (scope (mate--make-scope (current-buffer))))
+      ;; Whole buffer: the text occurs twice.  In scope: not at all.
+      (should (equal (cdr (mate--apply (current-buffer) '(("return nil;" . "x")) scope))
+                     '("text found only outside what the AI was shown (deselect to send the whole canvas): \"return nil;\"")))
+      (let ((r (mate--apply (current-buffer) '(("line 14\nline 15" . "L14\nL15")) scope)))
+        (should (equal (car r) '("line 14\nline 15")))
+        (should (= mate--outside-count 1)))
+      (mate--free-scope scope))))
+
+(ert-deftest mate-apply-whole-line-search-inside-excerpt-and-counts-outside ()
+  (mate-test-with-buffer "alpha budget beta\nsecond line\nthird line\n"
+    (mate-test--select-text "budget")
+    (let ((scope (mate--make-scope (current-buffer))))
+      ;; SEARCH widened to the whole line: allowed, but reported as outside the selection.
+      (let ((r (mate--apply (current-buffer) '(("alpha budget beta" . "alpha BUDGET beta")) scope)))
+        (should (equal (car r) '("alpha budget beta")))
+        (should (= mate--outside-count 1)))
+      (let ((r (mate--apply (current-buffer) '(("BUDGET" . "Budget")) scope)))
+        (should (car r))
+        (should (= mate--outside-count 0)))
+      (mate--free-scope scope))))
+
+(ert-deftest mate-apply-refuses-omission-marker-in-replacement ()
+  (mate-test-with-buffer "one two three"
+    (let ((r (mate--apply (current-buffer) '(("two" . "[... 5 lines omitted ...]")))))
+      (should (null (car r)))
+      (should (string-match-p "omission marker" (car (cdr r))))
+      (should (equal (buffer-string) "one two three")))))
+
+(ert-deftest mate-scope-markers-follow-edits-at-the-end ()
+  (mate-test-with-buffer "aaa bbb ccc"
+    (let ((scope (mate--make-scope (current-buffer))))
+      (mate--apply (current-buffer) '(("ccc" . "CCCCCC")) scope)
+      (should (= (marker-position (plist-get scope :end)) (point-max)))
+      (let ((r (mate--apply (current-buffer) '(("CCCCCC" . "z")) scope)))
+        (should (car r)))
+      (mate--free-scope scope))))
+
+(ert-deftest mate-prompt-unchanged-canvas-notice ()
+  (mate-test-with-buffer "same text here"
+    (let* ((scope (mate--make-scope (current-buffer)))
+           (first (mate--prompt (current-buffer) "x" scope)))
+      (should (string-match-p "same text here" first))
+      (should-not (string-match-p "unchanged=" first))
+      (let ((mate--last-sent (cons (current-buffer) (md5 (plist-get scope :text)))))
+        (let ((again (mate--prompt (current-buffer) "y" scope)))
+          (should (string-match-p "unchanged=\"true\"" again))
+          (should-not (string-match-p "same text here" again))))
+      (mate--free-scope scope))))
+
+(ert-deftest mate-confirm-size-asks-once-and-can-decline ()
+  (mate-test-with-buffer (make-string 300 ?x)
+    (let ((mate-confirm-chars 100) (mate--confirmed nil) (asked 0) (answer t))
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (_) (cl-incf asked) answer)))
+        (let ((scope (mate--make-scope (current-buffer))))
+          (mate--confirm-size (current-buffer) scope)
+          (mate--confirm-size (current-buffer) scope)
+          (should (= asked 1))
+          (setq mate--confirmed nil answer nil)
+          (should-error (mate--confirm-size (current-buffer) scope) :type 'user-error)
+          (mate--free-scope scope))))))
+
+(ert-deftest mate-size-note-and-summary-outside-line ()
+  (should (equal (mate--size-note 900) "900 chars"))
+  (should (equal (mate--size-note 12000) "12k chars, ~3k-4k tokens"))
+  (let ((lines (mate--summary "Ok.\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE"
+                              '(("a" . "b")) '(("a") . nil) "n.txt" 1)))
+    (should (seq-some (lambda (l) (string-match-p "was outside your selection" (car l))) lines))))
+
+(ert-deftest mate-prompt-limit-applies-to-what-is-sent ()
+  (mate-test-with-buffer (concat (mate-test--lines 20000) "\n")
+    (let ((mate-max-chars 50000))
+      (should-error (mate--prompt (current-buffer) "x") :type 'user-error)
+      (mate-test--select-text "line 10000")
+      (let* ((scope (mate--make-scope (current-buffer)))
+             (p (mate--prompt (current-buffer) "x" scope)))
+        (should (< (length p) 5000))
+        (mate--free-scope scope)))))
 
 (provide 'mate-tests)
 ;;; mate-tests.el ends here

@@ -39,6 +39,17 @@ You also need the agent: `npm install -g @agentclientprotocol/claude-agent-acp`.
 - Modes that keep their state in a variable with a different name (for example `auto-fill-mode`) are not seen as active minor modes. Commands from libraries that are not loaded are refused.
 - Some mode commands run shell code (`dired-do-shell-command`, or the whole `evil-` namespace if you use Evil). The `y/n` prompt is the only guard for those.
 
+## Size and tokens
+
+- **With a selection, mate sends an excerpt**: the selection plus `mate-context-lines` (20) lines on each side, at most `mate-context-chars` (2000) characters per side, with markers such as `[... 230 lines omitted ...]`. The AI is told it sees only part of the buffer. Set `mate-send-scope` to `full` to always send the whole canvas.
+- **Edits may only touch text the AI was shown.** Uniqueness of the SEARCH text is checked inside that range, so text that also occurs elsewhere in the file no longer blocks an edit. The AI may widen its SEARCH to a whole line; the report then says how many edits fell outside your selection. A SEARCH text found only outside what was shown is refused with a hint.
+- **Narrowing is respected**: only the visible part is sent and edited.
+- **The `you>` line shows what was sent**, for example `[canvas: notes.txt, excerpt lines 81-122 of 462, 3619 chars]` (with an approximate token range for larger sends), and the header shows `[selection]` while text is selected.
+- **Large sends ask first**: above `mate-confirm-chars` (20000) you are asked once per canvas buffer and session. Sends larger than `mate-max-chars` (50000) are refused; select the part you want edited instead.
+- **Unchanged canvas**: if the text is exactly what the previous request carried, it is not resent.
+- **`C-c C-n` (`mate-new-session`)** makes the AI forget the conversation (older copies of the canvas stay in its memory otherwise).
+- A plain Emacs region collapses after the AI replaces its text, so the next request is a full send (with the size question if large); an Evil visual selection stays and grows.
+
 ## Questions about keys
 
 If your request looks like a question about keys, commands or menus ("which key...", "how do I...", "transient"), mate also sends the real key bindings of the canvas's active modes (up to `mate-max-key-chars`). The AI has no tools and cannot look anything up, so it is told to take keys from that list, to say what it is unsure of, and to point you to `C-h k` and `C-h f`. For Transient menus (Magit and other packages) it also reads the menu definitions straight from Transient and sends the entries of the most relevant ones (up to `mate-max-menu-chars`), so it can say "press `M`, then `a`". Which menus are sent is chosen by words in your question.
@@ -46,7 +57,7 @@ If your request looks like a question about keys, commands or menus ("which key.
 ## Limits
 
 - The canvas must be the only other window; otherwise the request is refused and your text stays at the prompt.
-- Every request resends the whole canvas; it is refused above `mate-max-chars` (50000).
+- Without a selection every request resends the whole canvas (see "Size and tokens"); it is refused above `mate-max-chars` (50000).
 - Every line typed in the harness goes to the AI; Eshell commands do not run there.
 - Reports name the canvas buffer (`you> ... [canvas: NAME]`, `applied 1 edit in NAME`, and the `y/n` line also shows its folder). Whatever buffer is in the other window is sent in full, so check the header before you send.
 - Directory listings and buffer text are sent to the AI.
