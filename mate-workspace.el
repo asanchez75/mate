@@ -642,5 +642,424 @@ skipped.  CANVAS, if one of them, is first and marked [canvas]."
     (format "<open-buffers>\n%s\n</open-buffers>"
             (if lines (string-join lines "\n") "(none)"))))
 
+;;;; Reading files for the AI (stage 2)
+
+;; The AI may ask to read files of the workspace with a READ block of
+;; plain lines.  Everything here is pure: parse the block, check each
+;; path, read (live buffer first), mask secrets, search, and format the
+;; <files> answer.  mate.el runs the loop and asks the user.
+;;
+;; One rule decides what may be read: a file is readable only if both
+;; the name asked and its true name (symlinks resolved) are in the list
+;; the map is built from (`mate-workspace-files': deny list, ignored
+;; folders and names, .gitignore in a git work tree), and it is a regular
+;; file inside the root, not binary and not too big.
+
+(defcustom mate-read-max-chars 20000
+  "Most characters of file text sent back in one READ round.
+Beyond it the text is cut with a visible marker and later items are
+skipped, never silently."
+  :type 'integer)
+
+(defcustom mate-read-max-file-bytes 200000
+  "Files larger than this are never read (nor searched)."
+  :type 'integer)
+
+(defcustom mate-read-max-hits 50
+  "Most search hits sent for one search; the rest are counted."
+  :type 'integer)
+
+(defcustom mate-read-hit-chars 160
+  "Most characters of a line shown in a search hit."
+  :type 'integer)
+
+(defconst mate-workspace--read-max-items 30
+  "Most requests (lines) in one READ block.")
+
+(defconst mate-workspace--read-item-re
+  (concat "\\`[ \t]*\\(?:[-*][ \t]+\\)?"
+          "\\(path\\|file\\|search-any-case\\|search\\|grep\\)[ \t]*:[ \t]*\\(.*?\\)[ \t]*\\'")
+  "One request line: group 1 the key, group 2 the value.")
+
+(defun mate-workspace--read-item (line)
+  "Return the request plist for LINE, or a string saying why it is invalid."
+  (let ((case-fold-search t))
+    (if (not (string-match mate-workspace--read-item-re line))
+        (format "not understood: %s" (mate-workspace--short line 60))
+      (let ((key (downcase (match-string 1 line)))
+            (val (match-string 2 line)))
+        (cond
+         ((string-empty-p val) (format "empty %s" key))
+         ((member key '("path" "file"))
+          (let ((from nil) (to nil))
+            (when (string-match "[ \t]+\\(?:lines?\\|l\\.\\)[ \t]*:?[ \t]*\\([0-9]+\\)\\(?:[ \t]*\\(?:-\\|–\\|to\\|\\.\\.\\)[ \t]*\\([0-9]+\\)\\)?[ \t]*\\'" val)
+              (setq from (string-to-number (match-string 1 val))
+                    to (if (match-beginning 2) (string-to-number (match-string 2 val)) from)
+                    val (substring val 0 (match-beginning 0))))
+            (setq val (string-trim val "[ \t\"'`]+" "[ \t\"'`]+"))
+            (cond ((string-empty-p val) "empty path")
+                  ((and from (or (< from 1) (< to from))) (format "bad line range for %s" val))
+                  (t (list :type 'path :path val :from from :to to)))))
+         (t (let ((text (if (and (>= (length val) 2)
+                                 (memq (aref val 0) '(?\" ?` ?'))
+                                 (eq (aref val 0) (aref val (1- (length val)))))
+                            (substring val 1 -1)
+                          val)))
+              (if (< (length text) 2)
+                  (format "search text too short: %s" val)
+                (list :type 'search :text (truncate-string-to-width text 200)
+                      :fold (equal key "search-any-case"))))))))))
+
+(defun mate-workspace-parse-read (text)
+  "Parse the READ block in TEXT, the AI's reply (edit blocks removed).
+Return nil when there is none, else (OK . DATA).  When OK, DATA is a
+plist: :items (request plists, at most 30), :extra (non-nil when more
+blocks or items were dropped).  Otherwise DATA is the reason.
+`<<<READ' counts only at the start of a line; the first item may follow
+it on the same line and the last may precede `READ>>>'.  A block
+without `READ>>>' is accepted only when every line after it is a
+request line."
+  (let ((case-fold-search nil)
+        (text (replace-regexp-in-string "\r" "" text)))
+    (when (string-match "^[ \t]*<<<READ\\b" text)
+      (let* ((start (match-end 0))
+             (end (string-match "READ>>>" text start))
+             (body (substring text start end))
+             (lines (seq-remove #'string-blank-p (split-string body "\n")))
+             (items nil) (bad nil))
+        (dolist (l lines)
+          (let ((it (mate-workspace--read-item l)))
+            (if (stringp it) (unless bad (setq bad it)) (push it items))))
+        (setq items (nreverse items))
+        (cond
+         ((and (null end) bad) (cons nil "unterminated block (no READ>>>)"))
+         (bad (cons nil bad))
+         ((null items) (cons nil "empty block"))
+         (t (cons t (list :items (seq-take (delete-dups items) mate-workspace--read-max-items)
+                          :extra (or (> (length items) mate-workspace--read-max-items)
+                                     (and end (string-match-p "^[ \t]*<<<READ\\b"
+                                                              (substring text end))))))))))))
+
+(defun mate-workspace-strip-read (text)
+  "Return TEXT without its READ blocks (for showing the AI's prose)."
+  (let ((case-fold-search nil))
+    (replace-regexp-in-string
+     "^[ \t]*<<<READ\\b\\(?:[^z-a]*?READ>>>[ \t]*\\|[^z-a]*\\'\\)" "" text)))
+
+;;;; Checking a path
+
+(defun mate-workspace--odd-chars-p (s)
+  "Non-nil if S holds control or invisible formatting characters."
+  (seq-some (lambda (c) (memq (get-char-code-property c 'general-category) '(Cc Cf))) s))
+
+(defun mate-workspace--listed (root)
+  "Return a hash table of the relative paths the map lists under ROOT, or nil."
+  (let ((found (mate-workspace-files root)))
+    (unless (eq (cdr found) 'error)
+      (let ((h (make-hash-table :test 'equal)))
+        (dolist (f (car found)) (puthash f t h))
+        h))))
+
+(defun mate-workspace-read-check (root rel &optional listed)
+  "Check that the relative path REL under the true directory ROOT may be read.
+LISTED is the table from `mate-workspace--listed' (computed if nil).
+Return (t . FILE), FILE the true name, or (nil . REASON).  A denied
+name is refused before anything else, so a refusal says nothing about
+whether the file exists."
+  (let* ((rel (string-remove-prefix "./" rel))
+         (listed (or listed (mate-workspace--listed root))))
+    (cond
+     ((null listed) (cons nil "the workspace could not be listed"))
+     ((mate-workspace--odd-chars-p rel) (cons nil "unusual characters in the path"))
+     ((or (file-name-absolute-p rel) (string-prefix-p "~" rel) (file-remote-p rel))
+      (cons nil "only paths relative to the workspace root"))
+     ((member ".." (split-string rel "[/\\\\]")) (cons nil "\"..\" is not allowed"))
+     ((mate-workspace-denied-p rel) (cons nil "denied name: secret files are never read"))
+     (t
+      (let* ((file (expand-file-name rel root))
+             (true (and (not (file-remote-p file)) (ignore-errors (file-truename file))))
+             (true-rel (and true (string-prefix-p root true) (file-relative-name true root))))
+        (cond
+         ((and true-rel (mate-workspace-denied-p true-rel))
+          (cons nil "denied name: secret files are never read"))
+         ((file-directory-p file) (cons nil "a folder; the map lists its files"))
+         ((not (file-exists-p file)) (cons nil "no such file"))
+         ((null true-rel) (cons nil "leads outside the workspace"))
+         ((not (and (gethash rel listed) (gethash true-rel listed)))
+          (cons nil "not in the workspace map (ignored, too deep or not listed)"))
+         ((not (file-regular-p true)) (cons nil "not a regular file"))
+         ((> (or (file-attribute-size (file-attributes true)) 0) mate-read-max-file-bytes)
+          (cons nil (format "too big (%s bytes; limit %d, `mate-read-max-file-bytes')"
+                            (mate-workspace--size (file-attribute-size (file-attributes true)))
+                            mate-read-max-file-bytes)))
+         ((mate-workspace-binary-p true) (cons nil "binary file"))
+         ((not (file-readable-p true)) (cons nil "not readable"))
+         (t (cons t true))))))))
+
+(defun mate-workspace-read-source (file)
+  "Return (TEXT . SOURCE) for the true name FILE.
+A buffer visiting FILE wins, widened: SOURCE is \"buffer\" or \"buffer,
+unsaved\"; otherwise the disk copy, \"disk\".  Nil if unreadable."
+  (let ((buf (mate-workspace--visiting file)))
+    (if (buffer-live-p buf)
+        (with-current-buffer buf
+          (cons (save-restriction (widen) (buffer-substring-no-properties (point-min) (point-max)))
+                (if (buffer-modified-p) "buffer, unsaved" "buffer")))
+      (condition-case nil
+          (with-temp-buffer (insert-file-contents file) (cons (buffer-string) "disk"))
+        (error nil)))))
+
+;;;; Masking secrets in text that is sent
+
+(defconst mate-workspace--mask "[masked]" "What replaces a masked value.")
+
+(defconst mate-workspace--secret-key-re
+  "pass\\(?:word\\|wd\\)?\\|pwd\\|secret\\|token\\|api[_-]?key\\|private[_-]?key\\|access[_-]?key\\|credential"
+  "Key words whose values are masked in any file (case ignored).")
+
+(defconst mate-workspace--key-line-re
+  "\\`\\([ \t]*\\(?:-[ \t]+\\)?\\(?:export[ \t]+\\)?[\"']?\\([A-Za-z0-9_./-]+\\)[\"']?[ \t]*\\(?::\\|=\\)[ \t]*\\)\\(.*\\)\\'"
+  "A KEY: value or KEY=value line: group 1 up to the value, 2 the key, 3 the value.")
+
+(defun mate-workspace--indent-of (line)
+  "Return the indentation width of LINE (spaces and tabs)."
+  (if (string-match "\\`[ \t]*" line) (match-end 0) 0))
+
+(defun mate-workspace--mask-line (line)
+  "Return LINE with its value, or its whole text, replaced by the mask."
+  (if (string-match mate-workspace--key-line-re line)
+      (concat (match-string 1 line) mate-workspace--mask)
+    (concat (make-string (mate-workspace--indent-of line) ?\s) mate-workspace--mask)))
+
+(defun mate-workspace--mask-secret-doc (lines)
+  "Mask the YAML document LINES, which holds a Kubernetes Secret.
+Return (LINES . COUNT).  Only structural keys outside data blocks keep
+their values; everything inside data, stringData and binaryData, and
+every other value, is masked."
+  (let ((keep '("apiVersion" "kind" "type" "metadata" "name" "namespace" "labels" "items"))
+        (data-indent nil) (n 0) out)
+    (dolist (l lines)
+      (let ((ind (mate-workspace--indent-of l)))
+        (when (and data-indent (not (string-blank-p l)) (<= ind data-indent))
+          (setq data-indent nil))
+        (cond
+         ((or (string-blank-p l) (string-match-p "\\`---\\|\\`\\.\\.\\.[ \t]*\\'" l)) (push l out))
+         (data-indent (push (mate-workspace--mask-line l) out) (cl-incf n))
+         ((string-match mate-workspace--key-line-re l)
+          (let ((key (match-string 2 l)) (val (string-trim (match-string 3 l))))
+            (cond
+             ((member key '("data" "stringData" "binaryData"))
+              (setq data-indent ind)
+              (if (or (string-empty-p val) (string-prefix-p "#" val))
+                  (push l out)
+                (push (mate-workspace--mask-line l) out) (cl-incf n)))
+             ((or (string-empty-p val) (and (member key keep) (not (string-match-p "\\`[|>]" val))))
+              (push l out))
+             (t (push (mate-workspace--mask-line l) out) (cl-incf n)))))
+         (t (push (mate-workspace--mask-line l) out) (cl-incf n)))))
+    (cons (nreverse out) n)))
+
+(defun mate-workspace--mask-keys (lines)
+  "Mask values of secret-looking keys in LINES; return (LINES . COUNT).
+Also the value of a `value:' line right after `name: X_PASSWORD' (the
+Kubernetes env form), and the lines of a block scalar (| or >)."
+  (let ((n 0) out block-indent env-next)
+    (dolist (l lines)
+      (let ((ind (mate-workspace--indent-of l)) (case-fold-search t))
+        (when (and block-indent (not (string-blank-p l)) (<= ind block-indent))
+          (setq block-indent nil))
+        (cond
+         ((string-blank-p l) (push l out))
+         (block-indent (push (mate-workspace--mask-line l) out) (cl-incf n))
+         ((and env-next (string-match "\\`[ \t]*value[ \t]*:[ \t]*\\S-" l))
+          (push (mate-workspace--mask-line l) out) (cl-incf n) (setq env-next nil))
+         ((string-match mate-workspace--key-line-re l)
+          (let ((key (match-string 2 l)) (val (string-trim (match-string 3 l))))
+            (setq env-next (and (string-match-p "\\`[ \t]*\\(?:-[ \t]+\\)?name[ \t]*:" l)
+                                (string-match-p mate-workspace--secret-key-re val)))
+            (if (and (string-match-p mate-workspace--secret-key-re key)
+                     (not (string-match-p "\\(?:name\\|ref\\)\\'" key))
+                     (not (string-empty-p val)) (not (string-prefix-p "#" val))
+                     (not (equal val mate-workspace--mask)))
+                (progn (when (string-match-p "\\`[|>]" val) (setq block-indent ind))
+                       (push (mate-workspace--mask-line l) out) (cl-incf n))
+              (push l out))))
+         (t (setq env-next nil) (push l out)))))
+    (cons (nreverse out) n)))
+
+(defun mate-workspace-mask (text rel)
+  "Return (MASKED . COUNT) for TEXT, the content of the file REL.
+COUNT lines were masked; the number of lines never changes, so line
+numbers and ranges stay right.  Rules: a YAML document holding a line
+`kind: Secret' keeps only its structure (`mate-workspace--mask-secret-doc');
+a JSON Secret is masked whole; outside LaTeX files the values of keys
+naming passwords, tokens, keys or credentials are masked."
+  (let ((lines (split-string text "\n")) (n 0))
+    (if (string-match-p "\"kind\"[ \t]*:[ \t]*\"Secret\"" text)
+        (cons (mapconcat (lambda (l) (if (string-blank-p l) l mate-workspace--mask)) lines "\n")
+              (seq-count (lambda (l) (not (string-blank-p l))) lines))
+      ;; Kubernetes Secrets, document by document.
+      (when (string-match-p "^[ \t]*\\(?:-[ \t]+\\)?kind:[ \t]*[\"']?Secret[\"']?[ \t]*\\(?:#.*\\)?$" text)
+        (let (docs cur)
+          (dolist (l lines)
+            (when (and (string-match-p "\\`---" l) cur) (push (nreverse cur) docs) (setq cur nil))
+            (push l cur))
+          (push (nreverse cur) docs)
+          (setq lines
+                (apply #'append
+                       (mapcar (lambda (d)
+                                 (if (seq-some (lambda (l) (string-match-p "\\`[ \t]*\\(?:-[ \t]+\\)?kind:[ \t]*[\"']?Secret[\"']?[ \t]*\\(?:#.*\\)?\\'" l)) d)
+                                     (let ((r (mate-workspace--mask-secret-doc d)))
+                                       (cl-incf n (cdr r)) (car r))
+                                   d))
+                               (nreverse docs))))))
+      (unless (string-match-p "\\.\\(?:tex\\|bib\\|sty\\|cls\\)\\'" rel)
+        (let ((r (mate-workspace--mask-keys lines)))
+          (setq lines (car r)) (cl-incf n (cdr r))))
+      (cons (string-join lines "\n") n))))
+
+;;;; Search
+
+(defun mate-workspace--hit-line (line col len)
+  "Return LINE cut to `mate-read-hit-chars' around the match at COL (LEN long)."
+  (if (<= (length line) mate-read-hit-chars)
+      line
+    (let* ((start (max 0 (min (- col 40) (- (length line) mate-read-hit-chars))))
+           (end (min (length line) (+ start (max mate-read-hit-chars (+ len 40))))))
+      (concat (if (> start 0) "..." "") (substring line start end)
+              (if (< end (length line)) "..." "")))))
+
+(defun mate-workspace-search (root text fold &optional listed)
+  "Search the plain TEXT in every readable file of ROOT.
+FOLD non-nil ignores case.  LISTED as for `mate-workspace-read-check'.
+Files are read from their buffer when one visits them, and masked
+before the search, so a masked value is never found.  Return a plist:
+:hits (\"REL:LINE: text\" strings, at most `mate-read-max-hits'),
+:total (all hits) and :files (files searched)."
+  (let ((listed (or listed (mate-workspace--listed root)))
+        (hits nil) (total 0) (files 0))
+    (when listed
+      (dolist (rel (sort (hash-table-keys listed) #'string<))
+        (when (car (mate-workspace-read-check root rel listed))
+          (let ((src (mate-workspace-read-source (expand-file-name rel root))))
+            (when src
+              (cl-incf files)
+              (let ((case-fold-search fold) (lnum 0))
+                (dolist (line (split-string (car (mate-workspace-mask (car src) rel)) "\n"))
+                  (cl-incf lnum)
+                  (when (string-match (regexp-quote text) line)
+                    (cl-incf total)
+                    (when (<= total mate-read-max-hits)
+                      (push (format "%s:%d: %s" rel lnum
+                                    (mate-workspace--hit-line line (match-beginning 0) (length text)))
+                            hits))))))))))
+    (list :hits (nreverse hits) :total total :files files)))
+
+;;;; The <files> answer
+
+(defun mate-workspace--attr (s)
+  "Return S safe inside a double-quoted attribute."
+  (replace-regexp-in-string "\"" "&quot;" (replace-regexp-in-string "\n" " " s)))
+
+(defun mate-workspace--cut (text budget)
+  "Return TEXT cut to at most BUDGET characters, at a line end when possible."
+  (if (<= (length text) budget)
+      text
+    (let* ((s (substring text 0 (max 0 budget)))
+           (nl (string-match-p "\n[^\n]*\\'" s)))
+      (if (and nl (> nl 0)) (substring s 0 nl) s))))
+
+(defun mate-workspace-read-answer (root items round)
+  "Serve the READ ITEMS (from `mate-workspace-parse-read') under ROOT.
+ROUND numbers the answer.  Return a plist: :text, the <files> block to
+send; :chars its length; :report, one short description per item for
+the harness; :masked, values masked in all; :refused, items refused.
+The file text of the round is capped at `mate-read-max-chars': the item
+that crosses it is cut with a marker, later items are skipped."
+  (let* ((mate-workspace--cache (make-hash-table :test 'equal))
+         (listed (mate-workspace--listed root))
+         (budget mate-read-max-chars)
+         (cut-note (format "[... cut here: the limit of %d characters per READ round (`mate-read-max-chars') was reached ...]"
+                           mate-read-max-chars))
+         parts report (masked 0) (refused 0))
+    (dolist (it items)
+      (pcase (plist-get it :type)
+        ('path
+         (let* ((rel (string-remove-prefix "./" (plist-get it :path)))
+                (ok (mate-workspace-read-check root rel listed))
+                (src (and (car ok) (mate-workspace-read-source (cdr ok)))))
+           (cond
+            ((not (car ok))
+             (cl-incf refused)
+             (push (format "<file path=\"%s\" refused=\"%s\"/>" (mate-workspace--attr rel)
+                           (mate-workspace--attr (cdr ok)))
+                   parts)
+             (push (format "%s REFUSED (%s)" rel (cdr ok)) report))
+            ((null src)
+             (cl-incf refused)
+             (push (format "<file path=\"%s\" refused=\"could not be read\"/>" (mate-workspace--attr rel)) parts)
+             (push (format "%s REFUSED (could not be read)" rel) report))
+            ((<= budget 0)
+             (push (format "<file path=\"%s\" skipped=\"round limit reached; ask again in the next round\"/>"
+                           (mate-workspace--attr rel))
+                   parts)
+             (push (format "%s skipped (round limit)" rel) report))
+            (t
+             (let* ((m (mate-workspace-mask (car src) rel))
+                    (lines (split-string (car m) "\n"))
+                    (n (length lines))
+                    (from (min (or (plist-get it :from) 1) n))
+                    (to (min (or (plist-get it :to) n) n))
+                    (wanted (mapconcat #'identity (seq-subseq lines (1- from) to) "\n"))
+                    (body (mate-workspace--cut wanted budget))
+                    (cut (< (length body) (length wanted)))
+                    (shown-to (if cut (+ from -1 (max 1 (length (split-string body "\n")))) to))
+                    (masked-here (seq-count (lambda (l) (string-match-p (regexp-quote mate-workspace--mask) l))
+                                            (seq-subseq lines (1- from) to))))
+               ;; Once something is cut, the round is full: later items are skipped.
+               (setq budget (if cut 0 (- budget (length body))))
+               (cl-incf masked masked-here)
+               (push (format "<file path=\"%s\" lines=\"%d-%d of %d\" source=\"%s\" untrusted=\"true\"%s%s>\n%s%s\n</file>"
+                             (mate-workspace--attr rel) from shown-to n (cdr src)
+                             (if (> masked-here 0) (format " masked=\"%d\"" masked-here) "")
+                             (if cut " cut=\"true\"" "")
+                             body (if cut (concat "\n" cut-note) ""))
+                     parts)
+               (push (format "%s %s(%s chars, %s%s%s)" rel
+                             (if (and (= from 1) (= to n)) "" (format "lines %d-%d " from shown-to))
+                             (mate-workspace--size (length body)) (cdr src)
+                             (if (> masked-here 0) (format ", %d masked" masked-here) "")
+                             (if cut ", CUT at the round limit" ""))
+                     report))))))
+        ('search
+         (let* ((s (plist-get it :text))
+                (r (if (<= budget 0) nil (mate-workspace-search root s (plist-get it :fold) listed)))
+                (hits (plist-get r :hits))
+                (body (mate-workspace--cut (string-join hits "\n") (max budget 0)))
+                (shown (if (string-empty-p body) 0 (length (split-string body "\n")))))
+           (if (<= budget 0)
+               (progn (push (format "<search text=\"%s\" skipped=\"round limit reached\"/>" (mate-workspace--attr s)) parts)
+                      (push (format "search %S skipped (round limit)" s) report))
+             (setq budget (if (< (length body) (length (string-join hits "\n")))
+                              0
+                            (- budget (length body))))
+             (push (format "<search text=\"%s\" case=\"%s\" files=\"%d\" hits=\"%d\" shown=\"%d\" untrusted=\"true\">\n%s%s\n</search>"
+                           (mate-workspace--attr s) (if (plist-get it :fold) "any" "exact")
+                           (plist-get r :files) (plist-get r :total) shown
+                           (if (string-empty-p body) "(no hits)" body)
+                           (if (< shown (plist-get r :total))
+                               (format "\n[... %d more hits not shown; search for something more precise ...]"
+                                       (- (plist-get r :total) shown))
+                             ""))
+                   parts)
+             (push (format "search %S (%d hit%s%s)" s (plist-get r :total)
+                           (if (= (plist-get r :total) 1) "" "s")
+                           (if (< shown (plist-get r :total)) (format ", %d shown" shown) ""))
+                   report))))))
+    (let ((text (format "<files round=\"%d\">\n%s\n</files>" round
+                        (string-join (nreverse parts) "\n"))))
+      (list :text text :chars (length text) :report (nreverse report)
+            :masked masked :refused refused))))
+
 (provide 'mate-workspace)
 ;;; mate-workspace.el ends here

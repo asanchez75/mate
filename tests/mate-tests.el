@@ -5,6 +5,10 @@
 (require 'ert)
 (require 'mate)
 
+;; The tests open and kill Eshell buffers; Eshell would read and rewrite
+;; the user's own history files under `user-emacs-directory'.
+(setq eshell-history-file-name nil eshell-last-dir-ring-file-name nil)
+
 (defmacro mate-test-with-buffer (text &rest body)
   "Run BODY in a fresh, undo-enabled buffer named `canvas' holding TEXT."
   (declare (indent 1))
