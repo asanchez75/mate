@@ -145,10 +145,12 @@ user's request. You have no tools and cannot run code.
 The <canvas> tag may say scope=\"excerpt: lines A-B of N\" or scope=\"narrowed: ...\": then you see \
 only part of the buffer, and lines like [... 230 lines omitted ...] stand for text you cannot \
 see. Never assume what is omitted and never write an omission marker in a replacement. If the \
-request needs a part you cannot see (the whole file, for example), say that you only see an \
-excerpt and ask the user to deselect it (for scope \"narrowed\" say widen the buffer instead; \
-never suggest widening for an excerpt). A SEARCH block may only quote text you were shown. If \
-the tag says unchanged=\"true\", the buffer is exactly as in the last copy of it you were given.
+request needs a part you cannot see (the whole file, for example), say which part you see and \
+name the remedy that matches the scope: for \"excerpt\" ask the user to deselect the text (then \
+the whole buffer is sent); for \"narrowed\" ask the user to widen the buffer. Never suggest \
+widening for an excerpt, and with scope=\"full\" you already see the whole buffer. A SEARCH \
+block may only quote text you were shown. If the tag says unchanged=\"true\", the buffer is \
+exactly as in the last copy of it you were given.
 If a <selection> follows the canvas, it is the text the user has highlighted in the canvas, \
 and the request is about it: change only that text, using an edit block whose SEARCH is taken \
 from the selection (for example to change case, rewrite or translate it).
@@ -220,6 +222,8 @@ keywords `:workspace' and `:open-buffers' (md5 of those blocks).")
   "The workspace folder (true name, trailing slash), or nil for none.")
 (defvar mate--confirmed nil
   "Canvas buffers whose large send the user already approved this session.")
+(defconst mate--preview-buffer-name "*mate workspace*"
+  "Buffer of `mate-show-workspace-context'; never a canvas.")
 (defvar mate--outside-count 0
   "Edits of the last `mate--apply' that fell outside the user's selection.")
 
@@ -234,7 +238,13 @@ SELF defaults to the harness window.  Signal a `user-error' otherwise."
                    (user-error "The harness is not visible")))
          (others (remq self (window-list nil 'never))))
     (pcase (length others)
-      (1 (window-buffer (car others)))
+      (1 (let ((buf (window-buffer (car others))))
+           ;; mate's own buffers are never sent as a canvas.
+           (when (or (eq buf mate--harness)
+                     (equal (buffer-name buf) mate--preview-buffer-name))
+             (user-error "The other window shows %s, not a canvas; switch it back to the buffer to edit"
+                         (buffer-name buf)))
+           buf))
       (0 (user-error "Split the window first (C-x 2 or C-x 3), then run M-x mate"))
       (n (user-error "Found %d other windows; the canvas must be the only other window" n)))))
 
@@ -682,9 +692,10 @@ edits outside the selection."
                      ((null hits)
                       (push (if (mate--hits old)
                                 (format "text found only outside what the AI was shown (%s): %s"
-                                        (if (eq kind 'narrowed)
-                                            "widen the buffer first"
-                                          "deselect to send the whole canvas")
+                                        ;; Without SCOPE, only narrowing hides text.
+                                        (if (eq kind 'excerpt)
+                                            "deselect to send the whole canvas"
+                                          "widen the buffer first")
                                         (mate--snippet old))
                               (format "text not found: %s" (mate--snippet old)))
                             skipped))
@@ -1301,14 +1312,22 @@ above the prompt, so it stays there."
     (goto-char start)
     (insert text)))
 
-(defun mate--on-input-line-p ()
-  "Return non-nil when point is on the last line, where the input is."
-  (>= (point) (save-excursion (goto-char (point-max)) (line-beginning-position))))
+(defun mate--on-input-line-p (&optional first)
+  "Return non-nil when point is on the last line of the input.
+With FIRST, on its first line instead (the prompt's line).  In a
+one-line input both are the same line."
+  (let ((start (mate--input-start)))
+    (and (>= (point) (save-excursion (goto-char start) (line-beginning-position)))
+         (not (string-match-p "\n" (if first
+                                       (buffer-substring-no-properties (min start (point)) (point))
+                                     (buffer-substring-no-properties (point) (point-max))))))))
 
 (defun mate-previous-input ()
-  "Show the previous request; elsewhere in the buffer, move up a line."
+  "Show the previous request when point is on the input's first line.
+Elsewhere (a lower line of a draft of several lines, or the
+conversation above), move up a line."
   (interactive)
-  (if (not (mate--on-input-line-p))
+  (if (not (mate--on-input-line-p t))
       (call-interactively #'previous-line)
     (let ((next (1+ (or mate--history-pos -1))))
       (if (>= next (length mate--history))
@@ -1320,7 +1339,8 @@ above the prompt, so it stays there."
         (mate--show-input (nth next mate--history))))))
 
 (defun mate-next-input ()
-  "Show the next request; elsewhere in the buffer, move down a line."
+  "Show the next request when point is on the input's last line.
+Elsewhere, move down a line."
   (interactive)
   (cond
    ((not (mate--on-input-line-p)) (call-interactively #'next-line))
@@ -1443,32 +1463,39 @@ buffers open in it.  The AI still edits only the canvas."
          (map (or (plist-get ws :map)
                   (mate-workspace-block mate--workspace (abbreviate-file-name mate--workspace))))
          (sent (or (plist-get ws :text) ""))
-         (size (lambda (n) (format "%d chars, ~%d-%d tokens" n (/ n 4) (/ n 3)))))
-    (with-help-window "*mate workspace*"
-      (princ (format "Workspace: %s  (listed with %s; %d files, %d listed one by one%s)
+         (size (lambda (n) (format "%d chars, ~%d-%d tokens" n (/ n 4) (/ n 3))))
+         (win (and (buffer-live-p mate--harness) (get-buffer-window mate--harness))))
+    ;; Shown in the harness's own window, so the canvas window keeps the
+    ;; canvas (a send meanwhile would otherwise take the preview as the
+    ;; canvas); `q' brings the harness back.
+    (with-selected-window (or win (selected-window))
+      (let ((display-buffer-overriding-action
+             (if win '(display-buffer-same-window) display-buffer-overriding-action)))
+        (with-help-window mate--preview-buffer-name
+          (princ (format "Workspace: %s  (listed with %s; %d files, %d listed one by one%s)
 "
-                     (abbreviate-file-name mate--workspace) (plist-get map :how)
-                     (plist-get map :files) (plist-get map :shown)
-                     (if (plist-get map :cut) (format "; %s" (plist-get map :cut)) "")))
-      (princ (format "Canvas: %s
+                         (abbreviate-file-name mate--workspace) (plist-get map :how)
+                         (plist-get map :files) (plist-get map :shown)
+                         (if (plist-get map :cut) (format "; %s" (plist-get map :cut)) "")))
+          (princ (format "Canvas: %s
 "
-                     (cond ((null canvas) "none (the harness is not visible or the layout is not two windows)")
-                           ((plist-get ws :outside)
-                            (format "%s, OUTSIDE the workspace: nothing would be sent" (buffer-name canvas)))
-                           (t (format "%s (%s)" (buffer-name canvas) (mate--workspace-rel canvas))))))
-      (princ (format "Full map: %s
+                         (cond ((null canvas) "none (the harness is not visible or the layout is not two windows)")
+                               ((plist-get ws :outside)
+                                (format "%s, OUTSIDE the workspace: nothing would be sent" (buffer-name canvas)))
+                               (t (format "%s (%s)" (buffer-name canvas) (mate--workspace-rel canvas))))))
+          (princ (format "Full map: %s
 " (funcall size (length (plist-get map :text)))))
-      (princ (format "Sent with the next request: %s
+          (princ (format "Sent with the next request: %s
 
 " (funcall size (length sent))))
-      (if (string-empty-p sent)
-          (progn (princ "---- the map (not sent now) ----\n")
-                 (princ (plist-get map :text)))
-        (princ "---- exactly what would be sent before the canvas ----\n")
-        (princ sent)
-        (when (string-match-p "unchanged=\"true\"" sent)
-          (princ "\n---- the full map, for reference (the AI already has it) ----\n")
-          (princ (plist-get map :text)))))))
+          (if (string-empty-p sent)
+              (progn (princ "---- the map (not sent now) ----\n")
+                     (princ (plist-get map :text)))
+            (princ "---- exactly what would be sent before the canvas ----\n")
+            (princ sent)
+            (when (string-match-p "unchanged=\"true\"" sent)
+              (princ "\n---- the full map, for reference (the AI already has it) ----\n")
+              (princ (plist-get map :text)))))))))
 
 (defun mate-cancel ()
   "Ask the agent to stop the current turn."
@@ -1519,16 +1546,32 @@ window is the canvas the AI edits."
           (eshell-banner-message ""))
       (eshell))
     (setq mate--harness (current-buffer))
-    (when (and mate-workspace-folder (null mate--workspace)
-               (not (file-remote-p mate-workspace-folder))
-               (file-directory-p mate-workspace-folder))
-      (setq mate--workspace (mate-workspace-normalize mate-workspace-folder)))
-    (visual-line-mode 1)
-    (mate-mode 1)
-    (mate--bind-evil-keys)
-    (setq-local header-line-format '(:eval (mate--header)))
-    (add-hook 'kill-buffer-hook #'mate--on-kill nil t)
-    (mate--say "Type a request and press RET. C-c C-c cancels." 'shadow)))
+    (let ((ws-note
+           ;; Why `mate-workspace-folder' was not used, `ok', or nil.
+           (when (and mate-workspace-folder (null mate--workspace))
+             (cond ((file-remote-p mate-workspace-folder)
+                    "remote (TRAMP) folders are not supported as a workspace yet")
+                   ((not (file-directory-p mate-workspace-folder)) "not a folder")
+                   (t (setq mate--workspace (mate-workspace-normalize mate-workspace-folder))
+                      'ok)))))
+      (visual-line-mode 1)
+      (mate-mode 1)
+      ;; Eshell's history mode, when loaded after mate, comes first in
+      ;; `minor-mode-map-alist' and would take <up> and M-p; this
+      ;; buffer-local entry is looked up before that list.
+      (push (cons 'mate-mode mate-map) minor-mode-overriding-map-alist)
+      (mate--bind-evil-keys)
+      (setq-local header-line-format '(:eval (mate--header)))
+      (add-hook 'kill-buffer-hook #'mate--on-kill nil t)
+      (mate--say "Type a request and press RET. C-c C-c cancels." 'shadow)
+      (cond ((eq ws-note 'ok)
+             (mate--say (format "-- workspace: %s (from `mate-workspace-folder')"
+                                (abbreviate-file-name mate--workspace))
+                        'shadow))
+            (ws-note
+             (mate--say (format "-- `mate-workspace-folder' %s: %s; no workspace (M-x mate-set-workspace)"
+                                mate-workspace-folder ws-note)
+                        'warning))))))
 
 (defun mate--on-kill ()
   "Stop the agent when the harness is killed."

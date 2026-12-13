@@ -651,6 +651,39 @@
         (should (= mate--outside-count 1)))
       (mate--free-scope scope))))
 
+(ert-deftest mate-hints-name-the-remedy-for-each-scope-kind ()
+  ;; Real use: the AI told the user to widen a buffer that was not narrowed.
+  (dolist (re '("for \"excerpt\" ask the user to deselect"
+                "for \"narrowed\" ask the user to widen the buffer"
+                "Never suggest widening for an excerpt"
+                "with scope=\"full\" you already see the whole buffer"))
+    (should (string-match-p (regexp-quote re) mate--rules)))
+  (let ((hint (lambda (scope)
+                (car (cdr (mate--apply (current-buffer) '(("line 1\n" . "x")) scope))))))
+    (mate-test-with-buffer (concat (mate-test--lines 30) "\n")
+      ;; Excerpt: deselect.
+      (mate-test--select-text "line 25")
+      (let* ((mate-context-lines 2) (scope (mate--make-scope (current-buffer))))
+        (should (eq (plist-get scope :kind) 'excerpt))
+        (should (string-match-p "(deselect to send the whole canvas)" (funcall hint scope)))
+        (should-not (string-match-p "widen" (funcall hint scope)))
+        (mate--free-scope scope))
+      (setq mark-active nil)
+      ;; Narrowed, with and without a scope: widen.
+      (goto-char (point-min)) (forward-line 10)
+      (narrow-to-region (point) (point-max))
+      (let ((scope (mate--make-scope (current-buffer))))
+        (should (eq (plist-get scope :kind) 'narrowed))
+        (should (string-match-p "(widen the buffer first)" (funcall hint scope)))
+        (mate--free-scope scope))
+      (should (string-match-p "(widen the buffer first)" (funcall hint nil)))
+      (widen)
+      ;; Full: the text is found, so no hint at all.
+      (let ((scope (mate--make-scope (current-buffer))))
+        (should (eq (plist-get scope :kind) 'full))
+        (should (null (cdr (mate--apply (current-buffer) '(("line 1\n" . "line one\n")) scope))))
+        (mate--free-scope scope)))))
+
 (ert-deftest mate-apply-whole-line-search-inside-excerpt-and-counts-outside ()
   (mate-test-with-buffer "alpha budget beta\nsecond line\nthird line\n"
     (mate-test--select-text "budget")
@@ -904,6 +937,71 @@
     (should (equal (mate-test--input) "draft one\ndraft two"))
     (should (string-match-p "ai> late reply\n[^\n]*\\$ draft one\ndraft two\\'"
                             (buffer-string)))))
+
+(ert-deftest mate-history-keys-in-a-multi-line-draft ()
+  ;; Up browses from the input's first line, Down from its last line;
+  ;; on other lines of the draft they move the cursor.
+  (mate-test-with-harness
+    (mate--remember "old request")
+    (insert "one\ntwo\nthree")
+    (let ((line (lambda () (buffer-substring-no-properties (line-beginning-position) (line-end-position)))))
+      (forward-line -1)                 ; on "two"
+      (mate-previous-input)
+      (should (equal (funcall line) (concat (buffer-substring-no-properties
+                                             (line-beginning-position) (mate--input-start))
+                                            "one")))
+      (should (equal (mate-test--input) "one\ntwo\nthree"))
+      (forward-line 1)                  ; back on "two"
+      (mate-next-input)
+      (should (equal (funcall line) "three"))
+      (should (equal (mate-test--input) "one\ntwo\nthree"))
+      ;; Last line: Down browses (nothing newer: the draft stays).
+      (let (said)
+        (cl-letf (((symbol-function 'message)
+                   (lambda (fmt &rest args) (setq said (apply #'format fmt args)))))
+          (mate-next-input))
+        (should (equal said "End of history")))
+      ;; First line: Up recalls the history; Down from there brings the draft back.
+      (goto-char (mate--input-start))
+      (mate-previous-input)
+      (should (equal (mate-test--input) "old request"))
+      (mate-next-input)
+      (should (equal (mate-test--input) "one\ntwo\nthree"))
+      ;; Above the prompt, Up and Down still move the cursor.
+      (goto-char (point-min))
+      (mate-next-input)
+      (should (= (line-number-at-pos) 2))
+      (should (equal (mate-test--input) "one\ntwo\nthree")))))
+
+(ert-deftest mate-history-keys-win-over-eshell-history ()
+  ;; Live in emacs -Q: Eshell's history mode, loaded after mate, took <up>.
+  (let ((mate--harness nil) (mate--workspace nil) (mate-workspace-folder nil)
+        (mate-buffer-name " *mate-test-keys*")
+        (canvas (generate-new-buffer "canvas")))
+    (save-window-excursion
+      (delete-other-windows)
+      (switch-to-buffer canvas)
+      (select-window (split-window-right))
+      (unwind-protect
+          (progn
+            (mate)
+            (with-current-buffer mate--harness
+              (pcase-dolist (`(,key . ,cmd) '(("<up>" . mate-previous-input) ("M-p" . mate-previous-input)
+                                              ("<down>" . mate-next-input) ("M-n" . mate-next-input)
+                                              ("RET" . mate-send)))
+                (should (eq (key-binding (kbd key)) cmd)))))
+        (when (buffer-live-p mate--harness) (kill-buffer mate--harness))
+        (kill-buffer canvas)))))
+
+(ert-deftest mate-history-keys-single-line-unchanged ()
+  (mate-test-with-harness
+    (mate--remember "old request")
+    (insert "draft")
+    (backward-char 2)                   ; anywhere on the one input line
+    (mate-previous-input)
+    (should (equal (mate-test--input) "old request"))
+    (mate-next-input)
+    (should (equal (mate-test--input) "draft"))))
 
 (provide 'mate-tests)
 ;;; mate-tests.el ends here

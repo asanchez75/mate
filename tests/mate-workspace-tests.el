@@ -66,6 +66,18 @@ under the folder are killed afterwards, then the folder is deleted."
     (should (mate-workspace-denied-p "secrets/a.yaml"))
     (should-not (mate-workspace-denied-p "secretsfile.txt"))))
 
+(ert-deftest mate-ws-deny-key-names-precisely ()
+  ;; The old glob *key* hid harmless names such as keyboard.tex.
+  (mate-ws-test-with-tree
+      '(("keyboard.tex" . "x") ("monkey.txt" . "x") ("keys.md" . "x") ("id_card.tex" . "x")
+        ("secretary.tex" . "x") ("id_rsa.pub" . "x")
+        ("server.key" . "k") ("id_rsa" . "k") ("id_ed25519" . "k") ("prod_key" . "k")
+        ("my-key" . "k") ("deploy-key.json" . "k") ("API_KEY.txt" . "k") ("cert.p12" . "k")
+        (".env.local" . "k") ("secrets/x.yaml" . "k") ("credentials.json" . "k")
+        (".npmrc" . "k") (".pypirc" . "k") ("prod.kubeconfig" . "k"))
+    (should (equal (car (mate-workspace-files root))
+                   '("id_card.tex" "keyboard.tex" "keys.md" "monkey.txt" "secretary.tex")))))
+
 (ert-deftest mate-ws-tree-symlinks-and-dangling-links ()
   (let ((outside (make-temp-file "mate-ws-out" t)))
     (unwind-protect
@@ -350,6 +362,72 @@ spec:
         (should (null mate--last-sent))
         (should-error (mate-show-workspace-context) :type 'user-error))
       (kill-buffer "*mate workspace*"))))
+
+(ert-deftest mate-ws-preview-never-becomes-the-canvas ()
+  ;; Real windows: harness on the left, canvas on the right.
+  (mate-ws-test-with-workspace
+    (let ((mate--harness (generate-new-buffer "*mate-test-harness*")))
+      (unwind-protect
+          (save-window-excursion
+            (delete-other-windows)
+            (let* ((hw (selected-window))
+                   (cw (split-window-right)))
+              (set-window-buffer hw mate--harness)
+              (set-window-buffer cw ws-a)
+              (should (eq (mate--canvas) ws-a))
+              ;; Run from the canvas window too: the preview still goes to the harness window.
+              (dolist (from (list hw cw))
+                (with-selected-window from
+                  (mate-show-workspace-context)
+                  (should (eq (selected-window) from)))
+                (should (eq (window-buffer cw) ws-a))
+                (should (equal (buffer-name (window-buffer hw)) "*mate workspace*"))
+                (with-selected-window hw (quit-window))
+                (should (eq (window-buffer hw) mate--harness))
+                (should (eq (mate--canvas) ws-a)))
+              ;; If the preview gets into the canvas window anyway, nothing is sent.
+              (set-window-buffer cw (get-buffer-create "*mate workspace*"))
+              (should-error (mate--canvas) :type 'user-error)
+              (should (string-match-p "shows \\*mate workspace\\*, not a canvas" (mate--header)))
+              (with-current-buffer mate--harness
+                (insert "$ fix it")
+                (let ((dispatched nil))
+                  (cl-letf (((symbol-function 'mate--dispatch) (lambda (&rest _) (setq dispatched t))))
+                    (should-error (mate-send) :type 'user-error))
+                  (should-not dispatched)))
+              ;; Nor the harness itself.
+              (set-window-buffer cw mate--harness)
+              (should-error (mate--canvas) :type 'user-error)))
+        (kill-buffer mate--harness)
+        (when (get-buffer "*mate workspace*") (kill-buffer "*mate workspace*"))))))
+
+(ert-deftest mate-ws-folder-setting-applied-when-the-harness-opens ()
+  ;; The real `mate' command and Eshell harness, in a two-window layout.
+  (mate-ws-test-with-workspace
+    (dolist (case `((,(concat root "chapters/..") ,root "-- workspace: .*(from `mate-workspace-folder')")
+                    (nil nil nil)
+                    (,(concat root "no-such-dir") nil "mate-workspace-folder' .*no-such-dir: not a folder; no workspace")
+                    ("/ssh:nohost.invalid:/tmp/" nil "remote (TRAMP) folders are not supported")))
+      (let ((mate-workspace-folder (nth 0 case))
+            (mate--workspace nil) (mate--harness nil) (mate--last-sent nil)
+            (mate-buffer-name " *mate-test-open*"))
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer ws-a)
+          (select-window (split-window-right))
+          (unwind-protect
+              (progn
+                (mate)
+                (should (buffer-live-p mate--harness))
+                (should (equal mate--workspace (nth 1 case)))
+                (with-current-buffer mate--harness
+                  (if (nth 2 case)
+                      (should (string-match-p (nth 2 case) (buffer-string)))
+                    (should-not (string-match-p "workspace" (buffer-string)))))
+                (if (nth 1 case)
+                    (should (string-match-p "canvas: intro.tex \\[ws: mate-ws[^/]*/\\]" (mate--header)))
+                  (should-not (string-match-p "\\[ws:" (mate--header)))))
+            (when (buffer-live-p mate--harness) (kill-buffer mate--harness))))))))
 
 (ert-deftest mate-ws-header-shows-workspace ()
   (mate-ws-test-with-workspace

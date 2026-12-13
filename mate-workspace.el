@@ -45,14 +45,18 @@ Nil: always walk the folder."
   :type '(repeat string))
 
 (defcustom mate-workspace-deny
-  '(".env" ".env*" "*.pem" "*.key" "*key*" "id_*" "*.kubeconfig" "kubeconfig"
-    "secrets/" ".ssh/" ".gnupg/" ".aws/" ".kube/" "*.p12" "*.pfx" "*.jks"
-    "*.keystore" ".netrc" ".authinfo*" ".pgpass" "*credential*" "*.gpg" "*.age"
-    "*.tfstate" "*.tfstate.*" "*.tfvars")
+  '(".env" ".env*" "*.pem" "*.key" "*_key" "*-key" "*_key.*" "*-key.*"
+    "*apikey*" "*api_key*" "*api-key*" "id_rsa*" "id_dsa*" "id_ecdsa*" "id_ed25519*"
+    "*.kubeconfig" "kubeconfig" "secrets/" ".ssh/" ".gnupg/" ".aws/" ".kube/"
+    "*.p12" "*.pfx" "*.jks" "*.keystore" ".netrc" ".npmrc" ".pypirc" ".authinfo*"
+    ".pgpass" "*credential*" "*.gpg" "*.age" "*.tfstate" "*.tfstate.*" "*.tfvars")
   "Names that are never listed nor outlined (case ignored).
 A glob without a slash matches any component of the path; one ending in
 \"/\" matches directory names only.  Kubernetes Secrets are also
-masked by content, whatever their file name."
+masked by content, whatever their file name.  \"key\" is matched only as
+a separate word or a key file type, so names such as keyboard.tex stay
+listed; \"secret\" only as a folder, since a Secret manifest is masked
+by content and secretary.tex is harmless."
   :type '(repeat string))
 
 (defcustom mate-workspace-max-files 300
