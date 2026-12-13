@@ -561,7 +561,7 @@
     (rename-buffer "magit: test")
     (let ((run '(:command "shell-command" :file nil :answers ("ls"))))
       (should (string-match-p "in magit: test" (mate--describe-run run (current-buffer))))
-      (should-not (string-match-p " in " (mate--describe-run run))))
+      (should-not (string-match-p "in magit: test" (mate--describe-run run))))
     (let (asked)
       (cl-letf (((symbol-function 'y-or-n-p) (lambda (p) (setq asked p) nil)))
         (mate--confirm 'shell-command nil (current-buffer)))

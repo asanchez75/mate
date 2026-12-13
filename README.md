@@ -48,6 +48,7 @@ If your request looks like a question about keys, commands or menus ("which key.
 - The canvas must be the only other window; otherwise the request is refused and your text stays at the prompt.
 - Every request resends the whole canvas; it is refused above `mate-max-chars` (50000).
 - Every line typed in the harness goes to the AI; Eshell commands do not run there.
+- Reports name the canvas buffer (`you> ... [canvas: NAME]`, `applied 1 edit in NAME`, and the `y/n` line also shows its folder). Whatever buffer is in the other window is sent in full, so check the header before you send.
 - Directory listings and buffer text are sent to the AI.
 - Tested with Emacs 29.3, `claude-agent-acp` 0.117.1, `acp.el` 0.14.3 only, on small text files.
 - The agent may still see tools from your own connector settings; not restricted. It also loads your global Claude instructions, so its replies follow your style rules.
