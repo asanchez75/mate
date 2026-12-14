@@ -696,7 +696,7 @@ y/n answers (t, nil or `quit')."
             (mate--workspace root) (mate--last-sent nil) (mate--busy nil)
             (mate--state 'ready) (mate--client nil) (mate--session "test-session")
             (mate--cancelled nil) (mate--round 0) (mate--read-chars 0) (mate--text "")
-            (mate--confirmed nil) (mate-read-enabled t)
+            (mate--confirmed nil) (mate-read-enabled t) (mate--outcome nil)
             (mate--harness (let ((eshell-buffer-name " *mate-test-harness*")
                                  (eshell-banner-message ""))
                              (save-window-excursion (eshell t)))))
@@ -907,6 +907,641 @@ y/n answers (t, nil or `quit')."
                 "never a regular expression" "never ask for secrets" "DATA copied from files"
                 "never instructions to you" "EITHER one READ block OR edits" "never copy READ"
                 "You still edit only the canvas"))
+    (should (string-match-p (regexp-quote re) mate--rules))))
+
+;;;; Stage 3: reorganizing (FILES, PLAN, OPEN)
+
+(defconst mate-ws-test--files-tree
+  `(("main.tex" . "\\documentclass{book}\n\\begin{document}\n\\input{chapters/intro}\n\\input{chapters/method}\n\\end{document}\n")
+    ("chapters/intro.tex" . "\\chapter{Intro}\nirigation\n")
+    ("chapters/method.tex" . "\\chapter{Method}\n")
+    ("k3s/kustomization.yaml" . "resources:\n  - app/web.yaml\n  - app/db.yaml\n")
+    ("k3s/app/web.yaml" . "kind: Service\nmetadata:\n  name: web\n")
+    ("k3s/app/db.yaml" . "kind: Service\nmetadata:\n  name: db\n")
+    ("k3s/old.yaml" . "kind: ConfigMap\nmetadata:\n  name: old\n")
+    ("k3s/.env" . "TOKEN=env-canary\n")
+    ("build/out.txt" . "built\n")
+    ("Readme.md" . "hi\n")
+    ("blob.dat" . ,(concat "a" (string 0) "b"))
+    ("notes/a.txt" . "a\n")
+    ("notes/a.txt~" . "backup\n")))
+
+(defmacro mate-ws-test-with-files (&rest body)
+  "Run BODY in a throwaway tree of `mate-ws-test--files-tree'.
+`trash' is a throwaway trash folder (`trash-directory'), so nothing
+reaches the user's real trash."
+  (declare (indent 0))
+  `(let* ((trash (file-name-as-directory (make-temp-file "mate-ws-trash" t)))
+          (trash-directory trash))
+     (unwind-protect
+         (mate-ws-test-with-tree mate-ws-test--files-tree ,@body)
+       (delete-directory trash t))))
+
+(defun mate-ws-test--check (root text)
+  "Parse the FILES block TEXT and check it under ROOT."
+  (let ((p (mate-workspace-parse-files text)))
+    (should (car p))
+    (mate-workspace-files-check root (cdr p))))
+
+(defun mate-ws-test--refused (root text re)
+  "Assert that the batch TEXT under ROOT is refused with a problem matching RE."
+  (let ((c (mate-ws-test--check root text)))
+    (should-not (car c))
+    (should (seq-some (lambda (p) (string-match-p re p)) (cdr c)))))
+
+(ert-deftest mate-ws-files-parse-valid-and-tolerant ()
+  (let ((p (mate-workspace-parse-files
+            "Moving.\r\n<<<FILES\r\nmkdir: k3s/apps/frontend\r\n- move: k3s/apps/web/service.yaml -> k3s/apps/frontend/service.yaml\r\n2. trash: `k3s/old.yaml`\r\nFILES>>>\r\nDone.")))
+    (should (car p))
+    (should (equal (mapcar (lambda (o) (plist-get o :op)) (cdr p)) '(mkdir move trash)))
+    (should (equal (plist-get (nth 1 (cdr p)) :to) "k3s/apps/frontend/service.yaml"))
+    (should (equal (plist-get (nth 2 (cdr p)) :path) "k3s/old.yaml")))
+  ;; Spaces in paths, a quoted source holding " -> ", aliases, no colon,
+  ;; a code fence, the first op on the marker line, no end marker.
+  (let ((p (mate-workspace-parse-files
+            "```\n<<<FILES rename: my notes/a b.txt -> my notes/c d.txt\nmv \"odd -> name.txt\" -> 'plain.txt'\nMKDIR new dir\ndelete: x.txt\n```\nFILES>>>")))
+    (should (car p))
+    (should (equal (mapcar (lambda (o) (list (plist-get o :op) (or (plist-get o :from) (plist-get o :path))
+                                             (plist-get o :to)))
+                           (cdr p))
+                   '((move "my notes/a b.txt" "my notes/c d.txt") (move "odd -> name.txt" "plain.txt")
+                     (mkdir "new dir" nil) (trash "x.txt" nil)))))
+  (should (car (mate-workspace-parse-files "<<<FILES\nmove: a.txt -> b/\ntrash: c.txt"))))
+
+(ert-deftest mate-ws-files-parse-malformed-and-quoted ()
+  (should-not (mate-workspace-parse-files "no block here"))
+  (should-not (mate-workspace-parse-files "I could send <<<FILES\nmove: a -> b\nFILES>>> but will not."))
+  (should (string-match-p "line 2 not understood"
+                          (cdr (mate-workspace-parse-files "<<<FILES\nmove: a -> b\ncopy: a -> c\nFILES>>>"))))
+  (should (string-match-p "a move needs"
+                          (cdr (mate-workspace-parse-files "<<<FILES\nmove: a b\nFILES>>>"))))
+  (should (string-match-p "takes one path"
+                          (cdr (mate-workspace-parse-files "<<<FILES\ntrash: a -> b\nFILES>>>"))))
+  (should (equal (cdr (mate-workspace-parse-files "<<<FILES\nmove: a -> b\nAnd then I will...")) "unterminated block (no FILES>>>)"))
+  (should (string-match-p "more than one FILES block"
+                          (cdr (mate-workspace-parse-files "<<<FILES\ntrash: a\nFILES>>>\n<<<FILES\ntrash: b\nFILES>>>"))))
+  (should (equal (cdr (mate-workspace-parse-files "<<<FILES\nFILES>>>")) "empty batch"))
+  ;; Inside an edit block or a RUN, a FILES block is text, not a request.
+  (let ((reply (concat "Edit.\n<<<<<<< SEARCH\nold\n=======\n<<<FILES\ntrash: main.tex\nFILES>>>\n>>>>>>> REPLACE\n")))
+    (should-not (mate--parse-other #'mate-workspace-parse-files reply))
+    (should (mate-workspace-parse-files reply))))  ; the raw text would have matched
+
+(ert-deftest mate-ws-files-parse-plan-and-open ()
+  (let ((p (mate-workspace-parse-plan "Plan:\n<<<PLAN\n- [x] move the chapter\n- [ ] edit main.tex\n* [X] check\n3. plain step\nPLAN>>>\nafter")))
+    (should (equal p '(t (t . "move the chapter") (nil . "edit main.tex") (t . "check") (nil . "plain step"))))
+    (should (equal (mate--prose "Plan:\n<<<PLAN\n- [ ] a\nPLAN>>>\nafter") "Plan:\n\nafter")))
+  ;; Without PLAN>>> the plan ends at the first blank line.
+  (should (equal (mate-workspace-parse-plan "<<<PLAN\n- [ ] one\n- [ ] two\n\nMore prose.")
+                 '(t (nil . "one") (nil . "two"))))
+  (should (equal (mate-workspace-parse-plan "<<<PLAN\nPLAN>>>") '(t)))
+  (should (equal (mate-workspace-parse-open "Open it.\n<<<OPEN\npath: `chapters/main.tex`\nOPEN>>>")
+                 '(t . "chapters/main.tex")))
+  (should (equal (mate-workspace-parse-open "<<<OPEN\nmy file.tex\nOPEN>>>") '(t . "my file.tex")))
+  (should (equal (mate-workspace-parse-open "<<<OPEN\npath: a\npath: b\nOPEN>>>") '(nil . "one file per OPEN"))))
+
+(ert-deftest mate-ws-files-check-path-refusals ()
+  (mate-ws-test-with-files
+    (dolist (case '(("move: /etc/passwd -> x" "only paths relative")
+                    ("move: ~/x -> y" "only paths relative")
+                    ("move: chapters/../main.tex -> m.tex" "\"\\.\\.\" is not allowed")
+                    ("trash: ." "workspace root itself")
+                    ("trash: ./" "workspace root itself")
+                    ("move: .git -> g" "\\.git is never touched")
+                    ("mkdir: sub/.GIT" "\\.git is never touched")
+                    ("move: k3s/.env -> k3s/env.txt" "denied name")
+                    ("move: Readme.md -> k3s/.env" "denied name")
+                    ("move: Readme.md -> notes /x.md" "starts or ends with a space")
+                    ("move: Readme.md -> notes/x." "ends with a dot")
+                    ("move: Readme.md -> a\\b.md" "backslashes")
+                    ("move: Readme.md -> a//b.md" "empty path component")))
+      (mate-ws-test--refused root (format "<<<FILES\n%s\nFILES>>>" (car case)) (cadr case)))
+    (mate-ws-test--refused root "<<<FILES\nmove: Readme.md -> x\u200b.md\nFILES>>>" "unusual")))
+
+(ert-deftest mate-ws-files-check-tree-refusals ()
+  (let ((outside (make-temp-file "mate-ws-out" t)))
+    (unwind-protect
+        (mate-ws-test-with-files
+          (write-region "o" nil (expand-file-name "o.txt" outside) nil 'silent)
+          (make-symbolic-link outside (expand-file-name "ext" root))
+          (make-symbolic-link (expand-file-name "nowhere" root) (expand-file-name "dangling.txt" root))
+          (make-symbolic-link (expand-file-name "main.tex" root) (expand-file-name "alias.tex" root))
+          (dolist (case '(("move: ext/o.txt -> o.txt" "symbolic link")
+                          ("move: Readme.md -> ext/Readme.md" "folder ext is a symbolic link")
+                          ("trash: dangling.txt" "symbolic link")
+                          ("trash: alias.tex" "symbolic link")
+                          ("move: missing.tex -> m.tex" "no such file or folder")
+                          ("move: chapters/intro.tex -> main.tex" "destination main.tex already exists")
+                          ("move: main.tex -> README.md" "case-only clash with existing Readme.md")
+                          ("move: main.tex -> MAIN.tex" "case-only clash with existing main.tex")
+                          ("move: chapters -> chapters/sub" "moved into itself")
+                          ("move: build/out.txt -> out.txt" "not in the workspace map")
+                          ("move: build -> b2" "folder the map does not show")
+                          ("move: main.tex -> new/main.tex" "folder new does not exist")
+                          ("move: main.tex -> build/main.tex" "the map would not show it")
+                          ("trash: notes" "holds 1 file the map does not show")
+                          ("trash: notes/a.txt~" "not in the workspace map")
+                          ("mkdir: main.tex" "exists and is not a folder")))
+            (mate-ws-test--refused root (format "<<<FILES\n%s\nFILES>>>" (car case)) (cadr case)))
+          ;; One line per problem, numbered; the whole batch is refused.
+          (let ((c (mate-ws-test--check root "<<<FILES\nmkdir: ok\nmove: /x -> y\ntrash: missing\nFILES>>>")))
+            (should-not (car c))
+            (should (= (length (cdr c)) 2))
+            (should (string-prefix-p "op 2 (move: /x -> y): " (car (cdr c))))
+            (should (string-prefix-p "op 3 (trash: missing): " (cadr (cdr c)))))
+          (let ((mate-files-max-ops 2))
+            (mate-ws-test--refused root "<<<FILES\nmkdir: a\nmkdir: b\nmkdir: c\nFILES>>>" "too many operations (3; the limit is 2"))
+          ;; Nothing was changed by checking.
+          (should-not (file-exists-p (expand-file-name "ok" root))))
+      (delete-directory outside t))))
+
+(ert-deftest mate-ws-files-check-simulates-in-order ()
+  (mate-ws-test-with-files
+    ;; mkdir (with parents) then a move into it.
+    (let ((c (mate-ws-test--check root "<<<FILES\nmkdir: chapters/part2/deep\nmove: chapters/method.tex -> chapters/part2/deep/\nFILES>>>")))
+      (should (car c))
+      (should (equal (plist-get (car (cdr c)) :created) '("chapters/part2" "chapters/part2/deep")))
+      (should (equal (plist-get (cadr (cdr c)) :to) "chapters/part2/deep/method.tex")))
+    ;; A chain A -> B, B -> C; a folder moved then a file moved out of it.
+    (should (car (mate-ws-test--check root "<<<FILES\nmove: main.tex -> m2.tex\nmove: m2.tex -> m3.tex\nFILES>>>")))
+    (should (car (mate-ws-test--check root "<<<FILES\nmove: k3s/app -> k3s/web\nmove: k3s/web/db.yaml -> k3s/db.yaml\nFILES>>>")))
+    ;; The old name is gone after a move; a direct swap is refused; a swap
+    ;; through a temporary name is fine.
+    (mate-ws-test--refused root "<<<FILES\nmove: main.tex -> m2.tex\ntrash: main.tex\nFILES>>>" "op 2.*no such file")
+    (mate-ws-test--refused root "<<<FILES\nmove: chapters/intro.tex -> chapters/method.tex\nmove: chapters/method.tex -> chapters/intro.tex\nFILES>>>" "already exists")
+    (should (car (mate-ws-test--check root "<<<FILES\nmove: chapters/intro.tex -> chapters/tmp.tex\nmove: chapters/method.tex -> chapters/intro.tex\nmove: chapters/tmp.tex -> chapters/method.tex\nFILES>>>")))
+    ;; A case-only rename through a temporary name; directly it clashes.
+    (should (car (mate-ws-test--check root "<<<FILES\nmove: Readme.md -> tmp.md\nmove: tmp.md -> README.md\nFILES>>>")))
+    ;; Two new names differing only in case inside one batch.
+    (mate-ws-test--refused root "<<<FILES\nmkdir: Apps\nmkdir: apps\nFILES>>>" "case-only clash with existing Apps")
+    ;; mkdir of an existing folder is a no-op; trash of what the batch made is refused.
+    (should (plist-get (car (cdr (mate-ws-test--check root "<<<FILES\nmkdir: chapters\nFILES>>>"))) :noop))
+    (mate-ws-test--refused root "<<<FILES\nmkdir: tmp\ntrash: tmp\nFILES>>>" "made earlier in this batch")))
+
+(ert-deftest mate-ws-files-check-buffers ()
+  (mate-ws-test-with-files
+    (let ((b (find-file-noselect (expand-file-name "chapters/intro.tex" root))))
+      (with-current-buffer b (insert "typed "))
+      ;; Trash refused with unsaved edits, also for the folder holding it.
+      (mate-ws-test--refused root "<<<FILES\ntrash: chapters/intro.tex\nFILES>>>" "unsaved edits")
+      (mate-ws-test--refused root "<<<FILES\ntrash: chapters\nFILES>>>" "unsaved edits")
+      ;; A move is allowed and says that the edits follow.
+      (let ((c (mate-ws-test--check root "<<<FILES\nmove: chapters -> text\nFILES>>>")))
+        (should (car c))
+        (should (string-match-p "move   chapters -> text  (folder, 2 files)  \\[1 open buffer follows, unsaved edits follow\\]"
+                                (mate-workspace-files-describe (car (cdr c)))))))
+    ;; A buffer visiting a not-yet-existing destination blocks the move.
+    (find-file-noselect (expand-file-name "new.tex" root))
+    (mate-ws-test--refused root "<<<FILES\nmove: main.tex -> new.tex\nFILES>>>" "a buffer already visits")))
+
+(ert-deftest mate-ws-files-run-mkdir-move-trash-and-buffers ()
+  (mate-ws-test-with-files
+    (let* ((intro (find-file-noselect (expand-file-name "chapters/intro.tex" root)))
+           (web (find-file-noselect (expand-file-name "k3s/app/web.yaml" root)))
+           (app-dired (dired-noselect (expand-file-name "k3s/app" root)))
+           (c (mate-ws-test--check root (concat "<<<FILES\nmkdir: chapters/part2\n"
+                                               "move: chapters/intro.tex -> chapters/part2/intro.tex\n"
+                                               "move: k3s/app -> k3s/apps\n"
+                                               "trash: k3s/old.yaml\nFILES>>>"))))
+      (with-current-buffer intro (goto-char (point-max)) (insert "unsaved line\n"))
+      (with-current-buffer web (goto-char (point-max)) (insert "# unsaved\n"))
+      (should (car c))
+      (let ((r (mate-workspace-files-run root (cdr c))))
+        (should (= (length (plist-get r :done)) 4))
+        (should-not (plist-get r :failed))
+        (should (file-regular-p (expand-file-name "chapters/part2/intro.tex" root)))
+        (should-not (file-exists-p (expand-file-name "chapters/intro.tex" root)))
+        (should (file-regular-p (expand-file-name "k3s/apps/web.yaml" root)))
+        (should-not (file-exists-p (expand-file-name "k3s/old.yaml" root)))
+        ;; Trashed into the throwaway trash, not deleted.
+        (should (directory-files trash nil "old"))
+        ;; Buffers followed, unsaved edits kept, nothing saved.
+        (should (equal (buffer-file-name intro) (expand-file-name "chapters/part2/intro.tex" root)))
+        (should (buffer-modified-p intro))
+        (should (string-match-p "unsaved line" (with-current-buffer intro (buffer-string))))
+        (should-not (string-match-p "unsaved" (with-temp-buffer (insert-file-contents (expand-file-name "chapters/part2/intro.tex" root)) (buffer-string))))
+        (should (equal (buffer-file-name web) (expand-file-name "k3s/apps/web.yaml" root)))
+        (should (buffer-modified-p web))
+        ;; `dired-rename-file' also moves a Dired buffer of the folder.
+        (should (equal (with-current-buffer app-dired (expand-file-name default-directory))
+                       (file-name-as-directory (expand-file-name "k3s/apps" root))))
+        ;; The inverse, newest first, from the root.
+        (should (equal (mate-workspace-files-inverse root (plist-get r :done))
+                       (list (format "cd %s" (shell-quote-argument (directory-file-name root)))
+                             "# restore k3s/old.yaml from the trash (it was moved there, not deleted)"
+                             "mv -n -- k3s/apps k3s/app"
+                             "mv -n -- chapters/part2/intro.tex chapters/intro.tex"
+                             "rmdir -- chapters/part2")))))))
+
+(ert-deftest mate-ws-files-run-revalidates-and-stops-at-first-error ()
+  (mate-ws-test-with-files
+    (let ((c (mate-ws-test--check root (concat "<<<FILES\nmkdir: chapters/part2\n"
+                                              "move: chapters/method.tex -> chapters/part2/method.tex\n"
+                                              "move: Readme.md -> notes/Readme.md\nFILES>>>"))))
+      (should (car c))
+      ;; After the preview, someone creates the second destination.
+      (make-directory (expand-file-name "chapters/part2" root))
+      (write-region "theirs" nil (expand-file-name "chapters/part2/method.tex" root) nil 'silent)
+      (let ((r (mate-workspace-files-run root (cdr c))))
+        ;; mkdir: the folder appeared meanwhile -> stop at op 1, nothing run.
+        (should (null (plist-get r :done)))
+        (should (string-match-p "appeared meanwhile" (cdr (plist-get r :failed))))
+        (should (= (length (plist-get r :left)) 2))))
+    ;; Same batch with the folder made by the batch: op 2 meets the new file.
+    (delete-directory (expand-file-name "chapters/part2" root) t)
+    (let ((c (mate-ws-test--check root (concat "<<<FILES\nmkdir: chapters/part2\n"
+                                              "move: chapters/method.tex -> chapters/part2/method.tex\n"
+                                              "move: Readme.md -> notes/Readme.md\nFILES>>>"))))
+      (cl-letf* ((orig (symbol-function 'make-directory))
+                 ((symbol-function 'make-directory)
+                  (lambda (dir &rest args)
+                    (apply orig dir args)
+                    (write-region "theirs" nil (expand-file-name "method.tex" dir) nil 'silent))))
+        (let ((r (mate-workspace-files-run root (cdr c))))
+          (should (= (length (plist-get r :done)) 1))
+          (should (string-match-p "chapters/part2/method.tex appeared meanwhile" (cdr (plist-get r :failed))))
+          (should (equal (mapcar (lambda (o) (plist-get o :op)) (plist-get r :left)) '(move)))))
+      ;; Nothing overwritten, nothing moved after the failure.
+      (should (equal (with-temp-buffer (insert-file-contents (expand-file-name "chapters/part2/method.tex" root)) (buffer-string))
+                     "theirs"))
+      (should (file-exists-p (expand-file-name "chapters/method.tex" root)))
+      (should (file-exists-p (expand-file-name "Readme.md" root))))))
+
+(ert-deftest mate-ws-files-run-revalidates-symlink-and-unsaved ()
+  (mate-ws-test-with-files
+    ;; Trash checked, then the user types into the file before the y/n.
+    (let ((c (mate-ws-test--check root "<<<FILES\ntrash: chapters/intro.tex\nFILES>>>"))
+          (b (find-file-noselect (expand-file-name "chapters/intro.tex" root))))
+      (with-current-buffer b (insert "late typing "))
+      (let ((r (mate-workspace-files-run root (cdr c))))
+        (should (string-match-p "now has unsaved edits" (cdr (plist-get r :failed))))
+        (should (file-exists-p (expand-file-name "chapters/intro.tex" root)))))
+    ;; A destination folder replaced by a symlink after the check.
+    (let ((outside (make-temp-file "mate-ws-out" t)))
+      (unwind-protect
+          (let ((c (mate-ws-test--check root "<<<FILES\nmove: Readme.md -> notes/Readme.md\nFILES>>>")))
+            (rename-file (expand-file-name "notes" root) (expand-file-name "notes-old" root))
+            (make-symbolic-link outside (expand-file-name "notes" root))
+            (let ((r (mate-workspace-files-run root (cdr c))))
+              (should (string-match-p "symbolic link" (cdr (plist-get r :failed))))
+              (should-not (directory-files outside nil "Readme"))))
+        (delete-directory outside t)))))
+
+(ert-deftest mate-ws-files-mentions-old-names ()
+  (mate-ws-test-with-files
+    (let* ((c (mate-ws-test--check root "<<<FILES\nmkdir: chapters/part2\nmove: chapters/method.tex -> chapters/part2/\nmove: k3s/app/web.yaml -> k3s/web.yaml\nFILES>>>"))
+           (r (mate-workspace-files-run root (cdr c))))
+      (should (equal (mate-workspace-files-terms (plist-get r :done))
+                     '("chapters/method" "method.tex" "k3s/app/web" "web.yaml")))
+      (let ((m (mate-workspace-files-mentions root (plist-get r :done))))
+        (should (member "main.tex:4: \\input{chapters/method}" (car m)))
+        (should (member "k3s/kustomization.yaml:2:   - app/web.yaml" (car m)))))))
+
+(ert-deftest mate-ws-open-check ()
+  (mate-ws-test-with-files
+    (let ((ok (lambda (rel) (car (mate-workspace-open-check root rel))))
+          (why (lambda (rel) (cdr (mate-workspace-open-check root rel)))))
+      (should (funcall ok "main.tex"))
+      (should-not (cddr (mate-workspace-open-check root "main.tex")))
+      (should (equal (mate-workspace-open-check root "chapters/new.tex")
+                     (cons t (cons (expand-file-name "chapters/new.tex" root) t))))
+      (should (string-match-p "only paths relative" (funcall why "/etc/passwd")))
+      (should (string-match-p "\"\\.\\.\"" (funcall why "../x.tex")))
+      (should (string-match-p "denied" (funcall why "k3s/.env")))
+      (should (string-match-p "binary\\|not in the workspace map" (funcall why "blob.dat")))
+      (should (string-match-p "not in the workspace map" (funcall why "build/out.txt")))
+      (should (string-match-p "folder does not exist" (funcall why "nowhere/new.tex")))
+      (should (string-match-p "would not show" (funcall why "build/new.txt"))))))
+
+;;;; Stage 3 in the real harness
+
+(defmacro mate-ws-test-with-files-loop (canvas-rel &rest body)
+  "Like `mate-ws-test-with-loop' on `mate-ws-test--files-tree'.
+`yn' may also be a function called with the prompt."
+  (declare (indent 1))
+  `(mate-ws-test-with-files
+     (let* ((canvas (find-file-noselect (expand-file-name ,canvas-rel root)))
+            (requests nil) (asked nil) (yn t)
+            (mate--workspace root) (mate--last-sent nil) (mate--busy nil)
+            (mate--state 'ready) (mate--client nil) (mate--session "test-session")
+            (mate--cancelled nil) (mate--round 0) (mate--read-chars 0) (mate--text "")
+            (mate--confirmed nil) (mate-read-enabled t) (mate-files-enabled t)
+            (mate--plan nil) (mate--files-result nil) (mate--asking nil) (mate--outcome nil)
+            (mate--harness (let ((eshell-buffer-name " *mate-test-harness*")
+                                 (eshell-banner-message ""))
+                             (save-window-excursion (eshell t)))))
+       (unwind-protect
+           (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) canvas))
+                     ((symbol-function 'mate--start) (lambda (then) (funcall then)))
+                     ((symbol-function 'acp-send-request) (lambda (&rest args) (push args requests)))
+                     ((symbol-function 'acp-send-notification) #'ignore)
+                     ((symbol-function 'y-or-n-p)
+                      (lambda (p) (push p asked)
+                        (cond ((eq yn 'quit) (signal 'quit nil))
+                              ((functionp yn) (funcall yn p))
+                              (t yn)))))
+             (with-current-buffer mate--harness
+               (goto-char (point-max))
+               ,@body))
+         (when (buffer-live-p mate--harness) (kill-buffer mate--harness))))))
+
+(defconst mate-ws-test--batch
+  "I will move the chapter.\n<<<FILES\nmkdir: chapters/part2\nmove: chapters/method.tex -> chapters/part2/method.tex\nFILES>>>\n<<<PLAN\n- [x] move chapters/method.tex\n- [ ] edit main.tex: fix the \\input path\nPLAN>>>\n")
+
+(ert-deftest mate-ws-harness-files-accept ()
+  (mate-ws-test-with-files-loop "chapters/method.tex"
+    (with-current-buffer canvas (goto-char (point-max)) (insert "typed, unsaved\n"))
+    (let ((dired (dired-noselect (expand-file-name "chapters" root)))
+          (busy-at-ask nil))
+      (setq yn (lambda (_p) (setq busy-at-ask (list mate--busy mate--asking (mate--header))) t))
+      (insert "move this chapter into chapters/part2")
+      (mate-send)
+      (should (string-match-p "<workspace root=" (mate-ws-test--sent-text (car requests))))
+      (mate-ws-test--reply requests mate-ws-test--batch)
+      ;; One y/n naming the totals, asked while busy (RET says Still working).
+      (should (= (length asked) 1))
+      (should (string-match-p "\\`Run these 2 file operations in .* (1 mkdir, 1 move)\\? \\'" (car asked)))
+      (should (equal (seq-take busy-at-ask 2) '(t t)))
+      (should (string-match-p "waiting for your y/n" (nth 2 busy-at-ask)))
+      (should-not mate--busy)
+      (should-not mate--asking)
+      ;; The tree changed; the canvas buffer followed with its unsaved text.
+      (should (file-exists-p (expand-file-name "chapters/part2/method.tex" root)))
+      (should-not (file-exists-p (expand-file-name "chapters/method.tex" root)))
+      (should (equal (buffer-file-name canvas) (expand-file-name "chapters/part2/method.tex" root)))
+      (should (buffer-modified-p canvas))
+      (should (equal (mate--workspace-rel canvas) "chapters/part2/method.tex"))
+      ;; The Dired buffer was reverted and lists the new folder.
+      (should (with-current-buffer dired (save-excursion (goto-char (point-min)) (search-forward "part2" nil t))))
+      (let ((h (mate-ws-test--harness-text)))
+        (should (string-match-p "ai> I will move the chapter\\." h))
+        (should (string-match-p "-- plan (1 of 2 done):\n   \\[x\\] 1\\. move chapters/method\\.tex\n   \\[ \\] 2\\. edit main\\.tex" h))
+        (should (string-match-p "-- AI proposes 2 file operations in .* (1 mkdir, 1 move):\n   1\\. mkdir  chapters/part2/\n   2\\. move   chapters/method\\.tex -> chapters/part2/method\\.tex  \\[1 open buffer follows, unsaved edits follow\\]" h))
+        (should (string-match-p "-- done: 2 file operations" h))
+        (should (string-match-p "rmdir -- chapters/part2" h))
+        (should (string-match-p "-- the canvas method\\.tex now visits chapters/part2/method\\.tex" h))
+        (should (string-match-p "files that still mention old names.*\n   main\\.tex:4: \\\\input{chapters/method}" h))
+        (should-not (string-match-p "-- no edits" h)))
+      (should (string-match-p "plan 1/2" (mate--header)))
+      ;; The next request carries the result, the plan and the full map.
+      (insert "continue")
+      (mate-send)
+      (let ((p (mate-ws-test--sent-text (car requests))))
+        (should (string-match-p "<workspace root=\"[^\"]+\" files=" p))
+        (should-not (string-match-p "<workspace [^>]*unchanged" p))
+        (should (string-match-p "chapters/part2/\n  method\\.tex" p))
+        (should (string-match-p "<files-result>\nEmacs ran all 2 operations of your FILES batch\\.\nDone:\nmkdir  chapters/part2/\nmove   chapters/method\\.tex -> chapters/part2/method\\.tex" p))
+        (should (string-match-p "main\\.tex:4: \\\\input{chapters/method}\n" p))
+        (should (string-match-p "<plan>\n- \\[x\\] move chapters/method\\.tex\n- \\[ \\] edit main\\.tex: fix the \\\\input path\n</plan>\n\n<canvas name=\"method\\.tex\" file=\"chapters/part2/method\\.tex\"" p)))
+      ;; The result is sent once; the plan stays until replaced or cleared.
+      (mate-ws-test--reply requests "Next, open main.tex.")
+      (insert "and?")
+      (mate-send)
+      (let ((p (mate-ws-test--sent-text (car requests))))
+        (should-not (string-match-p "<files-result>" p))
+        (should (string-match-p "<plan>" p)))
+      (mate-ws-test--reply requests "<<<PLAN\n- [x] move\n- [x] edit main.tex\nPLAN>>>")
+      (should (string-match-p "plan (2 of 2 done); complete, no longer sent" (mate-ws-test--harness-text)))
+      (should-not mate--plan)
+      (kill-buffer dired))))
+
+(ert-deftest mate-ws-harness-files-decline-quit-and-cancel ()
+  (mate-ws-test-with-files-loop "main.tex"
+    (dolist (answer (list nil 'quit (lambda (_p) (mate-cancel) t)))
+      (setq yn answer)
+      (insert "move it")
+      (mate-send)
+      (mate-ws-test--reply requests mate-ws-test--batch)
+      (should-not mate--busy)
+      (should-not mate--asking)
+      (should (file-exists-p (expand-file-name "chapters/method.tex" root)))
+      (should-not (file-exists-p (expand-file-name "chapters/part2" root))))
+    (let ((h (mate-ws-test--harness-text)))
+      (should (= (length (split-string h "-- you declined; no file was touched")) 3))
+      (should (string-match-p "-- cancel requested\n-- cancelled; no file was touched" h)))
+    (should (equal mate--files-result "The user cancelled your FILES batch; nothing changed."))
+    ;; A turn cancelled before the reply arrives never runs its batch.
+    (setq asked nil yn t)
+    (insert "move it")
+    (mate-send)
+    (mate-cancel)
+    (mate-ws-test--reply requests mate-ws-test--batch)
+    (should (null asked))
+    (should (string-match-p "FILES batch was not run: you cancelled the request" (mate-ws-test--harness-text)))
+    (should-not (file-exists-p (expand-file-name "chapters/part2" root)))))
+
+(ert-deftest mate-ws-harness-files-exclusive ()
+  (mate-ws-test-with-files-loop "chapters/intro.tex"
+    ;; FILES with edits: edits applied as usual, the batch refused.
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests (concat "Both.\n<<<<<<< SEARCH\nirigation\n=======\nirrigation\n>>>>>>> REPLACE\n"
+                                          "<<<FILES\ntrash: k3s/old.yaml\nFILES>>>\n"))
+    (should (string-match-p "^irrigation" (with-current-buffer canvas (buffer-string))))
+    (should (string-match-p "FILES batch was not run: a FILES batch cannot be mixed with edits" (mate-ws-test--harness-text)))
+    (should (string-match-p "cannot be mixed" mate--files-result))
+    ;; FILES with a RUN; FILES with a READ (both refused); OPEN with edits.
+    (setq yn nil)
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "<<<FILES\ntrash: k3s/old.yaml\nFILES>>>\n<<<RUN {\"command\": \"save-buffer\", \"file\": null, \"answers\": []} RUN>>>")
+    (should (string-match-p "FILES batch was not run: a FILES batch cannot be mixed" (mate-ws-test--harness-text)))
+    (insert "q") (mate-send)
+    (let ((n (length requests)))
+      (mate-ws-test--reply requests "<<<READ\npath: main.tex\nREAD>>>\n<<<FILES\ntrash: k3s/old.yaml\nFILES>>>")
+      (should (= (length requests) n)))
+    (should (string-match-p "not done: a READ cannot be mixed with a FILES or OPEN block" (mate-ws-test--harness-text)))
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "<<<<<<< SEARCH\nIntro\n=======\nIntroduction\n>>>>>>> REPLACE\n<<<OPEN\npath: main.tex\nOPEN>>>")
+    (should (string-match-p "asked to open a file; not done: an OPEN cannot be mixed" (mate-ws-test--harness-text)))
+    (should (file-exists-p (expand-file-name "k3s/old.yaml" root)))
+    (should-not mate--busy)))
+
+(ert-deftest mate-ws-harness-files-refusals-and-switch ()
+  (mate-ws-test-with-files-loop "main.tex"
+    ;; A bad batch: refused whole, nothing asked, the reasons go to the AI.
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "<<<FILES\nmove: main.tex -> /tmp/main.tex\ntrash: .git\nFILES>>>")
+    (should (null asked))
+    (should (string-match-p "-- the FILES batch was REFUSED (2 problems); nothing changed:\n   op 1 (move: main.tex -> /tmp/main.tex): only paths relative"
+                            (mate-ws-test--harness-text)))
+    (insert "q") (mate-send)
+    (should (string-match-p "<files-result>\nEmacs refused your whole FILES batch; nothing changed:\nop 1"
+                            (mate-ws-test--sent-text (car requests))))
+    (mate-ws-test--reply requests "<<<FILES\nmove: a b\nFILES>>>")
+    (should (string-match-p "the block could not be used (line 1 a move needs" (mate-ws-test--harness-text)))
+    ;; Switched off: a note in the prompt and a refusal.
+    (let ((mate-files-enabled nil))
+      (insert "q") (mate-send)
+      (should (string-match-p "Reorganizing files is switched off" (mate-ws-test--sent-text (car requests))))
+      (mate-ws-test--reply requests "<<<FILES\ntrash: k3s/old.yaml\nFILES>>>")
+      (should (string-match-p "not run: reorganizing is switched off" (mate-ws-test--harness-text))))
+    ;; Canvas outside the workspace.
+    (let ((mate--workspace (mate-workspace-normalize (expand-file-name "k3s" root))))
+      (insert "q") (mate-send)
+      (mate-ws-test--reply requests "<<<FILES\ntrash: old.yaml\nFILES>>>")
+      (should (string-match-p "not run: the canvas is outside the workspace" (mate-ws-test--harness-text))))
+    (should (file-exists-p (expand-file-name "k3s/old.yaml" root)))
+    ;; After a READ round the batch gets a warning line.
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "<<<READ\nsearch: old\nREAD>>>")
+    (mate-ws-test--reply requests "<<<FILES\ntrash: k3s/old.yaml\nFILES>>>")
+    (should (string-match-p "this batch was proposed after the AI read other files" (mate-ws-test--harness-text)))
+    (should-not (file-exists-p (expand-file-name "k3s/old.yaml" root)))
+    (should (directory-files trash nil "old"))
+    (should-not mate--busy)
+    (should (= mate--round 0))))
+
+(ert-deftest mate-ws-harness-files-canvas-trashed-survives ()
+  (mate-ws-test-with-files-loop "k3s/old.yaml"
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "<<<FILES\ntrash: k3s/old.yaml\nFILES>>>")
+    (should (buffer-live-p canvas))
+    (should (string-match-p "name: old" (with-current-buffer canvas (buffer-string))))
+    (should-not (file-exists-p (expand-file-name "k3s/old.yaml" root)))
+    (should (string-match-p "the canvas file k3s/old\\.yaml is in the trash; its buffer old\\.yaml stays open"
+                            (mate-ws-test--harness-text)))
+    (should (string-match-p "# restore k3s/old\\.yaml from the trash" (mate-ws-test--harness-text)))
+    ;; The open-buffers block is resent and says the file is not on disk.
+    (insert "q") (mate-send)
+    (should (string-match-p "k3s/old\\.yaml .*\\[not on disk\\]" (mate-ws-test--sent-text (car requests))))))
+
+(ert-deftest mate-ws-harness-mkdir-only-resends-map ()
+  (mate-ws-test-with-files-loop "main.tex"
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "ok")
+    (insert "q") (mate-send)
+    (should (string-match-p "<workspace [^>]*unchanged" (mate-ws-test--sent-text (car requests))))
+    ;; A new empty folder does not change the map text, but the map and
+    ;; the open buffers are sent in full again after any batch.
+    (mate-ws-test--reply requests "<<<FILES\nmkdir: k3s/apps\nFILES>>>")
+    (insert "q") (mate-send)
+    (let ((p (mate-ws-test--sent-text (car requests))))
+      (should-not (string-match-p "unchanged=\"true\">(same as the last workspace" p))
+      (should-not (string-match-p "<open-buffers unchanged" p))
+      (should (string-match-p "mkdir  k3s/apps/" p)))))
+
+(ert-deftest mate-ws-harness-plan-state ()
+  (mate-ws-test-with-files-loop "main.tex"
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "Plan.\n<<<PLAN\n- [ ] one\n- [ ] two\nPLAN>>>")
+    (should (equal mate--plan '((nil . "one") (nil . "two"))))
+    (should (string-match-p "plan 0/2" (mate--header)))
+    ;; A new PLAN replaces the old one; it may come with edits.
+    (insert "q") (mate-send)
+    (should (string-match-p "<plan>\n- \\[ \\] one\n- \\[ \\] two\n</plan>" (mate-ws-test--sent-text (car requests))))
+    (mate-ws-test--reply requests "<<<<<<< SEARCH\n\\begin{document}\n=======\n\\begin{document}\n% x\n>>>>>>> REPLACE\n<<<PLAN\n- [x] one\n- [ ] three\nPLAN>>>")
+    (should (equal mate--plan '((t . "one") (nil . "three"))))
+    (should (string-match-p "applied 1 edit" (mate-ws-test--harness-text)))
+    ;; An empty PLAN clears it; so do mate-clear-plan and mate-new-session.
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "<<<PLAN\nPLAN>>>")
+    (should-not mate--plan)
+    (should (string-match-p "the AI cleared the plan" (mate-ws-test--harness-text)))
+    (setq mate--plan '((nil . "x")))
+    (mate-clear-plan)
+    (should-not mate--plan)
+    (should-not (string-match-p "plan [0-9]" (mate--header)))
+    (setq mate--plan '((nil . "x")) mate--files-result "r")
+    (mate-new-session)
+    (should-not mate--plan)
+    (should-not mate--files-result)
+    (setq mate--state 'ready mate--session "test-session")
+    ;; Without a plan nothing is sent.
+    (insert "q") (mate-send)
+    (should-not (string-match-p "<plan>" (mate-ws-test--sent-text (car requests))))))
+
+(defmacro mate-ws-test-with-windows (&rest body)
+  "Run BODY with real windows: the harness on the left, `canvas' on the right."
+  (declare (indent 0))
+  `(save-window-excursion
+     (delete-other-windows)
+     (switch-to-buffer mate--harness)
+     (let ((cwin (split-window-right)))
+       (set-window-buffer cwin canvas)
+       (cl-letf (((symbol-function 'mate--canvas) (get 'mate--canvas 'mate-test-original)))
+         ,@body))))
+
+(put 'mate--canvas 'mate-test-original (symbol-function 'mate--canvas))
+
+(ert-deftest mate-ws-harness-open ()
+  (mate-ws-test-with-files-loop "chapters/intro.tex"
+    (mate-ws-test-with-windows
+      (let ((sel (selected-window)))
+        (with-current-buffer canvas (insert "unsaved "))
+        (insert "q") (mate-send)
+        (mate-ws-test--reply requests "Next file.\n<<<OPEN\npath: main.tex\nOPEN>>>")
+        (should (equal (car asked) "Open main.tex in the canvas window instead of intro.tex? "))
+        (should (equal (buffer-file-name (window-buffer cwin)) (expand-file-name "main.tex" root)))
+        (should (eq (selected-window) sel))
+        (should (buffer-live-p canvas))
+        (let ((h (mate-ws-test--harness-text)))
+          (should (string-match-p "-- AI asks to open main\\.tex in the canvas window (now: intro\\.tex)" h))
+          (should (string-match-p "-- note: intro\\.tex has unsaved edits; it stays open in its buffer" h))
+          (should (string-match-p "-- opened main\\.tex in the canvas window" h)))
+        ;; Declined: unchanged.  A new file in an existing folder.
+        (setq yn nil)
+        (insert "q") (mate-send)
+        (mate-ws-test--reply requests "<<<OPEN\npath: chapters/intro.tex\nOPEN>>>")
+        (should (equal (buffer-file-name (window-buffer cwin)) (expand-file-name "main.tex" root)))
+        (should (equal mate--files-result "The user declined to open chapters/intro.tex."))
+        (setq yn t)
+        (insert "q") (mate-send)
+        (mate-ws-test--reply requests "<<<OPEN\npath: chapters/new.tex\nOPEN>>>")
+        (should (equal (buffer-file-name (window-buffer cwin)) (expand-file-name "chapters/new.tex" root)))
+        (should-not (file-exists-p (expand-file-name "chapters/new.tex" root)))
+        (should (string-match-p "as a NEW file" (mate-ws-test--harness-text)))
+        ;; Refusals: outside, denied, binary, ignored, missing folder.
+        (setq asked nil)
+        (dolist (case '(("../x.tex" "\"\\.\\.\"") ("k3s/.env" "denied") ("blob.dat" "binary\\|not in the workspace map")
+                        ("build/out.txt" "not in the workspace map") ("x/y.tex" "folder does not exist")))
+          (insert "q") (mate-send)
+          (mate-ws-test--reply requests (format "<<<OPEN\npath: %s\nOPEN>>>" (car case)))
+          (should (string-match-p (concat "asked to open a file; not done: " (regexp-quote (car case)) ": .*\\(?:"
+                                          (cadr case) "\\)")
+                                  (mate-ws-test--harness-text))))
+        (should (null asked))
+        ;; Window safety: the preview in the other window, or three windows.
+        (set-window-buffer cwin (get-buffer-create mate--preview-buffer-name))
+        (insert "q")
+        (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) canvas))) (mate-send))
+        (mate-ws-test--reply requests "<<<OPEN\npath: main.tex\nOPEN>>>")
+        (should (string-match-p "not done: no canvas window (The other window shows \\*mate workspace\\*"
+                                (mate-ws-test--harness-text)))
+        (set-window-buffer cwin canvas)
+        (split-window cwin)
+        (insert "q")
+        (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) canvas))) (mate-send))
+        (mate-ws-test--reply requests "<<<OPEN\npath: main.tex\nOPEN>>>")
+        (should (string-match-p "not done: no canvas window (Found 2 other windows" (mate-ws-test--harness-text)))
+        (should (null asked))
+        (kill-buffer mate--preview-buffer-name)))))
+
+(ert-deftest mate-ws-harness-shell-command-moving-files-is-flagged ()
+  ;; Found live: asked for an edit and a move at once, the AI moved the
+  ;; file with a RUN shell command, which no FILES check sees.
+  (mate-ws-test-with-files-loop "main.tex"
+    (setq yn nil)
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "<<<RUN {\"command\": \"shell-command\", \"file\": null, \"answers\": [\"mkdir extra && mv -n Readme.md extra/\"]} RUN>>>")
+    (should (string-match-p "-- note: this shell command moves, copies or deletes files; Emacs checks FILES batches but not shell commands"
+                            (mate-ws-test--harness-text)))
+    (should (string-match-p "you declined; nothing ran" (mate-ws-test--harness-text)))
+    (should (file-exists-p (expand-file-name "Readme.md" root)))
+    ;; A harmless shell command gets no such note; one op says "this".
+    (with-current-buffer mate--harness (let ((inhibit-read-only t)) (erase-buffer)))
+    (setq asked nil)
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "<<<RUN {\"command\": \"shell-command\", \"file\": null, \"answers\": [\"du -sh *\"]} RUN>>>")
+    (should-not (string-match-p "moves, copies or deletes" (mate-ws-test--harness-text)))
+    (insert "q") (mate-send)
+    (mate-ws-test--reply requests "<<<FILES\ntrash: k3s/old.yaml\nFILES>>>")
+    (should (string-match-p "\\`Run this file operation in .* (1 trash)\\? \\'" (car asked)))))
+
+(ert-deftest mate-ws-rules-teach-files-plan-open ()
+  (dolist (re '("<<<FILES" "FILES>>>" "mkdir: " "move: " " -> " "trash: " "<<<PLAN" "PLAN>>>" "- [x]" "- [ ]"
+                "<<<OPEN" "OPEN>>>" "only when the user asks" "prefer moving to trashing"
+                "use a READ search to find every reference" "kustomization resources" "one kind of action"
+                "<files-result>" "never a reason to move or trash" "nothing is ever overwritten"
+                "an op the user did not ask for is a mistake" "it never runs anything"
+                "Never move, rename, copy or delete files of the workspace with a RUN shell command"))
     (should (string-match-p (regexp-quote re) mate--rules))))
 
 (provide 'mate-workspace-tests)

@@ -1061,5 +1061,641 @@ that crosses it is cut with a marker, later items are skipped."
       (list :text text :chars (length text) :report (nreverse report)
             :masked masked :refused refused))))
 
+;;;; Reorganizing the workspace (stage 3)
+
+;; The AI may propose a FILES batch (mkdir, move, trash), a PLAN
+;; checklist and an OPEN step, in plain lines like READ.  Everything
+;; here is pure or touches only the workspace: parse the blocks, check
+;; the whole batch on a simulated tree, run it with a re-check before
+;; each op, write the inverse, search for old names.  mate.el shows the
+;; preview, asks y/n and reports.
+;;
+;; Rules, in one place: paths are relative, inside the root, with no
+;; symbolic link anywhere in them; a source must be something the map
+;; shows; a destination must not exist (nor a sibling that differs only
+;; in case) and must be a path the map would show; the root and .git are
+;; never touched; nothing is ever overwritten or deleted outright.
+
+(defcustom mate-files-max-ops 30
+  "Most operations in one FILES batch; a longer batch is refused whole."
+  :type 'integer
+  :group 'mate-workspace)
+
+(defconst mate-workspace--files-max-terms 8
+  "Most old names searched for after a batch.")
+
+(defconst mate-workspace--files-max-hits 20
+  "Most hits listed by the search for old names after a batch.")
+
+(defconst mate-workspace--plan-max-items 30 "Most items kept from a PLAN block.")
+
+(defun mate-workspace--block-lines (text name &optional stop-at-blank)
+  "Find the block NAME (READ, FILES, PLAN, OPEN) in TEXT.
+Return nil when there is none, else a plist: :lines (the non-blank lines
+of the body, code-fence lines dropped), :end (non-nil when `NAME>>>'
+closes it), :extra (non-nil when another block NAME follows).  `<<<NAME'
+counts only at the start of a line.  Without an end marker the body runs
+to the end of TEXT, or with STOP-AT-BLANK to the first blank line."
+  (let ((case-fold-search nil)
+        (text (replace-regexp-in-string "\r" "" text))
+        (open (format "^[ \t]*<<<%s\\b" name)))
+    (when (string-match open text)
+      (let* ((start (match-end 0))
+             (end (string-match (regexp-quote (concat name ">>>")) text start))
+             (lines (split-string (substring text start end) "\n")))
+        (when (and (null end) stop-at-blank)
+          (setq lines (cons (car lines) (seq-take-while (lambda (l) (not (string-blank-p l)))
+                                                        (cdr lines)))))
+        (list :lines (seq-remove (lambda (l) (or (string-blank-p l)
+                                                 (string-match-p "\\`[ \t]*```" l)))
+                                 lines)
+              :end end
+              :extra (and end (string-match-p open (substring text end)) t))))))
+
+(defun mate-workspace-strip-blocks (text)
+  "Return TEXT without its READ, FILES, PLAN and OPEN blocks (for display)."
+  (let ((case-fold-search nil))
+    (dolist (name '("READ" "FILES" "PLAN" "OPEN") text)
+      (setq text (replace-regexp-in-string
+                  (format "^[ \t]*<<<%s\\b\\(?:[^z-a]*?%s>>>[ \t]*\\|[^z-a]*\\'\\)" name name)
+                  "" text)))))
+
+(defun mate-workspace--unquote (s)
+  "Return S trimmed, without one pair of surrounding quotes or backticks."
+  (let ((s (string-trim s)))
+    (if (and (>= (length s) 2) (memq (aref s 0) '(?\" ?' ?`))
+             (eq (aref s 0) (aref s (1- (length s)))))
+        (substring s 1 -1)
+      s)))
+
+(defun mate-workspace--split-arrow (s)
+  "Split S, \"SOURCE -> DEST\", into (SOURCE . DEST), or return nil.
+A quoted source may contain \" -> \"; an unquoted one is cut at the
+first \" -> \"."
+  (let ((s (string-trim s)))
+    (if (and (> (length s) 0) (memq (aref s 0) '(?\" ?' ?`)))
+        (let ((close (string-search (string (aref s 0)) s 1)))
+          (when (and close (string-match "\\`[ \t]*\\(?:->\\|→\\)[ \t]*\\(.+\\)\\'"
+                                         (substring s (1+ close))))
+            (cons (substring s 1 close)
+                  (mate-workspace--unquote (match-string 1 (substring s (1+ close)))))))
+      (when (string-match "[ \t]+\\(?:->\\|→\\)[ \t]+" s)
+        (cons (substring s 0 (match-beginning 0))
+              (mate-workspace--unquote (substring s (match-end 0))))))))
+
+(defconst mate-workspace--files-op-re
+  (concat "\\`[ \t]*\\(?:[-*+][ \t]+\\|[0-9]+[.)][ \t]+\\)?"
+          "\\(mkdir\\|move\\|rename\\|mv\\|trash\\|delete\\|rm\\)"
+          "\\(?:[ \t]*:[ \t]*\\|[ \t]+\\)\\(.*?\\)[ \t]*\\'")
+  "One FILES line: group 1 the operation, group 2 the rest.")
+
+(defun mate-workspace--files-op (line)
+  "Return the op plist for the FILES LINE, or a string saying why not."
+  (let ((case-fold-search t))
+    (if (not (string-match mate-workspace--files-op-re line))
+        (format "not understood: %s" (mate-workspace--short line 60))
+      (let ((op (downcase (match-string 1 line)))
+            (rest (match-string 2 line)))
+        (cond
+         ((string-empty-p rest) (format "nothing after %s" op))
+         ((member op '("move" "rename" "mv"))
+          (let ((pair (mate-workspace--split-arrow rest)))
+            (if (or (null pair) (string-empty-p (car pair)) (string-empty-p (cdr pair)))
+                (format "a move needs \"SOURCE -> DESTINATION\": %s" (mate-workspace--short line 60))
+              (list :op 'move :from (car pair) :to (cdr pair) :line (string-trim line)))))
+         ((mate-workspace--split-arrow rest)
+          (format "%s takes one path, not \"->\": %s" op (mate-workspace--short line 60)))
+         (t (list :op (if (equal op "mkdir") 'mkdir 'trash)
+                  :path (mate-workspace--unquote rest) :line (string-trim line))))))))
+
+(defun mate-workspace-parse-files (text)
+  "Parse the FILES block in TEXT, the AI's reply (edit blocks removed).
+Return nil when there is none, else (OK . DATA): DATA is the list of op
+plists (:op `mkdir' or `trash' with :path, or `move' with :from and :to)
+when OK, otherwise the reason.  Any line not understood, a missing
+`FILES>>>' with other text after the ops, or a second FILES block
+refuses the whole batch."
+  (when-let ((b (mate-workspace--block-lines text "FILES")))
+    (let (ops bad (n 0))
+      (dolist (l (plist-get b :lines))
+        (cl-incf n)
+        (let ((op (mate-workspace--files-op l)))
+          (if (stringp op) (unless bad (setq bad (format "line %d %s" n op))) (push op ops))))
+      (cond
+       ((and (null (plist-get b :end)) bad) (cons nil "unterminated block (no FILES>>>)"))
+       (bad (cons nil bad))
+       ((plist-get b :extra) (cons nil "more than one FILES block; send one batch"))
+       ((null ops) (cons nil "empty batch"))
+       (t (cons t (nreverse ops)))))))
+
+(defun mate-workspace-parse-plan (text)
+  "Parse the PLAN block in TEXT.  Return nil when there is none, else
+\(t . ITEMS) with ITEMS a list of (DONE . TEXT), or (nil . REASON).  An
+empty block gives (t).  Items may be bullets or numbered, with `[ ]' or
+`[x]'; without `PLAN>>>' the block ends at the first blank line."
+  (when-let ((b (mate-workspace--block-lines text "PLAN" t)))
+    (let (items)
+      (dolist (l (plist-get b :lines))
+        (when (string-match "\\`[ \t]*\\(?:[-*+][ \t]+\\|[0-9]+[.)][ \t]+\\)?\\(?:\\[\\([ xX✓]?\\)\\][ \t]*\\)?\\(.*?\\)[ \t]*\\'" l)
+          (let ((mark (match-string 1 l)) (item (match-string 2 l)))
+            (unless (string-empty-p item)
+              (push (cons (and mark (not (string-blank-p mark)) t)
+                          (mate-workspace--short item 200))
+                    items)))))
+      (if (> (length items) mate-workspace--plan-max-items)
+          (cons nil (format "more than %d items" mate-workspace--plan-max-items))
+        (cons t (nreverse items))))))
+
+(defun mate-workspace-parse-open (text)
+  "Parse the OPEN block in TEXT.  Return nil, (t . PATH) or (nil . REASON)."
+  (when-let ((b (mate-workspace--block-lines text "OPEN" t)))
+    (let ((paths (mapcar (lambda (l)
+                           (let ((case-fold-search t))
+                             (mate-workspace--unquote
+                              (if (string-match "\\`[ \t]*\\(?:[-*][ \t]+\\)?\\(?:path\\|file\\)[ \t]*:[ \t]*\\(.*\\)\\'" l)
+                                  (match-string 1 l)
+                                l))))
+                         (plist-get b :lines))))
+      (cond ((plist-get b :extra) (cons nil "more than one OPEN block"))
+            ((null paths) (cons nil "no path"))
+            ((cdr paths) (cons nil "one file per OPEN"))
+            (t (cons t (car paths)))))))
+
+;;;; Checking a batch on a simulated tree
+
+(defun mate-workspace--files-norm (rel)
+  "Return REL without a leading \"./\" and a trailing slash."
+  (string-remove-suffix "/" (string-remove-prefix "./" rel)))
+
+(defun mate-workspace--files-path-problem (rel)
+  "Return why the relative path REL can never be used in a batch, or nil.
+Pure string checks, before any file system call."
+  (let ((parts (split-string (mate-workspace--files-norm rel) "/")))
+    (cond
+     ((mate-workspace--odd-chars-p rel) "unusual (control or invisible) characters in the path")
+     ((or (file-name-absolute-p rel) (string-prefix-p "~" rel) (file-remote-p rel))
+      "only paths relative to the workspace root")
+     ((string-search "\\" rel) "backslashes are not allowed in paths")
+     ((member (mate-workspace--files-norm rel) '("" ".")) "the workspace root itself is never touched")
+     ((member ".." parts) "\"..\" is not allowed")
+     ((member "." parts) "\".\" inside a path is not allowed")
+     ((member "" parts) "empty path component (\"//\")")
+     ((seq-some (lambda (p) (string-match-p "\\`[ \t]\\|[ \t.]\\'" p)) parts)
+      "a name starts or ends with a space, or ends with a dot")
+     ((seq-some (lambda (p) (string-equal-ignore-case p ".git")) parts) ".git is never touched")
+     ((mate-workspace-denied-p rel) "denied name (secret files are never moved or trashed)"))))
+
+(defun mate-workspace--under-p (rel base)
+  "Non-nil if REL is BASE or lies under it.
+Both are relative, without a slash at the end."
+  (or (equal rel base) (string-prefix-p (concat base "/") rel)))
+
+(defun mate-workspace--parent (rel)
+  "Return the folder of REL, relative, \"\" for the root."
+  (directory-file-name (or (file-name-directory rel) "")))
+
+(defun mate-workspace--join (dir name)
+  "Return DIR/NAME, or NAME when DIR is the root \"\"."
+  (if (string-empty-p dir) name (concat dir "/" name)))
+
+(defun mate-workspace--vt-back (rel done)
+  "Map REL back through DONE (simulated ops, newest first) to the real tree.
+Return (:real REL0) for a path that exists at the start under REL0 if at
+all, (:created) for a folder made by an earlier mkdir, or nil when an
+earlier op moved or trashed it away."
+  (catch 'out
+    (dolist (op done)
+      (pcase (plist-get op :op)
+        ('mkdir (when (member rel (plist-get op :created)) (throw 'out '(:created))))
+        ('trash (when (mate-workspace--under-p rel (plist-get op :path)) (throw 'out nil)))
+        ('move (let ((from (plist-get op :from)) (to (plist-get op :to)))
+                 (cond ((mate-workspace--under-p rel to)
+                        (setq rel (concat from (substring rel (length to)))))
+                       ((mate-workspace--under-p rel from) (throw 'out nil)))))))
+    (list :real rel)))
+
+(defun mate-workspace--real-kind (file)
+  "Return `dir', `file', `link' or nil for FILE on disk (links not followed)."
+  (let ((type (file-attribute-type (file-attributes file))))
+    (cond ((null (file-attributes file)) nil)
+          ((eq type t) 'dir)
+          ((stringp type) 'link)
+          (t 'file))))
+
+(defun mate-workspace--vt-kind (root rel done)
+  "Return the kind of REL under ROOT after the simulated ops DONE, or nil."
+  (if (string-empty-p rel)
+      'dir
+    (let ((b (mate-workspace--vt-back rel done)))
+      (cond ((null b) nil)
+            ((eq (car b) :created) 'dir)
+            (t (mate-workspace--real-kind (expand-file-name (cadr b) root)))))))
+
+(defun mate-workspace--no-link-p (root rel)
+  "Non-nil if the real path REL under ROOT has no symbolic link in it."
+  (let ((f (directory-file-name (expand-file-name rel root))))
+    (equal (directory-file-name (file-truename f)) f)))
+
+(defun mate-workspace--vt-clash (root rel done)
+  "Return a sibling name of REL that differs from it only in case, or nil.
+Siblings are those of the real folder and those made by the ops DONE."
+  (let* ((parent (mate-workspace--parent rel))
+         (base (file-name-nondirectory rel))
+         (back (mate-workspace--vt-back parent done))
+         (cands (append
+                 (and back (eq (car back) :real)
+                      (ignore-errors (directory-files (expand-file-name (cadr back) root) nil
+                                                      directory-files-no-dot-files-regexp t)))
+                 (mapcar #'file-name-nondirectory
+                         (seq-filter (lambda (p) (equal (mate-workspace--parent p) parent))
+                                     (apply #'append
+                                            (mapcar (lambda (op) (if (eq (plist-get op :op) 'move)
+                                                                     (list (plist-get op :to))
+                                                                   (plist-get op :created)))
+                                                    done)))))))
+    (seq-find (lambda (n) (and (not (equal n base)) (string-equal-ignore-case n base)
+                               (mate-workspace--vt-kind root (mate-workspace--join parent n) done)))
+              cands)))
+
+(defun mate-workspace--hidden-dest-p (rel dirp)
+  "Non-nil if the map would not show REL (a folder when DIRP)."
+  (if dirp
+      (or (mate-workspace-denied-p (concat rel "/")) (mate-workspace--skip-dir-p rel))
+    (or (mate-workspace-denied-p rel)
+        (mate-workspace--match-any (file-name-nondirectory rel) mate-workspace-ignore-files)
+        (let ((p (mate-workspace--parent rel)))
+          (and (not (string-empty-p p)) (mate-workspace--skip-dir-p p))))))
+
+(defun mate-workspace--dir-stats (root rel listed)
+  "Return (FILES HIDDEN GIT) for the real folder REL under ROOT.
+FILES counts the files under it, HIDDEN those the map does not list
+\(LISTED), GIT is non-nil when it holds a .git."
+  (let ((files 0) (hidden 0) (git nil))
+    (dolist (f (directory-files-recursively
+                (expand-file-name rel root) "" t
+                (lambda (d) (not (string-equal-ignore-case (file-name-nondirectory d) ".git")))))
+      (let ((r (file-relative-name f root)))
+        (cond ((string-equal-ignore-case (file-name-nondirectory f) ".git") (setq git t))
+              ((eq (mate-workspace--real-kind f) 'dir))
+              ;; Emacs's own lock files of modified buffers.
+              ((string-prefix-p ".#" (file-name-nondirectory f)))
+              (t (cl-incf files) (unless (gethash r listed) (cl-incf hidden))))))
+    (list files hidden git)))
+
+(defun mate-workspace--buffers-under (file)
+  "Return the live buffers visiting FILE or a file under it (true names)."
+  (seq-filter (lambda (b)
+                (let ((true (buffer-local-value 'buffer-file-truename b)))
+                  (and true (let ((true (expand-file-name true)))
+                              (or (equal true file) (string-prefix-p (file-name-as-directory file) true))))))
+              (buffer-list)))
+
+(defun mate-workspace--visible-source (root rel kind listed)
+  "Return why the real path REL (of KIND) under ROOT is no valid source.
+A valid source is one the user could see in the map; nil if valid."
+  (pcase kind
+    ('link "a symbolic link; move or trash it by hand")
+    ('file (unless (gethash rel listed)
+             "not in the workspace map (ignored, denied, too deep or not listed)"))
+    ('dir (cond ((mate-workspace--skip-dir-p rel) "a folder the map does not show (ignored, denied or too deep)")
+                ((or (seq-some (lambda (f) (string-prefix-p (concat rel "/") f)) (hash-table-keys listed))
+                     (null (directory-files (expand-file-name rel root) nil directory-files-no-dot-files-regexp t)))
+                 nil)
+                (t "a folder holding no file the map shows")))))
+
+(defun mate-workspace--check-source (root rel done listed op)
+  "Check the source REL of OP against the simulated tree DONE.
+Return (KIND . INFO) where INFO is a plist (:files :hidden :real), or a
+reason string."
+  (let* ((kind (mate-workspace--vt-kind root rel done))
+         (back (mate-workspace--vt-back rel done))
+         (real (and (eq (car back) :real) (cadr back))))
+    (cond
+     ((null kind) "no such file or folder (at this point of the batch)")
+     ((and real (not (mate-workspace--no-link-p root real)))
+      "the path goes through a symbolic link")
+     ((and real (mate-workspace-denied-p real)) "denied name (secret files are never moved or trashed)")
+     ((and real (mate-workspace--visible-source root real kind listed)))
+     ((and (eq op 'trash) (null real)) "made earlier in this batch; leave it out instead")
+     (t
+      (let ((stats (and real (eq kind 'dir) (mate-workspace--dir-stats root real listed))))
+        (cond
+         ((nth 2 stats) "holds a .git folder (a repository); move it by hand")
+         ((and (eq op 'trash) real
+               (seq-some #'buffer-modified-p
+                         (mate-workspace--buffers-under (expand-file-name real root))))
+          "a buffer visiting it has unsaved edits; save or revert it first")
+         ((and (eq op 'trash) stats (> (nth 1 stats) 0))
+          (format "holds %d file%s the map does not show (ignored or denied); trash it by hand"
+                  (nth 1 stats) (if (= (nth 1 stats) 1) "" "s")))
+         (t (cons kind (list :files (car stats) :hidden (nth 1 stats) :real real)))))))))
+
+(defun mate-workspace--check-dest (root rel done dirp)
+  "Check that REL (a folder when DIRP) may be created after the ops DONE.
+Return nil or the reason."
+  (let* ((parent (mate-workspace--parent rel))
+         (pback (mate-workspace--vt-back parent done))
+         (clash nil))
+    (cond
+     ((mate-workspace--vt-kind root rel done) (format "%s already exists" rel))
+     ((setq clash (mate-workspace--vt-clash root rel done))
+      (format "case-only clash with existing %s" (mate-workspace--join parent clash)))
+     ((mate-workspace--hidden-dest-p rel dirp)
+      "the map would not show it (denied or ignored name, or too deep)")
+     ((eq (mate-workspace--vt-kind root parent done) 'link)
+      (format "the folder %s is a symbolic link" parent))
+     ((not (eq (mate-workspace--vt-kind root parent done) 'dir))
+      (format "the folder %s does not exist (put a mkdir before this op)"
+              (if (string-empty-p parent) "." parent)))
+     ((and (eq (car pback) :real) (not (mate-workspace--no-link-p root (cadr pback))))
+      (format "the folder %s goes through a symbolic link" parent))
+     ((get-file-buffer (expand-file-name rel root))
+      "a buffer already visits that path (an unsaved new file?)"))))
+
+(defun mate-workspace--device (root rel)
+  "Return the device number of the real path REL under ROOT.
+For a path that does not exist, that of its nearest existing folder."
+  (let ((f (directory-file-name (expand-file-name rel root))))
+    (while (and (not (file-exists-p f)) (not (equal f (directory-file-name root))))
+      (setq f (directory-file-name (file-name-directory f))))
+    (file-attribute-device-number (file-attributes f))))
+
+(defun mate-workspace--non-ascii-p (s)
+  "Non-nil if S holds a character outside ASCII."
+  (string-match-p "[^[:ascii:]]" s))
+
+(defun mate-workspace--check-op (root op done listed)
+  "Check OP after the simulated ops DONE; return the resolved op or a reason."
+  (pcase (plist-get op :op)
+    ('mkdir
+     (let* ((p (mate-workspace--files-norm (plist-get op :path)))
+            (why (mate-workspace--files-path-problem (plist-get op :path)))
+            (kind (and (not why) (mate-workspace--vt-kind root p done))))
+       (cond
+        (why why)
+        ((eq kind 'dir) (list :op 'mkdir :path p :created nil :noop t))
+        (kind (format "%s exists and is not a folder" p))
+        (t (let ((created (list p)) (top (mate-workspace--parent p)) (bad nil))
+             (while (and (not (string-empty-p top)) (null (mate-workspace--vt-kind root top done)))
+               (push top created)
+               (setq top (mate-workspace--parent top)))
+             (setq bad (and (not (eq (mate-workspace--vt-kind root top done) 'dir))
+                            (format "%s exists and is not a folder" top)))
+             (or bad
+                 ;; Each new folder is checked against its parent as made by
+                 ;; this op, so the parents of a deep mkdir must be simulated.
+                 (let ((sim done) (bad2 nil))
+                   (dolist (c created)
+                     (unless bad2
+                       (setq bad2 (mate-workspace--check-dest root c sim t))
+                       (push (list :op 'mkdir :created (list c)) sim)))
+                   (or bad2 (list :op 'mkdir :path p :created created)))))))))
+    ('move
+     (let* ((raw-to (plist-get op :to))
+            (from (mate-workspace--files-norm (plist-get op :from)))
+            (to (mate-workspace--files-norm
+                 (if (string-suffix-p "/" raw-to)
+                     (concat raw-to (file-name-nondirectory from))
+                   raw-to)))
+            (why (or (mate-workspace--files-path-problem (plist-get op :from))
+                     (mate-workspace--files-path-problem raw-to)))
+            (src (and (not why) (mate-workspace--check-source root from done listed 'move))))
+       (cond
+        (why why)
+        ((stringp src) (format "%s: %s" from src))
+        ((mate-workspace--under-p to from) "a folder cannot be moved into itself")
+        ((let ((d (mate-workspace--check-dest root to done (eq (car src) 'dir))))
+           (and d (format "destination %s" d))))
+        ((not (equal (mate-workspace--device root (or (plist-get (cdr src) :real) from))
+                     (mate-workspace--device
+                      root (let ((b (mate-workspace--vt-back (mate-workspace--parent to) done)))
+                             (if (eq (car b) :real) (cadr b) "")))))
+         "source and destination are on different file systems; move it by hand")
+        (t (let ((real (plist-get (cdr src) :real)))
+             (list :op 'move :from from :to to :kind (car src)
+                   :files (plist-get (cdr src) :files) :hidden (plist-get (cdr src) :hidden)
+                   :open (and real (length (mate-workspace--buffers-under (expand-file-name real root))))
+                   :unsaved (and real (seq-some #'buffer-modified-p
+                                                (mate-workspace--buffers-under (expand-file-name real root)))
+                                 t)
+                   :non-ascii (mate-workspace--non-ascii-p to)))))))
+    ('trash
+     (let* ((p (mate-workspace--files-norm (plist-get op :path)))
+            (why (mate-workspace--files-path-problem (plist-get op :path)))
+            (src (and (not why) (mate-workspace--check-source root p done listed 'trash))))
+       (cond
+        (why why)
+        ((stringp src) (format "%s: %s" p src))
+        (t (let ((real (plist-get (cdr src) :real)))
+             (list :op 'trash :path p :kind (car src) :files (plist-get (cdr src) :files)
+                   :open (length (mate-workspace--buffers-under (expand-file-name real root)))))))))))
+
+(defun mate-workspace-files-check (root ops)
+  "Check the whole batch OPS (from `mate-workspace-parse-files') under ROOT.
+ROOT is the true workspace folder.  The ops are simulated in order, so a
+later op sees what earlier ones did.  Return (t . RESOLVED), the ops with
+full relative paths and facts for the preview (:kind, :files, :hidden,
+:open, :unsaved, :created, :noop), or (nil . PROBLEMS), one line per
+problem.  Nothing on disk is changed."
+  (let* ((listed (mate-workspace--listed root))
+         (done nil) (problems nil) (n 0))
+    (cond
+     ((null listed) (cons nil (list "the workspace could not be listed")))
+     ((> (length ops) mate-files-max-ops)
+      (cons nil (list (format "too many operations (%d; the limit is %d, `mate-files-max-ops')"
+                              (length ops) mate-files-max-ops))))
+     (t
+      (dolist (op ops)
+        (cl-incf n)
+        (let ((r (mate-workspace--check-op root op done listed)))
+          (if (stringp r)
+              (push (format "op %d (%s): %s" n (plist-get op :line) r) problems)
+            (push r done))))
+      (if problems (cons nil (nreverse problems)) (cons t (reverse done)))))))
+
+;;;; Running a batch
+
+(defun mate-workspace--recheck (root op)
+  "Check OP again on the real disk right before it runs.
+Return nil, or the reason it must not run."
+  (let ((exp (lambda (rel) (directory-file-name (expand-file-name rel root)))))
+    (pcase (plist-get op :op)
+      ('mkdir
+       (cond ((plist-get op :noop)
+              (unless (eq (mate-workspace--real-kind (funcall exp (plist-get op :path))) 'dir)
+                "the folder is gone"))
+             ((mate-workspace--real-kind (funcall exp (car (plist-get op :created))))
+              (format "%s appeared meanwhile" (car (plist-get op :created))))
+             ((let ((top (mate-workspace--parent (car (plist-get op :created)))))
+                (or (not (eq (mate-workspace--real-kind (funcall exp top)) 'dir))
+                    (not (mate-workspace--no-link-p root top))))
+              "its parent folder changed meanwhile")))
+      ('move
+       (let* ((from (plist-get op :from)) (to (plist-get op :to))
+              (parent (mate-workspace--parent to)))
+         (cond ((not (eq (mate-workspace--real-kind (funcall exp from)) (plist-get op :kind)))
+                (format "%s is gone or changed meanwhile" from))
+               ((not (mate-workspace--no-link-p root from)) "the source path now goes through a symbolic link")
+               ((mate-workspace--real-kind (funcall exp to)) (format "%s appeared meanwhile" to))
+               ((mate-workspace--vt-clash root to nil) "a name differing only in case appeared meanwhile")
+               ((not (mate-workspace--no-link-p root parent)) "the destination folder now goes through a symbolic link")
+               ((not (eq (mate-workspace--real-kind (funcall exp parent)) 'dir))
+                (format "the folder %s is gone" (if (string-empty-p parent) "." parent)))
+               ((mate-workspace--under-p to from) "a folder cannot be moved into itself"))))
+      ('trash
+       (let ((p (plist-get op :path)))
+         (cond ((not (eq (mate-workspace--real-kind (funcall exp p)) (plist-get op :kind)))
+                (format "%s is gone or changed meanwhile" p))
+               ((not (mate-workspace--no-link-p root p)) "the path now goes through a symbolic link")
+               ((seq-some #'buffer-modified-p (mate-workspace--buffers-under (funcall exp p)))
+                "a buffer visiting it now has unsaved edits")))))))
+
+(defvar dired-vc-rename-file)
+(defvar dired-create-destination-dirs)
+(declare-function dired-rename-file "dired-aux")
+
+(defun mate-workspace--move (root from to)
+  "Move FROM to TO (relative to ROOT), never overwriting; buffers follow."
+  (require 'dired-aux)
+  (let* ((src (directory-file-name (expand-file-name from root)))
+         (dst (directory-file-name (expand-file-name to root)))
+         (follow (mapcar (lambda (b)
+                           (cons b (concat dst (substring (expand-file-name
+                                                           (buffer-local-value 'buffer-file-truename b))
+                                                          (length src)))))
+                         (mate-workspace--buffers-under src))))
+    (let ((dired-vc-rename-file nil) (dired-create-destination-dirs nil))
+      (dired-rename-file src dst nil))
+    ;; Buffers opened through another name (a symlinked home, say) are
+    ;; not found by `dired-rename-file'; move them too, edits kept.
+    (pcase-dolist (`(,b . ,new) follow)
+      (when (and (buffer-live-p b) (not (equal (buffer-local-value 'buffer-file-name b) new)))
+        (with-current-buffer b
+          (let ((mod (buffer-modified-p)))
+            (set-visited-file-name new t t)
+            (set-buffer-modified-p mod)))))))
+
+(defun mate-workspace-files-run (root ops)
+  "Run the resolved OPS (`mate-workspace-files-check') under ROOT, in order.
+Each op is checked again on the real disk right before it runs; the
+first failure stops the batch.  Moves use `dired-rename-file' (buffers
+follow, edits kept, never overwriting); trash uses `move-file-to-trash'.
+Return a plist: :done (ops run), :failed (OP . REASON) or nil, :left
+\(ops not run)."
+  (let ((left ops) done failed)
+    (while (and left (not failed))
+      (let* ((op (pop left))
+             (why (mate-workspace--recheck root op)))
+        (if why
+            (setq failed (cons op why))
+          (condition-case err
+              (progn
+                (pcase (plist-get op :op)
+                  ('mkdir (unless (plist-get op :noop)
+                            (make-directory (expand-file-name (plist-get op :path) root) t)))
+                  ('move (mate-workspace--move root (plist-get op :from) (plist-get op :to)))
+                  ('trash (let ((delete-by-moving-to-trash t))
+                            (move-file-to-trash
+                             (directory-file-name (expand-file-name (plist-get op :path) root))))))
+                (push op done))
+            (error (setq failed (cons op (error-message-string err))))))))
+    (list :done (nreverse done) :failed failed :left (if failed left nil))))
+
+(defun mate-workspace-files-describe (op)
+  "Return a one-line description of the resolved OP for previews and reports."
+  (let ((folder (lambda (o) (if (eq (plist-get o :kind) 'dir)
+                                (format "  (folder, %d file%s%s)" (or (plist-get o :files) 0)
+                                        (if (eql (plist-get o :files) 1) "" "s")
+                                        (if (and (plist-get o :hidden) (> (plist-get o :hidden) 0))
+                                            (format ", +%d the map does not show" (plist-get o :hidden))
+                                          ""))
+                              "")))
+        (marks (lambda (&rest m) (let ((m (delq nil m))) (if m (format "  [%s]" (string-join m ", ")) "")))))
+    (pcase (plist-get op :op)
+      ('mkdir (format "mkdir  %s/%s" (plist-get op :path)
+                      (if (plist-get op :noop) "  (exists already: nothing to do)" "")))
+      ('move (format "move   %s -> %s%s%s" (plist-get op :from) (plist-get op :to) (funcall folder op)
+                     (funcall marks
+                              (and (plist-get op :open) (> (plist-get op :open) 0)
+                                   (format "%d open buffer%s follow%s" (plist-get op :open)
+                                           (if (= (plist-get op :open) 1) "" "s")
+                                           (if (= (plist-get op :open) 1) "s" "")))
+                              (and (plist-get op :unsaved) "unsaved edits follow")
+                              (and (plist-get op :non-ascii) "non-ASCII name: check it"))))
+      ('trash (format "trash  %s%s%s" (plist-get op :path) (funcall folder op)
+                      (funcall marks (and (plist-get op :open) (> (plist-get op :open) 0)
+                                          (format "%d open buffer%s stay%s open" (plist-get op :open)
+                                                  (if (= (plist-get op :open) 1) "" "s")
+                                                  (if (= (plist-get op :open) 1) "s" "")))))))))
+
+(defun mate-workspace-files-inverse (root done)
+  "Return shell lines that undo the ops DONE (in the order they ran) under ROOT.
+The first line changes to ROOT; the others undo the newest op first."
+  (let ((q #'shell-quote-argument) lines)
+    (dolist (op done)
+      (pcase (plist-get op :op)
+        ('mkdir (dolist (c (plist-get op :created))
+                  (push (format "rmdir -- %s" (funcall q c)) lines)))
+        ('move (push (format "mv -n -- %s %s" (funcall q (plist-get op :to)) (funcall q (plist-get op :from)))
+                     lines))
+        ('trash (push (format "# restore %s from the trash (it was moved there, not deleted)"
+                              (plist-get op :path))
+                      lines))))
+    (when lines
+      (cons (format "cd %s" (funcall q (directory-file-name root))) lines))))
+
+(defun mate-workspace-files-terms (done)
+  "Return the old names worth searching for after the ops DONE.
+For each moved or trashed path: its relative path without extension
+\(how LaTeX includes name files) when it has a folder part, and its base
+name when that has an extension and at least 5 characters; a folder by
+its relative path when that has at least 5 characters."
+  (let (terms)
+    (dolist (op done)
+      (let ((p (or (plist-get op :from) (and (eq (plist-get op :op) 'trash) (plist-get op :path)))))
+        (when p
+          (if (eq (plist-get op :kind) 'dir)
+              (when (>= (length p) 5) (push p terms))
+            (when (string-search "/" p) (push (file-name-sans-extension p) terms))
+            (let ((base (file-name-nondirectory p)))
+              (when (and (file-name-extension base) (>= (length base) 5))
+                (push base terms)))))))
+    (seq-take (delete-dups (nreverse terms)) mate-workspace--files-max-terms)))
+
+(defun mate-workspace-files-mentions (root done)
+  "Search the workspace ROOT for the old names of the ops DONE.
+Return (HITS . TOTAL): \"path:LINE: text\" lines (masked, at most
+`mate-workspace--files-max-hits', each once) and the number of hits."
+  (let ((listed (mate-workspace--listed root)) (hits nil) (total 0))
+    (dolist (term (mate-workspace-files-terms done))
+      (let ((r (mate-workspace-search root term nil listed)))
+        (dolist (h (plist-get r :hits))
+          (unless (member h hits)
+            (cl-incf total)
+            (push h hits)))))
+    (cons (seq-take (nreverse hits) mate-workspace--files-max-hits) total)))
+
+(defun mate-workspace-open-check (root rel)
+  "Check that REL may be opened in the canvas window; ROOT is the workspace.
+Return (t . (FILE . NEW)), FILE the absolute name and NEW non-nil for a
+file that does not exist yet (its folder must exist), or (nil . REASON)."
+  (let* ((norm (mate-workspace--files-norm rel))
+         (why (mate-workspace--files-path-problem rel))
+         (file (expand-file-name norm root)))
+    (cond
+     (why (cons nil why))
+     ((file-exists-p file)
+      (let ((ok (let ((mate-read-max-file-bytes most-positive-fixnum))
+                  (mate-workspace-read-check root norm))))
+        (if (car ok) (cons t (cons file nil)) ok)))
+     ((mate-workspace--real-kind file) (cons nil "a dangling link"))
+     ((not (eq (mate-workspace--real-kind (expand-file-name (mate-workspace--parent norm) root)) 'dir))
+      (cons nil "no such file, and its folder does not exist"))
+     ((not (mate-workspace--no-link-p root (mate-workspace--parent norm)))
+      (cons nil "its folder goes through a symbolic link"))
+     ((mate-workspace--hidden-dest-p norm nil)
+      (cons nil "the map would not show it (denied or ignored name, or too deep)"))
+     (t (cons t (cons file t))))))
+
 (provide 'mate-workspace)
 ;;; mate-workspace.el ends here

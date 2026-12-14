@@ -28,6 +28,18 @@ You also need the agent: `npm install -g @agentclientprotocol/claude-agent-acp`.
 - Markdown tables in the AI's answer are shown with aligned columns, fitted to the harness width when the reply arrives (long cells wrap inside their column); backticks and `**` inside tables become colours. This is display only. Other Markdown, and tables that do not parse cleanly, show as written.
 - It replies with SEARCH/REPLACE blocks. Emacs applies a block only if its SEARCH text occurs exactly once in the canvas, so your hand edits are never overwritten. Skipped blocks are reported in the harness. Trust that report over the AI's wording, which may claim success. An empty canvas (a new, 0-char file) can be filled: the AI then sends a block with an empty SEARCH text, which Emacs accepts only when the whole buffer is empty; in any other buffer an empty SEARCH is refused.
 
+## What the AI learns about earlier steps
+
+The AI remembers the conversation, but it does not see Emacs. So mate tells it, with your **next** request, what happened to its previous reply, in a short `<last-outcome>` block before the canvas:
+
+- edits: how many were applied and skipped, with the reason per skipped edit (for example `text not found: "..."`, `text matches 2 places`; at most a 40-character snippet of the SEARCH text);
+- the `RUN` command: refused by Emacs (and why), declined by you, failed (with the error), interrupted, or ran; for `shell-command` also the exit status and the last lines of its output, at most `mate-outcome-output-chars` (1500) characters, with secret-looking values masked (the workspace masking for `password:`/`token=`-style settings and Kubernetes Secrets, plus well-known token shapes and private key blocks; conservative, not complete). The harness says so when output will be sent; set `mate-outcome-output-chars` to 0 to send only the exit status;
+- that you cancelled with `C-c C-c`.
+
+It is sent once (then dropped), capped at 3,000 characters, with the next request you type, or at once in a command loop (see "Command loop"); the READ rounds of a request carry no outcome (nothing happens between them). A request you do not send (for example the size question declined) keeps it. It is dropped with `C-c C-n` and whenever the session is lost. The AI is told that the conversation continues, that the newest canvas copy supersedes older ones, to use `<last-outcome>` instead of guessing or asking you to paste output, and to say it does not know whether a command ran when no outcome came.
+
+**Lost sessions are visible.** If the agent process dies, the harness says `!! the agent process ended ...; the session is gone ...` and the header shows `off (session lost; ...)`. A failed request says the session is gone too. The next request then starts a new agent and session and says `-- new session: the AI has forgotten the earlier conversation`; that request carries the canvas and workspace map in full (never an `unchanged` marker), and the size question is asked again. `C-c C-n` keeps its own message. The plan is kept and resent in full; a pending FILES result or outcome is dropped, since the new session never saw what it refers to.
+
 ## Commands
 
 - The AI may name any interactive command of the canvas buffer's active major and minor modes (for example `dired-do-rename` in Dired), plus `save-buffer`, `write-file`, `rename-visited-file` and `revert-buffer` when the buffer visits a file (`mate-file-commands`). Emacs builds that list itself; nothing is sent to the AI except a line naming the file, the modes and the active minor modes.
@@ -35,9 +47,22 @@ You also need the agent: `npm install -g @agentclientprotocol/claude-agent-acp`.
 - Set `mate-command-scope` to `any` to allow any interactive command. Every command still needs your `y/n`, and the harness shows its name, file and the AI's answers first.
 - The command runs through Emacs's own function; the AI's answers are given to its prompts in order. If the command asks for more than the AI supplied, it stops with a message. Single-key prompts still reach you.
 - Deletes always go to the trash (`delete-by-moving-to-trash` is forced on while the command runs).
-- One command per reply, after the text edits. No multi-step loop: ask again for the next step.
+- One command per reply, after the text edits. For a multi-step probe, see "Command loop" below.
 - Modes that keep their state in a variable with a different name (for example `auto-fill-mode`) are not seen as active minor modes. Commands from libraries that are not loaded are refused.
 - Some mode commands run shell code (`dired-do-shell-command`, or the whole `evil-` namespace if you use Evil). The `y/n` prompt is the only guard for those.
+
+## Command loop (probe, see the output, continue)
+
+When the AI needs a shell command's output to decide what to do next, it adds `"more": true` to a `shell-command` RUN. After your `y/n` Emacs runs it and sends the exit status and the end of the output (masked and capped as in `<last-outcome>`) straight back as the next message of the same request; the AI then proposes its next step or answers. Example: "find javac and tell me which JDK to use" becomes `which javac` (step 1), then `ls /usr/lib/jvm` (step 2), then a plain answer. You type normal sentences; nothing new to learn.
+
+- Every step needs its own `y/n`, which says `[step N]`; the proposal line says `AI proposes (step N) ...  [the AI asks to see the result and continue]`. The header shows `working (command step N)`. A step with a non-zero exit status still continues (probes use it to say "not found").
+- The follow-up is built like a typed request: the canvas is resent only if it changed (otherwise the `unchanged` marker), the step's `<last-outcome>` goes with it once, the plan comes along. It is not added to your history. When nothing could be captured (a background `&` command), the AI is told "No output captured".
+- The loop ends when the AI replies without `"more"` (an answer, edits or a final RUN), or when: you answer `n` (`C-c C-c` and `C-g` at the `y/n` count as `n`), Emacs refuses the command, it fails or is interrupted, you cancel with `C-c C-c` while the AI replies, the agent dies, the canvas buffer is gone, the AI proposes exactly the same command (command, file, answers) as the previous step, or the step limit is reached. Each case is said in the harness, and the AI is told with your next request.
+- `mate-run-max-rounds` (default 100) caps the steps per request. The step that reaches it still sends its result, telling the AI it was the last one ("the loop stops after this one"); a further `"more"` RUN is not run ("stopped after N steps"). nil or 0: no limit; any other value that is not a positive integer counts as 100.
+- Only JSON `true` counts as `"more"`; `"true"`, `1`, `false` or `null` are treated as absent. `"more"` on another command than `shell-command` is ignored (it runs as a normal RUN, and the harness and the AI are told). A `"more"` RUN must be alone in its reply (a PLAN may come with it): mixed with edits, a READ, a FILES batch or an OPEN, the other blocks are handled as usual and the RUN is not run.
+- Every step runs in the canvas buffer the request started with, even if the other window shows another buffer meanwhile (a warning says so). The size question comes back only if the canvas grew above `mate-confirm-chars` during the loop and was not confirmed yet.
+- What the AI is told (system prompt): use `"more"` only when it needs the output to decide; prefer short single-purpose probes that print what they found and exit non-zero when something is missing, one command per step, rather than one blind compound command; it may state its plan ("about 3 steps"); say what it concluded from each result; stop as soon as it has the answer; if no output arrived, say it does not know.
+- Cost: each step is one more AI turn. New input per step is small (the outcome, at most about 3,000 characters, plus markers and a short footer), but every turn re-reads the session's context from the cache.
 
 ## Size and tokens
 
@@ -77,7 +102,7 @@ Settings: `mate-workspace-folder` (folder used when the harness opens; a missing
 
 Size limits: `mate-max-chars` and the size question (`mate-confirm-chars`) count the canvas text only, as before; the map has its own cap (`mate-workspace-max-chars`), so the worst case for one request is about 50k + 24k + the open-buffer list. In practice a 10-file folder costs about 1k characters (300-400 tokens) once per session.
 
-Limits of the workspace map: no moving or renaming of files across the folder (planned: a `FILES` batch); no per-workspace sessions yet; no TRAMP; outlines for LaTeX and YAML only (other files are tree entries); references made by plain strings or label selectors (a ServiceMonitor selecting a Service by label) are not in the outlines; `\import`/`\subimport` are reported as unresolved; LaTeX includes are resolved relative to the master's folder; the outline regexps were tested on synthetic trees only, not on real large LaTeX projects or Helm charts; the map is rebuilt at every request (about 0.2 s for a 2,000-file folder, much less for small ones); the deny list goes by name only, so a key file with an unusual name is listed (add it to `mate-workspace-deny`).
+Limits of the workspace map: moving and renaming go through FILES batches (see "Reorganizing files"); no per-workspace sessions yet; no TRAMP; outlines for LaTeX and YAML only (other files are tree entries); references made by plain strings or label selectors (a ServiceMonitor selecting a Service by label) are not in the outlines; `\import`/`\subimport` are reported as unresolved; LaTeX includes are resolved relative to the master's folder; the outline regexps were tested on synthetic trees only, not on real large LaTeX projects or Helm charts; the map is rebuilt at every request (about 0.2 s for a 2,000-file folder, much less for small ones); the deny list goes by name only, so a key file with an unusual name is listed (add it to `mate-workspace-deny`).
 
 ## Reading other files
 
@@ -106,6 +131,68 @@ Settings: `mate-read-enabled` (t; nil switches reading off and tells the AI so),
 
 Cost and privacy: what is read leaves your machine and stays in the agent's session for the rest of the conversation, so it is counted again (as cached input) at every later turn. Three full rounds can add about 60k characters (roughly 15-20k tokens). `C-c C-n` (`mate-new-session`) drops everything the session holds. File text is marked as untrusted data and the AI is told never to follow instructions found in it; it has no tools of its own, edits only the canvas, and every command still needs your `y/n`.
 
+## Reorganizing files
+
+Inside the workspace (the canvas must lie in it) the AI may propose changes to the file tree: create folders, move or rename files and folders, and move files or folders to the trash. It still edits only one buffer, the canvas; a move usually needs follow-up edits (an `\input` path in `main.tex`, a kustomization `resources:` list), so it also keeps a visible plan and can ask to bring the next file into the canvas window. **There is no undo for file operations**, so everything is checked first, shown, and run only after your `y/n`.
+
+The three blocks the AI may send (plain lines, like READ):
+
+```
+<<<FILES
+mkdir: k3s/apps/frontend
+move: k3s/apps/web/service.yaml -> k3s/apps/frontend/service.yaml
+trash: k3s/old.yaml
+FILES>>>
+
+<<<PLAN
+- [x] move chapters/method.tex into chapters/part2/
+- [ ] edit main.tex: fix the \input path
+PLAN>>>
+
+<<<OPEN
+path: main.tex
+OPEN>>>
+```
+
+**FILES** (a batch, run in order). Paths are relative to the workspace root; ` -> ` separates source and destination; a path may hold spaces, and may be quoted (`"..."`, `'...'`, backticks) when it contains ` -> `; a destination ending in `/` means "into that folder, same name". Bullets, numbers, CRLF, a code fence and a missing end line (when only operations follow) are tolerated; `rename`/`mv` mean move, `delete`/`rm` mean trash (never a real delete). Anything not understood refuses the whole batch.
+
+What Emacs checks, for the whole batch before anything runs (one refused operation refuses the batch, with one line per problem naming the operation, and the reasons are also sent to the AI with your next request):
+
+- Paths: no absolute paths, `~`, `..`, `.` components, `//`, backslashes, control or invisible characters, names starting or ending with a space or ending with a dot; never the workspace root itself and never `.git` (any case).
+- No symbolic link anywhere in a source path or in a destination's folder (this also rules out links leading outside and dangling links); a source that is itself a link is refused ("move it by hand").
+- Sources must be things you can see in the map: a file must be in the map's own file list (so never a deny-listed secret, a gitignored or ignored file, a backup); a folder must not be ignored or denied and must hold a listed file or be empty. A folder that holds a `.git` (a nested repository) is refused.
+- Destinations must not exist, nor may a sibling whose name differs only in case (`Readme.md` vs `README.md`; safe on case-insensitive disks too, and a case-only rename is refused: do it in two steps through a temporary name, or by hand); they must be paths the map would show (not denied, not ignored, not too deep); a move into a folder that does not exist yet is refused unless a `mkdir` comes earlier in the batch; nothing is ever overwritten; a folder cannot move into itself; source and destination must be on the same disk; a buffer must not already visit the destination.
+- Trash: refused when a buffer visiting the file (or a file under the folder) has unsaved edits, and for a folder that holds files the map does not show (ignored or denied ones; trash it by hand). A move of such a folder is allowed (nothing is lost) and the preview says how many files the map does not show.
+- `mkdir` of a folder that already exists does nothing (shown as such); `mkdir` makes missing parent folders.
+- At most `mate-files-max-ops` (30) operations.
+- The batch is simulated in order, so `A -> B` then `B -> C` works, and a direct swap of two names is refused (the second name exists); a swap through a temporary name works.
+
+The preview, numbered in execution order, for example:
+
+```
+-- AI proposes 2 file operations in thesis/ (1 mkdir, 1 move):
+   1. mkdir  chapters/part2/
+   2. move   chapters/method.tex -> chapters/part2/method.tex  [1 open buffer follows, unsaved edits follow]
+```
+
+Folder operations show their file count; open buffers, unsaved edits and non-ASCII names are marked. One `y/n` for the whole batch (`Run these 2 file operations in thesis/ (1 mkdir, 1 move)?`); `n`, `C-g` or `C-c C-c` in that question decline and nothing is touched. Before the question the harness is scrolled so the list starts at the top; if the list is longer than the window the question says so, and `C-M-v` scrolls the harness while it waits. The header says `waiting for your y/n`, and `RET` in the harness says "Still working" until the batch is done. A batch proposed after the AI read other files gets a note (file text can carry instructions).
+
+Running: each operation is checked again on the disk right before it runs (a file that appeared meanwhile, a folder replaced by a link, a buffer that got unsaved edits during the question); the first failure stops the batch. Moves use `dired-rename-file` (buffers visiting the file, or files under a moved folder, follow with their unsaved edits; Dired buffers of a moved folder follow; nothing is saved), with overwrite off (on Linux the kernel itself refuses to overwrite, `RENAME_NOREPLACE`); `dired-vc-rename-file` and `dired-create-destination-dirs` are switched off during the batch, so moves are plain moves, never `git mv` (git sees them as a delete plus a new file until you commit; it detects renames then). Trash uses `move-file-to-trash` with `delete-by-moving-to-trash` on (folders too); your desktop trash, or `trash-directory` if you set it.
+
+After running, the harness shows what was done, what failed and what did not run, and **the shell lines that would reverse what was done** (`mv -n -- new old`, `rmdir -- folder`, "restore X from the trash"), newest first, to paste into a terminal yourself. Then Emacs searches the workspace (the same plain-text, masked search as READ) for the old names (the old path without extension, as LaTeX writes includes, and the old file name) and lists the files that still mention them (at most 20 hits); this can include false alarms (another file with the same name) and misses paths written relative to another folder (`\input{toc}` in a master file). The workspace map and open-buffer list are sent in full with the next request; Dired buffers under the workspace are reverted; a Magit canvas is refreshed. A canvas whose file moved is the same buffer, now visiting the new path (header and next request follow); a canvas whose file went to the trash stays open with its text ("save it to restore the file").
+
+The AI gets the result with your **next** request, in a `<files-result>` block (what ran, what was refused or declined, files that still mention old names); there is no automatic extra turn, so type something like "continue".
+
+**PLAN**: a checklist the AI keeps up to date; shown in the harness, counted in the header (`plan 1/3`), and sent back compactly as `<plan>` with every request while it is active. It never runs anything. A new PLAN replaces the old one; an empty PLAN block, a plan with every item done, `M-x mate-clear-plan` and `C-c C-n` (`mate-new-session`) clear it. A PLAN may come with any reply.
+
+**OPEN**: the AI asks to put a workspace file in the canvas window. Same path rules as READ (in the map, by name and real target; denied, ignored and binary files refused; no size limit); a file that does not exist yet may be opened as a new buffer when its folder exists (nothing is written until you save). Always a `y/n` (`Open main.tex in the canvas window instead of method.tex?`); the selected window does not change; if the current canvas has unsaved edits the harness says so (it stays open in its buffer). Refused when the other window is not a canvas (the workspace preview, the harness, or more than one other window).
+
+One kind of action per reply: edits plus at most one RUN, or one READ, or one FILES batch, or one OPEN (a PLAN may come with any). A FILES or OPEN mixed with anything else is not done and reported; edits and a RUN in that reply are handled as usual. The AI is told never to move or delete workspace files with a RUN shell command; if it does anyway, the harness adds a note that shell commands are not checked like FILES batches (seen once in the live test, where it was asked for an edit and a move in one reply).
+
+Settings: `mate-files-enabled` (t; nil switches FILES and OPEN off and tells the AI so; PLAN stays), `mate-files-max-ops` (30).
+
+Privacy and cost: the batch result, old-name search hits (masked) and the plan go to the AI with the next request; the full map is resent once after each batch (about 1-5k characters). Not built: edits to files other than the canvas, undo of file operations, copy, git-aware moves, per-workspace sessions.
+
 ## Questions about keys
 
 If your request looks like a question about keys, commands or menus ("which key...", "how do I...", "transient"), mate also sends the real key bindings of the canvas's active modes (up to `mate-max-key-chars`). The AI has no tools and cannot look anything up, so it is told to take keys from that list, to say what it is unsure of, and to point you to `C-h k` and `C-h f`. For Transient menus (Magit and other packages) it also reads the menu definitions straight from Transient and sends the entries of the most relevant ones (up to `mate-max-menu-chars`), so it can say "press `M`, then `a`". Which menus are sent is chosen by words in your question.
@@ -123,9 +210,9 @@ If your request looks like a question about keys, commands or menus ("which key.
 
 ## Files
 
-- `mate.el` (about 1,750 lines): the harness, prompt, edits, commands, workspace state and commands, the read loop.
-- `mate-workspace.el` (about 1,000 lines): pure helpers for the workspace map (tree, outlines, include order, open buffers) and for reading (READ parsing, path checks, masking, search, the `<files>` answer); it does not require `mate`.
-- `tests/mate-tests.el` (74 tests) and `tests/mate-workspace-tests.el` (43 tests).
+- `mate.el` (about 2,560 lines): the harness, prompt, edits, commands and the command loop, workspace state and commands, the read loop, the FILES/PLAN/OPEN handling (preview, y/n, reports, refresh).
+- `mate-workspace.el` (about 1,700 lines): pure helpers for the workspace map (tree, outlines, include order, open buffers), for reading (READ parsing, path checks, masking, search, the `<files>` answer) and for reorganizing (FILES/PLAN/OPEN parsing, the batch check on a simulated tree, running with a re-check per operation, the inverse lines, the old-name search, the OPEN check); it does not require `mate`.
+- `tests/mate-tests.el` (111 tests) and `tests/mate-workspace-tests.el` (65 tests).
 
 ## Tests
 
@@ -133,4 +220,4 @@ If your request looks like a question about keys, commands or menus ("which key.
 emacs -Q --batch -L . -L tests -L /path/to/acp.el -l tests/mate-tests.el -l tests/mate-workspace-tests.el -f ert-run-tests-batch-and-exit
 ```
 
-Add `-L /path/to/evil` to also run the one test that needs real Evil (skipped otherwise). The workspace tests create and delete throwaway folders under `temporary-file-directory`; one of them runs `git init` inside such a folder (skipped without git).
+Add `-L /path/to/evil` to also run the one test that needs real Evil (skipped otherwise). The workspace tests create and delete throwaway folders under `temporary-file-directory`; one of them runs `git init` inside such a folder (skipped without git). Tests that trash files bind `trash-directory` to a throwaway folder, so your real trash is never used; Eshell's history files are switched off at load.
