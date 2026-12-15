@@ -435,21 +435,33 @@
         (mate--refresh-canvas)
         (should (equal calls '(refreshed)))))))
 
-(ert-deftest mate-key-list-and-question-prompt ()
+(ert-deftest mate-canvas-keys-lists-filters-and-never-attaches ()
+  "Keys are looked up on demand; no question gets a <keys> block attached."
   (let ((map (make-sparse-keymap)) (inner (make-sparse-keymap)))
     (define-key map (kbd "M") #'forward-word)
     (define-key inner (kbd "a") #'backward-word)
     (define-key map (kbd "x") inner)
     (mate-test-with-buffer "text"
       (use-local-map map)
-      (let ((keys (mate--key-list (current-buffer))))
+      (let ((keys (mate-canvas-keys)))
         (should (string-match-p "^M  forward-word$" keys))
-        (should (string-match-p "^x a  backward-word$" keys)))
-      (should (string-match-p "<keys>\n[^<]*M  forward-word"
-                              (mate--prompt (current-buffer) "which key adds a remote?")))
-      (should-not (string-match-p "<keys>" (mate--prompt (current-buffer) "fix the typo")))
-      (let ((mate-max-key-chars 5))
-        (should (string-suffix-p "..." (mate--key-list (current-buffer))))))))
+        (should (string-match-p "^x a  backward-word$" keys))
+        ;; Without GLOBAL, the global map is left out.
+        (should-not (string-match-p "  save-buffer$" keys)))
+      (should (equal (mate-canvas-keys "BACKWARD") "x a  backward-word"))
+      (should (string-match-p "pass t" (mate-canvas-keys "zzz-none")))
+      (should (string-match-p "^C-x C-s  save-buffer$" (mate-canvas-keys "save-buffer" t)))
+      (dolist (q '("which key adds a remote?" "fix the typo" "how do I compile?"))
+        (should-not (string-match-p "<keys>\\|<menus>" (mate--prompt (current-buffer) q)))))))
+
+(ert-deftest mate-canvas-keys-lists-a-shadowed-key-once ()
+  "A key bound in the buffer's map and the global map shows the winner."
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-x C-s") #'forward-word)
+    (mate-test-with-buffer "text"
+      (use-local-map map)
+      (let ((keys (mate-canvas-keys "C-x C-s" t)))
+        (should (equal keys "C-x C-s  forward-word"))))))
 
 (ert-deftest mate-layout-lines-reads-transient-layout ()
   (let ((layout [2 nil ([transient-column (:description "Args")
@@ -471,14 +483,7 @@
     (should (equal (mate--layout-lines layout)
                    '("a  Add  [my-add]" "-f  Fetch  (--fetch)")))))
 
-(ert-deftest mate-menu-ranking-uses-stems-and-whole-words ()
-  (should (equal (mate--question-words "which key amends the last commit")
-                 '("amend" "last" "commit")))
-  (should (> (mate--menu-score '("amend") '("a  Amend  [m-amend]"))
-             (mate--menu-score '("amend") '("a  Amendment  [m-x]"))))
-  (should (= 0 (mate--menu-score '("zzz") '("a  Add  [m-add]")))))
-
-(ert-deftest mate-relevant-menus-from-real-transient ()
+(ert-deftest mate-transient-menu-from-real-transient ()
   (skip-unless (and (require 'transient nil t) (fboundp 'transient-define-prefix)))
   ;; `eval': the macro must not be expanded before `transient' is loaded.
   (eval '(transient-define-prefix mate-test-menu ()
@@ -490,10 +495,16 @@
     (define-key map (kbd "M") #'mate-test-menu)
     (mate-test-with-buffer "x"
       (use-local-map map)
-      (let ((m (mate--relevant-menus (current-buffer) "which key adds a remote")))
-        (should (string-match-p "== mate-test-menu (open with `M`)" m))
-        (should (string-match-p "a  Add a remote  \\[mate-test-add\\]" m)))
-      (should (string-empty-p (mate--relevant-menus (current-buffer) "zzzz qqqq"))))))
+      ;; The AI finds the key that opens the menu, then reads the menu.
+      (should (equal (mate-canvas-keys "mate-test-menu") "M  mate-test-menu"))
+      (let ((m (mate-transient-menu 'mate-test-menu)))
+        (should (string-match-p "^a  Add a remote  \\[mate-test-add\\]$" m))
+        (should (string-match-p "^r  Rename it  \\[mate-test-rename\\]$" m)))
+      (should (string-match-p "does not open a Transient menu"
+                              (mate-transient-menu 'forward-word)))
+      ;; Both are lookups: they run without a y/n.
+      (should (mate--elisp-safe-p '(mate-transient-menu 'mate-test-menu)))
+      (should (mate--elisp-safe-p '(mate-canvas-keys "menu" t))))))
 
 ;;;; Markdown tables in replies
 
@@ -754,7 +765,12 @@
 (ert-deftest mate-prompt-limit-applies-to-what-is-sent ()
   (mate-test-with-buffer (concat (mate-test--lines 20000) "\n")
     (let ((mate-max-chars 50000))
-      (should-error (mate--prompt (current-buffer) "x") :type 'user-error)
+      ;; Without the Lisp tool the whole canvas is sent, so it is refused.
+      (let ((mate-elisp-enabled nil))
+        (should-error (mate--prompt (current-buffer) "x") :type 'user-error))
+      ;; With it, only a description is sent: nothing to refuse.
+      (let ((mate-elisp-enabled t))
+        (should (< (length (mate--prompt (current-buffer) "x")) 5000)))
       (mate-test--select-text "line 10000")
       (let* ((scope (mate--make-scope (current-buffer)))
              (p (mate--prompt (current-buffer) "x" scope)))

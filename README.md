@@ -48,17 +48,19 @@ Kill the harness buffer to stop the agent. Nothing is saved for you. A selected 
 - **Run one Emacs command** (rename file, save, Dired copy, `shell-command`, ...). Emacs checks it, shows exactly what it will run, and asks `y/n`. Deletes go to the trash. `mate-command-scope` widens the allowed set.
 - **Probe in a loop**: a `shell-command` with `"more": true` sends its output back so the AI can continue. Every step needs its own `y/n`. Capped by `mate-run-max-rounds` (100).
 - **Learn what happened**: the next request carries a short `<last-outcome>` (edits applied/skipped, command result with secrets masked).
+- **Look things up with Lisp**: an `ELISP` block runs forms in the canvas buffer (`key-binding`, `documentation`, `mate-canvas-keys`, `mate-function-source`, ...). Lookups from `mate-elisp-safe-functions` run at once; any other form needs a `y/n`; forms that change files are refused. Results are masked and capped. `mate-elisp-enabled` switches it off. See `docs/design-lisp-tool.md`.
 
 ## Workspace (optional, read-only map of a folder)
 
 - `M-x mate-set-workspace` / `mate-clear-workspace` / `mate-show-workspace-context`.
-- The AI gets a file tree with outlines (LaTeX, YAML) and can **READ** parts of other listed files (masked, size-capped), **move/rename/trash** files via a previewed `FILES` batch (one `y/n`, no undo, reverse shell lines are shown), keep a **PLAN** checklist, and **OPEN** another file in the canvas window.
+- The AI gets a file tree with outlines (LaTeX, YAML) and can **read and search** other listed files with `mate-read-file` and `mate-search-files` (masked, size-capped, `y/n` above `mate-read-auto-approve-chars`), **move/rename/trash** files via a previewed `FILES` batch (one `y/n`, no undo, reverse shell lines are shown), keep a **PLAN** checklist, and **open** another file in the canvas window with `mate-open-file` (its own `y/n`; the next request goes to it).
 - Secrets are never listed or read (`mate-workspace-deny`, content masking). It still edits only the canvas.
 
 ## Size and cost
 
 - With a selection, an excerpt is sent (`mate-context-lines`, `mate-context-chars`); `mate-send-scope` = `full` sends everything.
-- Above `mate-confirm-chars` (20000) you are asked once; above `mate-max-chars` (50000) the send is refused.
+- Without a selection, a canvas over `mate-eager-canvas-chars` (4000) is described (size, outline), not sent: the AI reads the lines it needs, and may edit only those.
+- Above `mate-confirm-chars` (20000, the canvas or the Lisp results of one request) you are asked once; above `mate-max-chars` (50000) the send is refused.
 - An unchanged canvas is not resent. The AI's own tools and MCP tools are switched off.
 
 ## Limits
@@ -77,7 +79,7 @@ flowchart LR
         H[Harness buffer<br/>Eshell-style]
         C[Canvas buffer<br/>other window]
         M[mate.el<br/>prompt, edits, commands,<br/>command loop]
-        W[mate-workspace.el<br/>map, READ, FILES,<br/>masking]
+        W[mate-workspace.el<br/>map, reading, FILES,<br/>masking]
     end
     A[ACP agent<br/>claude-agent-acp]
     F[(Workspace folder)]
@@ -105,13 +107,13 @@ sequenceDiagram
     H->>M: request
     M->>C: read text / selection
     M->>A: canvas + workspace map + last-outcome + request
-    opt AI needs more files
-        A-->>M: READ block
-        M->>A: masked file text (next round)
+    opt AI needs to look something up
+        A-->>M: ELISP block (keys, docs, canvas lines, other files)
+        M->>A: masked results (next round)
     end
-    A-->>M: reply (SEARCH/REPLACE, optional RUN / FILES / PLAN / OPEN)
+    A-->>M: reply (SEARCH/REPLACE, optional RUN / FILES / PLAN)
     M->>C: apply edits (unique match only)
-    opt RUN, FILES or OPEN proposed
+    opt RUN or FILES proposed
         M->>U: show exact action, ask y/n
         U-->>M: y or n
         M->>M: check again, then run
@@ -125,12 +127,12 @@ sequenceDiagram
 
 ## Files and tests
 
-- `mate.el`: harness, prompt, edits, commands, command loop, READ/FILES/PLAN/OPEN handling.
+- `mate.el`: harness, prompt, edits, commands, command loop, the Lisp tool (ELISP blocks and helpers), FILES/PLAN handling.
 - `mate-workspace.el`: pure helpers for the map, reading, masking and file batches.
-- `tests/mate-tests.el`, `tests/mate-workspace-tests.el`.
+- `tests/mate-tests.el`, `tests/mate-workspace-tests.el`, `tests/mate-elisp-tests.el`.
 
 ```
-emacs -Q --batch -L . -L tests -L /path/to/acp.el -l tests/mate-tests.el -l tests/mate-workspace-tests.el -f ert-run-tests-batch-and-exit
+emacs -Q --batch -L . -L tests -L /path/to/acp.el -l tests/mate-tests.el -l tests/mate-workspace-tests.el -l tests/mate-elisp-tests.el -f ert-run-tests-batch-and-exit
 ```
 
 Add `-L /path/to/evil` to also run the one test that needs Evil.

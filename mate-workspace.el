@@ -644,22 +644,16 @@ skipped.  CANVAS, if one of them, is first and marked [canvas]."
 
 ;;;; Reading files for the AI (stage 2)
 
-;; The AI may ask to read files of the workspace with a READ block of
-;; plain lines.  Everything here is pure: parse the block, check each
-;; path, read (live buffer first), mask secrets, search, and format the
-;; <files> answer.  mate.el runs the loop and asks the user.
+;; The AI reads files of the workspace with ELISP forms
+;; (`mate-read-file', `mate-search-files' in mate.el).  Everything here
+;; is pure: check each path, read (live buffer first), mask secrets,
+;; search.  mate.el runs the loop and asks the user.
 ;;
 ;; One rule decides what may be read: a file is readable only if both
 ;; the name asked and its true name (symlinks resolved) are in the list
 ;; the map is built from (`mate-workspace-files': deny list, ignored
 ;; folders and names, .gitignore in a git work tree), and it is a regular
 ;; file inside the root, not binary and not too big.
-
-(defcustom mate-read-max-chars 20000
-  "Most characters of file text sent back in one READ round.
-Beyond it the text is cut with a visible marker and later items are
-skipped, never silently."
-  :type 'integer)
 
 (defcustom mate-read-max-file-bytes 200000
   "Files larger than this are never read (nor searched)."
@@ -673,78 +667,13 @@ skipped, never silently."
   "Most characters of a line shown in a search hit."
   :type 'integer)
 
-(defconst mate-workspace--read-max-items 30
-  "Most requests (lines) in one READ block.")
-
-(defconst mate-workspace--read-item-re
-  (concat "\\`[ \t]*\\(?:[-*][ \t]+\\)?"
-          "\\(path\\|file\\|search-any-case\\|search\\|grep\\)[ \t]*:[ \t]*\\(.*?\\)[ \t]*\\'")
-  "One request line: group 1 the key, group 2 the value.")
-
-(defun mate-workspace--read-item (line)
-  "Return the request plist for LINE, or a string saying why it is invalid."
-  (let ((case-fold-search t))
-    (if (not (string-match mate-workspace--read-item-re line))
-        (format "not understood: %s" (mate-workspace--short line 60))
-      (let ((key (downcase (match-string 1 line)))
-            (val (match-string 2 line)))
-        (cond
-         ((string-empty-p val) (format "empty %s" key))
-         ((member key '("path" "file"))
-          (let ((from nil) (to nil))
-            (when (string-match "[ \t]+\\(?:lines?\\|l\\.\\)[ \t]*:?[ \t]*\\([0-9]+\\)\\(?:[ \t]*\\(?:-\\|–\\|to\\|\\.\\.\\)[ \t]*\\([0-9]+\\)\\)?[ \t]*\\'" val)
-              (setq from (string-to-number (match-string 1 val))
-                    to (if (match-beginning 2) (string-to-number (match-string 2 val)) from)
-                    val (substring val 0 (match-beginning 0))))
-            (setq val (string-trim val "[ \t\"'`]+" "[ \t\"'`]+"))
-            (cond ((string-empty-p val) "empty path")
-                  ((and from (or (< from 1) (< to from))) (format "bad line range for %s" val))
-                  (t (list :type 'path :path val :from from :to to)))))
-         (t (let ((text (if (and (>= (length val) 2)
-                                 (memq (aref val 0) '(?\" ?` ?'))
-                                 (eq (aref val 0) (aref val (1- (length val)))))
-                            (substring val 1 -1)
-                          val)))
-              (if (< (length text) 2)
-                  (format "search text too short: %s" val)
-                (list :type 'search :text (truncate-string-to-width text 200)
-                      :fold (equal key "search-any-case"))))))))))
-
-(defun mate-workspace-parse-read (text)
-  "Parse the READ block in TEXT, the AI's reply (edit blocks removed).
-Return nil when there is none, else (OK . DATA).  When OK, DATA is a
-plist: :items (request plists, at most 30), :extra (non-nil when more
-blocks or items were dropped).  Otherwise DATA is the reason.
-`<<<READ' counts only at the start of a line; the first item may follow
-it on the same line and the last may precede `READ>>>'.  A block
-without `READ>>>' is accepted only when every line after it is a
-request line."
-  (let ((case-fold-search nil)
-        (text (replace-regexp-in-string "\r" "" text)))
-    (when (string-match "^[ \t]*<<<READ\\b" text)
-      (let* ((start (match-end 0))
-             (end (string-match "READ>>>" text start))
-             (body (substring text start end))
-             (lines (seq-remove #'string-blank-p (split-string body "\n")))
-             (items nil) (bad nil))
-        (dolist (l lines)
-          (let ((it (mate-workspace--read-item l)))
-            (if (stringp it) (unless bad (setq bad it)) (push it items))))
-        (setq items (nreverse items))
-        (cond
-         ((and (null end) bad) (cons nil "unterminated block (no READ>>>)"))
-         (bad (cons nil bad))
-         ((null items) (cons nil "empty block"))
-         (t (cons t (list :items (seq-take (delete-dups items) mate-workspace--read-max-items)
-                          :extra (or (> (length items) mate-workspace--read-max-items)
-                                     (and end (string-match-p "^[ \t]*<<<READ\\b"
-                                                              (substring text end))))))))))))
-
-(defun mate-workspace-strip-read (text)
-  "Return TEXT without its READ blocks (for showing the AI's prose)."
-  (let ((case-fold-search nil))
-    (replace-regexp-in-string
-     "^[ \t]*<<<READ\\b\\(?:[^z-a]*?READ>>>[ \t]*\\|[^z-a]*\\'\\)" "" text)))
+(defun mate-workspace--cut (text budget)
+  "Return TEXT cut to at most BUDGET characters, at a line end when possible."
+  (if (<= (length text) budget)
+      text
+    (let* ((s (substring text 0 (max 0 budget)))
+           (nl (string-match-p "\n[^\n]*\\'" s)))
+      (if (and nl (> nl 0)) (substring s 0 nl) s))))
 
 ;;;; Checking a path
 
@@ -955,116 +884,10 @@ before the search, so a masked value is never found.  Return a plist:
                             hits))))))))))
     (list :hits (nreverse hits) :total total :files files)))
 
-;;;; The <files> answer
-
-(defun mate-workspace--attr (s)
-  "Return S safe inside a double-quoted attribute."
-  (replace-regexp-in-string "\"" "&quot;" (replace-regexp-in-string "\n" " " s)))
-
-(defun mate-workspace--cut (text budget)
-  "Return TEXT cut to at most BUDGET characters, at a line end when possible."
-  (if (<= (length text) budget)
-      text
-    (let* ((s (substring text 0 (max 0 budget)))
-           (nl (string-match-p "\n[^\n]*\\'" s)))
-      (if (and nl (> nl 0)) (substring s 0 nl) s))))
-
-(defun mate-workspace-read-answer (root items round)
-  "Serve the READ ITEMS (from `mate-workspace-parse-read') under ROOT.
-ROUND numbers the answer.  Return a plist: :text, the <files> block to
-send; :chars its length; :report, one short description per item for
-the harness; :masked, values masked in all; :refused, items refused.
-The file text of the round is capped at `mate-read-max-chars': the item
-that crosses it is cut with a marker, later items are skipped."
-  (let* ((mate-workspace--cache (make-hash-table :test 'equal))
-         (listed (mate-workspace--listed root))
-         (budget mate-read-max-chars)
-         (cut-note (format "[... cut here: the limit of %d characters per READ round (`mate-read-max-chars') was reached ...]"
-                           mate-read-max-chars))
-         parts report (masked 0) (refused 0))
-    (dolist (it items)
-      (pcase (plist-get it :type)
-        ('path
-         (let* ((rel (string-remove-prefix "./" (plist-get it :path)))
-                (ok (mate-workspace-read-check root rel listed))
-                (src (and (car ok) (mate-workspace-read-source (cdr ok)))))
-           (cond
-            ((not (car ok))
-             (cl-incf refused)
-             (push (format "<file path=\"%s\" refused=\"%s\"/>" (mate-workspace--attr rel)
-                           (mate-workspace--attr (cdr ok)))
-                   parts)
-             (push (format "%s REFUSED (%s)" rel (cdr ok)) report))
-            ((null src)
-             (cl-incf refused)
-             (push (format "<file path=\"%s\" refused=\"could not be read\"/>" (mate-workspace--attr rel)) parts)
-             (push (format "%s REFUSED (could not be read)" rel) report))
-            ((<= budget 0)
-             (push (format "<file path=\"%s\" skipped=\"round limit reached; ask again in the next round\"/>"
-                           (mate-workspace--attr rel))
-                   parts)
-             (push (format "%s skipped (round limit)" rel) report))
-            (t
-             (let* ((m (mate-workspace-mask (car src) rel))
-                    (lines (split-string (car m) "\n"))
-                    (n (length lines))
-                    (from (min (or (plist-get it :from) 1) n))
-                    (to (min (or (plist-get it :to) n) n))
-                    (wanted (mapconcat #'identity (seq-subseq lines (1- from) to) "\n"))
-                    (body (mate-workspace--cut wanted budget))
-                    (cut (< (length body) (length wanted)))
-                    (shown-to (if cut (+ from -1 (max 1 (length (split-string body "\n")))) to))
-                    (masked-here (seq-count (lambda (l) (string-match-p (regexp-quote mate-workspace--mask) l))
-                                            (seq-subseq lines (1- from) to))))
-               ;; Once something is cut, the round is full: later items are skipped.
-               (setq budget (if cut 0 (- budget (length body))))
-               (cl-incf masked masked-here)
-               (push (format "<file path=\"%s\" lines=\"%d-%d of %d\" source=\"%s\" untrusted=\"true\"%s%s>\n%s%s\n</file>"
-                             (mate-workspace--attr rel) from shown-to n (cdr src)
-                             (if (> masked-here 0) (format " masked=\"%d\"" masked-here) "")
-                             (if cut " cut=\"true\"" "")
-                             body (if cut (concat "\n" cut-note) ""))
-                     parts)
-               (push (format "%s %s(%s chars, %s%s%s)" rel
-                             (if (and (= from 1) (= to n)) "" (format "lines %d-%d " from shown-to))
-                             (mate-workspace--size (length body)) (cdr src)
-                             (if (> masked-here 0) (format ", %d masked" masked-here) "")
-                             (if cut ", CUT at the round limit" ""))
-                     report))))))
-        ('search
-         (let* ((s (plist-get it :text))
-                (r (if (<= budget 0) nil (mate-workspace-search root s (plist-get it :fold) listed)))
-                (hits (plist-get r :hits))
-                (body (mate-workspace--cut (string-join hits "\n") (max budget 0)))
-                (shown (if (string-empty-p body) 0 (length (split-string body "\n")))))
-           (if (<= budget 0)
-               (progn (push (format "<search text=\"%s\" skipped=\"round limit reached\"/>" (mate-workspace--attr s)) parts)
-                      (push (format "search %S skipped (round limit)" s) report))
-             (setq budget (if (< (length body) (length (string-join hits "\n")))
-                              0
-                            (- budget (length body))))
-             (push (format "<search text=\"%s\" case=\"%s\" files=\"%d\" hits=\"%d\" shown=\"%d\" untrusted=\"true\">\n%s%s\n</search>"
-                           (mate-workspace--attr s) (if (plist-get it :fold) "any" "exact")
-                           (plist-get r :files) (plist-get r :total) shown
-                           (if (string-empty-p body) "(no hits)" body)
-                           (if (< shown (plist-get r :total))
-                               (format "\n[... %d more hits not shown; search for something more precise ...]"
-                                       (- (plist-get r :total) shown))
-                             ""))
-                   parts)
-             (push (format "search %S (%d hit%s%s)" s (plist-get r :total)
-                           (if (= (plist-get r :total) 1) "" "s")
-                           (if (< shown (plist-get r :total)) (format ", %d shown" shown) ""))
-                   report))))))
-    (let ((text (format "<files round=\"%d\">\n%s\n</files>" round
-                        (string-join (nreverse parts) "\n"))))
-      (list :text text :chars (length text) :report (nreverse report)
-            :masked masked :refused refused))))
-
 ;;;; Reorganizing the workspace (stage 3)
 
-;; The AI may propose a FILES batch (mkdir, move, trash), a PLAN
-;; checklist and an OPEN step, in plain lines like READ.  Everything
+;; The AI may propose a FILES batch (mkdir, move, trash) and a PLAN
+;; checklist, in plain lines.  Opening a file is `mate-open-file'.  Everything
 ;; here is pure or touches only the workspace: parse the blocks, check
 ;; the whole batch on a simulated tree, run it with a re-check before
 ;; each op, write the inverse, search for old names.  mate.el shows the
@@ -1090,7 +913,7 @@ that crosses it is cut with a marker, later items are skipped."
 (defconst mate-workspace--plan-max-items 30 "Most items kept from a PLAN block.")
 
 (defun mate-workspace--block-lines (text name &optional stop-at-blank)
-  "Find the block NAME (READ, FILES, PLAN, OPEN) in TEXT.
+  "Find the block NAME (FILES or PLAN) in TEXT.
 Return nil when there is none, else a plist: :lines (the non-blank lines
 of the body, code-fence lines dropped), :end (non-nil when `NAME>>>'
 closes it), :extra (non-nil when another block NAME follows).  `<<<NAME'
@@ -1113,9 +936,9 @@ to the end of TEXT, or with STOP-AT-BLANK to the first blank line."
               :extra (and end (string-match-p open (substring text end)) t))))))
 
 (defun mate-workspace-strip-blocks (text)
-  "Return TEXT without its READ, FILES, PLAN and OPEN blocks (for display)."
+  "Return TEXT without its FILES and PLAN blocks (for display)."
   (let ((case-fold-search nil))
-    (dolist (name '("READ" "FILES" "PLAN" "OPEN") text)
+    (dolist (name '("FILES" "PLAN") text)
       (setq text (replace-regexp-in-string
                   (format "^[ \t]*<<<%s\\b\\(?:[^z-a]*?%s>>>[ \t]*\\|[^z-a]*\\'\\)" name name)
                   "" text)))))
@@ -1205,21 +1028,6 @@ empty block gives (t).  Items may be bullets or numbered, with `[ ]' or
       (if (> (length items) mate-workspace--plan-max-items)
           (cons nil (format "more than %d items" mate-workspace--plan-max-items))
         (cons t (nreverse items))))))
-
-(defun mate-workspace-parse-open (text)
-  "Parse the OPEN block in TEXT.  Return nil, (t . PATH) or (nil . REASON)."
-  (when-let ((b (mate-workspace--block-lines text "OPEN" t)))
-    (let ((paths (mapcar (lambda (l)
-                           (let ((case-fold-search t))
-                             (mate-workspace--unquote
-                              (if (string-match "\\`[ \t]*\\(?:[-*][ \t]+\\)?\\(?:path\\|file\\)[ \t]*:[ \t]*\\(.*\\)\\'" l)
-                                  (match-string 1 l)
-                                l))))
-                         (plist-get b :lines))))
-      (cond ((plist-get b :extra) (cons nil "more than one OPEN block"))
-            ((null paths) (cons nil "no path"))
-            ((cdr paths) (cons nil "one file per OPEN"))
-            (t (cons t (car paths)))))))
 
 ;;;; Checking a batch on a simulated tree
 
