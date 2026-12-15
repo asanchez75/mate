@@ -1342,3 +1342,106 @@ faces are also put in `font-lock-face', which it shows instead."
     (should-not mate--busy)
     (should (string-match-p "not done: you cancelled the request" (mate-test--harness-text)))
     (should (mate-test--all-freed scopes))))
+
+;;;; Choosing the canvas window when there are more than two
+
+(defmacro mate-test-with-three-windows (&rest body)
+  "Run BODY with the harness on the left and windows `w1', `w2' on the right.
+`b1' and `b2' are the buffers they show."
+  (declare (indent 0))
+  `(save-window-excursion
+     (let* ((mate--harness (get-buffer-create " *mate-test-3w-harness*"))
+            (mate--chosen-window nil) (mate--busy nil)
+            (b1 (get-buffer-create "canvas-one.tex")) (b2 (get-buffer-create "reference.txt")))
+       (unwind-protect
+           (progn
+             (delete-other-windows)
+             (switch-to-buffer mate--harness)
+             (let* ((w1 (split-window-right)) (w2 (split-window w1)))
+               (set-window-buffer w1 b1)
+               (set-window-buffer w2 b2)
+               ,@body))
+         (dolist (b (list mate--harness b1 b2)) (when (buffer-live-p b) (kill-buffer b)))))))
+
+(ert-deftest mate-canvas-three-windows-need-a-choice ()
+  (mate-test-with-three-windows
+    ;; No guess: refused, and the message says what to do.
+    (let ((err (should-error (mate--canvas) :type 'user-error)))
+      (should (string-match-p "Found 2 other windows; choose the canvas with M-x mate-select-canvas (C-c C-v"
+                              (cadr err))))
+    (should (string-match-p "choose the canvas with M-x mate-select-canvas" (mate--header)))))
+
+(ert-deftest mate-select-canvas-from-the-window-or-the-harness ()
+  (mate-test-with-three-windows
+    ;; Run in the window to choose.
+    (with-selected-window w2 (mate-select-canvas))
+    (should (eq (mate--canvas) b2))
+    (should (eq (mate--canvas-window) w2))
+    (should (string-match-p "canvas: reference.txt \\[chosen\\]" (mate--header)))
+    ;; The canvas follows what that window shows.
+    (set-window-buffer w2 b1)
+    (should (eq (mate--canvas) b1))
+    (set-window-buffer w2 b2)
+    ;; Run in the harness: pick by buffer name.
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_p coll &rest _) (car (seq-find (lambda (c) (string-match-p "canvas-one" (car c))) coll)))))
+      (mate-select-canvas))
+    (should (eq (mate--canvas-window) w1))
+    ;; C-u forgets the choice: three windows are refused again.
+    (mate-select-canvas '(4))
+    (should-not mate--chosen-window)
+    (should-error (mate--canvas) :type 'user-error)))
+
+(ert-deftest mate-select-canvas-refuses-mate-buffers ()
+  (mate-test-with-three-windows
+    ;; The harness window itself is never offered; from it, the preview is skipped.
+    (set-window-buffer w2 (get-buffer-create mate--preview-buffer-name))
+    (unwind-protect
+        (progn
+          (mate-select-canvas)               ; one candidate left: w1, no prompt
+          (should (eq (mate--canvas-window) w1))
+          (should-error (with-selected-window w2 (mate-select-canvas)) :type 'user-error)
+          ;; A chosen window that later shows a mate buffer is refused, not sent.
+          (set-window-buffer w1 mate--harness)
+          (should-error (mate--canvas) :type 'user-error))
+      (kill-buffer mate--preview-buffer-name))))
+
+(ert-deftest mate-select-canvas-dead-window-falls-back ()
+  (mate-test-with-three-windows
+    (with-selected-window w2 (mate-select-canvas))
+    (delete-window w2)
+    ;; Not live: ignored (kept for a window restored later); two windows again.
+    (should (eq mate--chosen-window w2))
+    (should (eq (mate--canvas) b1))
+    (should-not (string-match-p "\\[chosen\\]" (mate--header)))))
+
+(ert-deftest mate-select-canvas-open-file-uses-the-chosen-window ()
+  "Before the choice existed, `mate--canvas-window' took the first other window."
+  (mate-test-with-three-windows
+    (with-selected-window w2 (mate-select-canvas))
+    (should (eq (mate--canvas-window) w2))
+    (should-not (eq (mate--canvas-window) (car (remq (get-buffer-window mate--harness)
+                                                     (window-list nil 'never)))))))
+
+(ert-deftest mate-start-with-three-windows-asks-for-a-choice ()
+  (save-window-excursion
+    (let ((mate--harness nil) (mate--chosen-window nil) (mate-buffer-name "*mate-test-start*")
+          (mate-workspace-folder nil) (mate--workspace nil)
+          (b1 (get-buffer-create "x1.txt")) (b2 (get-buffer-create "x2.txt")))
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (let* ((w1 (split-window-right)) (w2 (split-window w1)))
+              (set-window-buffer w1 b1) (set-window-buffer w2 b2))
+            (mate)
+            (should (buffer-live-p mate--harness))
+            (should (string-match-p "more than one other window: choose the canvas with C-c C-v"
+                                    (with-current-buffer mate--harness (buffer-string))))
+            ;; One window only is still refused.
+            (delete-other-windows)
+            (should-error (mate) :type 'user-error))
+        (when (buffer-live-p mate--harness)
+          (with-current-buffer mate--harness
+            (remove-hook 'kill-buffer-hook #'mate--on-kill t))
+          (kill-buffer mate--harness))
+        (kill-buffer b1) (kill-buffer b2)))))

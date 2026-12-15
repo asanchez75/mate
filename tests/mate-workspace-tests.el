@@ -1366,7 +1366,9 @@ reaches the user's real trash."
     (insert "q") (mate-send)
     (let ((n (length requests)))
       (mate-ws-test--reply requests "<<<<<<< SEARCH\nIntro\n=======\nIntroduction\n>>>>>>> REPLACE\n<<<ELISP\n(mate-open-file \"main.tex\")\nELISP>>>")
-      (should (string-match-p "you declined; the canvas is unchanged" (mate-ws-test--harness-text)))
+      ;; No real windows here: the open is refused rather than guessed
+      ;; (`mate-select-canvas-open-file-uses-the-chosen-window').
+      (should (string-match-p "asked to open a file; not done: no canvas window" (mate-ws-test--harness-text)))
       (should (= (length requests) (1+ n)))
       (should (string-match-p "\\`<edits>\n" (mate-ws-test--sent-text (car requests)))))
     (mate-ws-test--reply requests "OK.")

@@ -59,6 +59,7 @@ Then check it from Emacs:
 | `Up` / `Down`, `M-p` / `M-n` | Browse earlier requests |
 | `C-c C-c` | Cancel the current turn (also counts as `n` at a `y/n`) |
 | `C-c C-n` | New session: the AI forgets the conversation |
+| `C-c C-v` | With more than two windows, choose the canvas (`M-x mate-select-canvas`; `C-u` forgets the choice) |
 | `C-/` in the canvas | Undo a whole AI reply in one step |
 
 Kill the harness buffer to stop the agent. Nothing is saved for you. A selected region in the canvas is sent along ("make the selection uppercase").
@@ -85,7 +86,7 @@ Kill the harness buffer to stop the agent. Nothing is saved for you. A selected 
 
 ## Limits
 
-- The canvas must be the only other window.
+- The canvas is the only other window, or, with more windows, the one chosen with `M-x mate-select-canvas` (run it in that window, or in the harness to pick by buffer). The canvas follows what that window shows; the header says `[chosen]`. Closing that window falls back to the only other window; with several and no choice, mate refuses rather than guess.
 - Every line typed in the harness goes to the AI; Eshell commands do not run.
 - Buffer text, directory listings and read file parts are sent to the AI.
 - Tested with Emacs 29.3, `claude-agent-acp` 0.117.1, `acp.el` 0.14.3, on small files only. No license file yet.

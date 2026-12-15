@@ -308,24 +308,91 @@ The next new session then says that the AI has forgotten the conversation.")
 
 ;;;; Canvas lookup, parsing and applying edits
 
-(defun mate--canvas (&optional self)
-  "Return the buffer shown in the only window other than SELF.
-SELF defaults to the harness window.  Signal a `user-error' otherwise."
+(defvar mate--chosen-window nil
+  "The window chosen as the canvas with `mate-select-canvas', or nil.
+Used only while it is live, on the harness's frame and not the harness
+window; otherwise the canvas is the only other window.  Kept when it
+is not live, so that a window restored later (a tab-bar tab) is the
+canvas again.")
+
+(defun mate--usable-chosen-window (self)
+  "Return `mate--chosen-window' if it can be the canvas next to SELF, else nil."
+  (let ((w mate--chosen-window))
+    (and (window-live-p w) (window-live-p self)
+         (not (eq w self))
+         (eq (window-frame w) (window-frame self))
+         w)))
+
+(defun mate--canvas-window-of (self)
+  "Return the canvas window next to SELF, or signal a `user-error'.
+The window chosen with `mate-select-canvas' when it is usable, else the
+only window other than SELF."
   (let* ((self (or self
                    (and (buffer-live-p mate--harness)
                         (get-buffer-window mate--harness))
                    (user-error "The harness is not visible")))
-         (others (remq self (window-list nil 'never))))
-    (pcase (length others)
-      (1 (let ((buf (window-buffer (car others))))
-           ;; mate's own buffers are never sent as a canvas.
-           (when (or (eq buf mate--harness)
-                     (equal (buffer-name buf) mate--preview-buffer-name))
-             (user-error "The other window shows %s, not a canvas; switch it back to the buffer to edit"
-                         (buffer-name buf)))
-           buf))
-      (0 (user-error "Split the window first (C-x 2 or C-x 3), then run M-x mate"))
-      (n (user-error "Found %d other windows; the canvas must be the only other window" n)))))
+         (others (remq self (window-list (window-frame self) 'never)))
+         (win (or (mate--usable-chosen-window self)
+                  (pcase (length others)
+                    (1 (car others))
+                    (0 (user-error "Split the window first (C-x 2 or C-x 3), then run M-x mate"))
+                    (n (user-error "Found %d other windows; choose the canvas with M-x mate-select-canvas (C-c C-v in the harness), or keep only one other window"
+                                   n)))))
+         (buf (window-buffer win)))
+    ;; mate's own buffers are never sent as a canvas.
+    (when (or (eq buf mate--harness)
+              (equal (buffer-name buf) mate--preview-buffer-name))
+      (user-error "The %s window shows %s, not a canvas; switch it back to the buffer to edit"
+                  (if (eq win mate--chosen-window) "chosen canvas" "other")
+                  (buffer-name buf)))
+    win))
+
+(defun mate--canvas (&optional self)
+  "Return the canvas buffer: the one in the canvas window next to SELF.
+SELF defaults to the harness window.  The canvas window is the one
+chosen with `mate-select-canvas', else the only other window.  Signal a
+`user-error' otherwise."
+  (window-buffer (mate--canvas-window-of self)))
+
+(defun mate-select-canvas (&optional clear)
+  "Choose the window whose buffer the AI edits, when there are more than two.
+Run it in the window you want, or in the harness to pick one by its
+buffer.  The canvas then follows what that window shows.  With a prefix
+argument (CLEAR), forget the choice: the canvas is again the only other
+window."
+  (interactive "P")
+  (let ((hwin (and (buffer-live-p mate--harness) (get-buffer-window mate--harness))))
+    (cond
+     (clear
+      (setq mate--chosen-window nil)
+      (message "Canvas choice cleared: the canvas is the only window other than the harness"))
+     ((null hwin) (user-error "Open the harness first (M-x mate) and keep it visible"))
+     (t
+      (let* ((cands (seq-remove (lambda (w) (or (eq w hwin)
+                                                (equal (buffer-name (window-buffer w))
+                                                       mate--preview-buffer-name)))
+                                (window-list (window-frame hwin) 'never)))
+             (win (cond
+                   ((not (eq (selected-window) hwin))
+                    (let ((w (selected-window)))
+                      (unless (memq w cands)
+                        (user-error "This window cannot be the canvas (it is on another frame or shows %s)"
+                                    (buffer-name (window-buffer w))))
+                      w))
+                   ((null cands) (user-error "No other window can be the canvas; split the frame first"))
+                   ((null (cdr cands)) (car cands))
+                   (t (let* ((n 0)
+                             (labels (mapcar (lambda (w)
+                                               (cons (format "%d. %s" (cl-incf n) (buffer-name (window-buffer w)))
+                                                     w))
+                                             cands)))
+                        (cdr (assoc (completing-read "Canvas window: " labels nil t) labels)))))))
+        (setq mate--chosen-window win)
+        (when mate--busy
+          (mate--say "-- note: the request in flight still goes to the canvas it started with" 'shadow))
+        (message "Canvas: %s (the window you chose; C-u M-x mate-select-canvas forgets it)"
+                 (buffer-name (window-buffer win))))))
+    (force-mode-line-update t)))
 
 (defun mate--active-minor-modes ()
   "Return the minor modes enabled in the current buffer."
@@ -1152,7 +1219,9 @@ FACE is a face or a list of faces (earlier ones win)."
   (format " canvas: %s%s   agent: %s"
           (condition-case err
               (let ((c (mate--canvas)))
-                (concat (buffer-name c) (if (mate--selection c) " [selection]" "")
+                (concat (buffer-name c)
+                        (if (mate--usable-chosen-window (get-buffer-window mate--harness)) " [chosen]" "")
+                        (if (mate--selection c) " [selection]" "")
                         (cond ((null mate--workspace) "")
                               ((mate--workspace-rel c) (format " [ws: %s]" (mate--workspace-label)))
                               (t (format " [ws: %s, canvas outside]" (mate--workspace-label))))))
@@ -2316,9 +2385,10 @@ CANVAS is the request's canvas."
     (mate--say "-- the AI gets this result with your next request (for example: continue)" 'shadow)))
 
 (defun mate--canvas-window ()
-  "Return the canvas window (the only other window), or signal a `user-error'."
-  (mate--canvas)
-  (car (remq (get-buffer-window mate--harness) (window-list nil 'never))))
+  "Return the canvas window, or signal a `user-error'.
+The window chosen with `mate-select-canvas' when usable, else the only
+window other than the harness."
+  (mate--canvas-window-of nil))
 
 (defun mate--dispatch (canvas prompt &optional scope round)
   "Send PROMPT about CANVAS to the agent, starting it if needed.
@@ -2620,7 +2690,8 @@ not served."
   "M-p" #'mate-previous-input
   "M-n" #'mate-next-input
   "C-c C-c" #'mate-cancel
-  "C-c C-n" #'mate-new-session)
+  "C-c C-n" #'mate-new-session
+  "C-c C-v" #'mate-select-canvas)
 
 ;; A minor mode, so these keys win over Eshell's own history keys
 ;; (`eshell-hist-mode' binds <up> and M-p).
@@ -2641,9 +2712,11 @@ not served."
 (defun mate ()
   "Open the AI harness in the selected window.
 Split the frame first (C-x 2 or C-x 3).  The buffer in the only other
-window is the canvas the AI edits."
+window is the canvas the AI edits; with more windows, choose it with
+`mate-select-canvas'."
   (interactive)
-  (mate--canvas (selected-window))
+  (when (null (cdr (window-list nil 'never)))
+    (user-error "Split the window first (C-x 2 or C-x 3), then run M-x mate"))
   (if (buffer-live-p mate--harness)
       (switch-to-buffer mate--harness)
     (let ((eshell-buffer-name mate-buffer-name)
@@ -2668,6 +2741,10 @@ window is the canvas the AI edits."
       (setq-local header-line-format '(:eval (mate--header)))
       (add-hook 'kill-buffer-hook #'mate--on-kill nil t)
       (mate--say "Type a request and press RET. C-c C-c cancels." 'shadow)
+      (when (and (cddr (window-list nil 'never))
+                 (not (mate--usable-chosen-window (selected-window))))
+        (mate--say "-- more than one other window: choose the canvas with C-c C-v (M-x mate-select-canvas)"
+                   'warning))
       (cond ((eq ws-note 'ok)
              (mate--say (format "-- workspace: %s (from `mate-workspace-folder')"
                                 (abbreviate-file-name mate--workspace))
@@ -2680,7 +2757,7 @@ window is the canvas the AI edits."
 (defun mate--on-kill ()
   "Stop the agent when the harness is killed."
   (mate--stop)
-  (setq mate--harness nil mate--plan nil mate--files-result nil
+  (setq mate--harness nil mate--plan nil mate--files-result nil mate--chosen-window nil
         mate--outcome nil mate--session-lost nil))
 
 (provide 'mate)
