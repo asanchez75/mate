@@ -104,6 +104,12 @@ The safe list is written by hand. The byte compiler's `side-effect-free` propert
 help: it is `nil` for `key-binding`, `documentation`, `symbol-function`,
 `buffer-substring-no-properties` and `where-is-internal` (checked 2026-12-15).
 
+`documentation` and `documentation-property` evaluate a documentation
+property that is not text (`function-documentation` for the first), so
+any loaded package's stored form could run.  They are lookups only when
+the symbol and property are quoted and the property is text, nothing or
+a doc-file position; otherwise they ask (fixed 2026-12-15).
+
 Starting list (to refine with tests): `key-binding`, `lookup-key`, `where-is-internal`,
 `key-description`, `kbd`, `documentation`, `documentation-property`, `symbol-function`,
 `indirect-function`, `commandp`, `fboundp`, `boundp`, `func-arity`,

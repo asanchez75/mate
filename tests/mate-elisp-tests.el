@@ -187,6 +187,48 @@ Nothing large is sent up front, so there is nothing to confirm."
                  "(key-binding . [f7])"))                ; not a proper list
     (should-not (mate--elisp-safe-p (car (read-from-string src))))))
 
+;; Found by review: both evaluate a documentation property that is not
+;; text, so a lookup could run a form stored by any loaded package.
+(defvar mate-elisp-test--doc-evaluated nil)
+
+(ert-deftest mate-elisp-documentation-never-evaluates-without-asking ()
+  (let ((form '(progn (setq mate-elisp-test--doc-evaluated t) "evaluated")))
+    (unwind-protect
+        (progn
+          (defalias 'mate-elisp-test--doc-fn (lambda () "Plain doc." nil))
+          (put 'mate-elisp-test--doc-fn 'function-documentation form)
+          (put 'mate-elisp-test--doc-var 'variable-documentation form)
+          (put 'mate-elisp-test--doc-var 'other-doc "Plain text.")
+          (setq mate-elisp-test--doc-evaluated nil)
+          ;; A property holding a form: not a lookup, so it asks.
+          (dolist (src '("(documentation 'mate-elisp-test--doc-fn)"
+                         "(documentation #'mate-elisp-test--doc-fn t)"
+                         "(documentation-property 'mate-elisp-test--doc-var 'variable-documentation)"
+                         ;; Not written as quoted symbols: cannot be checked.
+                         "(documentation-property 'mate-elisp-test--doc-var (car '(variable-documentation)))"
+                         "(documentation (indirect-function 'car))"))
+            (should-not (mate--elisp-safe-p (car (read-from-string src)))))
+          ;; Declined at the y/n: still nothing evaluated.
+          (let* ((r (mate-elisp-test--answer
+                     '("(documentation-property 'mate-elisp-test--doc-var 'variable-documentation)")
+                     nil)))
+            (should (= 1 (length (cdr r))))
+            (should (string-match-p "declined" (plist-get (car r) :text))))
+          (should-not mate-elisp-test--doc-evaluated)
+          ;; Text, doc-file positions and built-in docs stay lookups.
+          (dolist (src '("(documentation-property 'mate-elisp-test--doc-var 'other-doc)"
+                         "(documentation-property 'fill-column 'variable-documentation)"
+                         "(documentation 'car)" "(documentation #'car)" "(documentation 'mate)"))
+            (should (mate--elisp-safe-p (car (read-from-string src)))))
+          (let ((r (mate-elisp-test--answer
+                    '("(documentation-property 'mate-elisp-test--doc-var 'other-doc)"))))
+            (should-not (cdr r))
+            (should (string-match-p "Plain text\\." (plist-get (car r) :text))))
+          (should-not mate-elisp-test--doc-evaluated))
+      (fmakunbound 'mate-elisp-test--doc-fn)
+      (setplist 'mate-elisp-test--doc-fn nil)
+      (setplist 'mate-elisp-test--doc-var nil))))
+
 (ert-deftest mate-elisp-safe-p-survives-circular-forms ()
   (should-not (mate--elisp-safe-p (car (read-from-string "#1=(list #1#)")))))
 

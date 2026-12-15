@@ -1603,6 +1603,33 @@ the rest of the block; evaluating it then reports the read error."
                (throw 'done nil)))))
         (nreverse forms)))))
 
+(defun mate--elisp-doc-text-p (value)
+  "Non-nil when VALUE, a documentation property, is stored text.
+Nothing, a string, or a position in a documentation file (a number, or
+\(FILE . NUMBER)): what `documentation-property' reads without
+evaluating.  Anything else it evaluates as a form."
+  (or (null value) (stringp value) (integerp value)
+      (and (consp value) (stringp (car value)) (integerp (cdr value)))))
+
+(defun mate--elisp-doc-call-safe-p (form)
+  "Non-nil unless FORM is a documentation call that may evaluate code.
+`documentation-property' evaluates a property that is not text, and
+`documentation' does so for a symbol's `function-documentation'
+property: such a call is a lookup only when its symbol and property are
+written as quoted symbols and that property is text
+\(`mate--elisp-doc-text-p').  Other forms are not concerned."
+  (let ((sym (lambda (arg)
+               (and (memq (car-safe arg) '(quote function))
+                    (= (length arg) 2) (symbolp (cadr arg)) (cadr arg)))))
+    (pcase (car form)
+      ('documentation
+       (let ((s (funcall sym (nth 1 form))))
+         (and s (mate--elisp-doc-text-p (get s 'function-documentation)))))
+      ('documentation-property
+       (let ((s (funcall sym (nth 1 form))) (prop (funcall sym (nth 2 form))))
+         (and s prop (mate--elisp-doc-text-p (get s prop)))))
+      (_ t))))
+
 (defun mate--elisp-safe-p (form)
   "Non-nil when FORM may run without asking.
 Literals, quoted data, #\\='SYMBOL, or a call of a function in
@@ -1620,7 +1647,8 @@ symbol is a variable read, which is not allowed."
              (memq (car form) mate-elisp-safe-functions)
              (not (special-form-p (car form)))
              (not (macrop (car form))))
-        (seq-every-p #'mate--elisp-safe-p (cdr form))))
+        (and (mate--elisp-doc-call-safe-p form)
+             (seq-every-p #'mate--elisp-safe-p (cdr form)))))
     ;; Such as a circular form too deep to walk.
     (error nil)))
 
