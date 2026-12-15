@@ -28,7 +28,28 @@ Or with `use-package`:
   :commands mate)
 ```
 
-Also needed: `npm install -g @agentclientprotocol/claude-agent-acp` (uses your Claude login by default; see `mate-agent-command`, `mate-agent-environment`).
+### The agent: claude-agent-acp
+
+mate talks to Claude through [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp), an [Agent Client Protocol](https://agentclientprotocol.com/) adapter. Install it once:
+
+1. Install Node.js 22 or newer (for example with [nvm](https://github.com/nvm-sh/nvm): `nvm install 22`).
+2. Install the adapter:
+   ```sh
+   npm install -g @agentclientprotocol/claude-agent-acp
+   claude-agent-acp --version   # tested with 0.117.1
+   ```
+   Without Node.js, use a standalone executable from its [releases page](https://github.com/agentclientprotocol/claude-agent-acp/releases) instead. It ships with the `claude` CLI; keep both files in one folder on your `PATH`.
+3. Log in. The adapter uses your Claude Code login (a Claude subscription). If you have not logged in on this machine, install [Claude Code](https://docs.claude.com/en/docs/claude-code), run `claude` and type `/login`.
+
+Then check it from Emacs:
+
+- **Command not found** (common when Emacs is started from a desktop menu and does not see the `PATH` of your shell, as with nvm): give the full path.
+  ```elisp
+  (setq mate-agent-command '("/home/you/.nvm/versions/node/v22.x.y/bin/claude-agent-acp"))
+  ```
+  `which claude-agent-acp` in a terminal prints it.
+- **API key instead of the subscription:** by default mate blanks `ANTHROPIC_API_KEY` for the agent (`mate-agent-environment` is `("ANTHROPIC_API_KEY=")`), so the login is used even if your shell exports a key. To use the key in Emacs's own environment instead, set `mate-agent-environment` to `nil`.
+- **What the agent may do:** mate starts each session with the agent's own tools switched off and every MCP tool hidden (`mate-block-connector-tools`). The AI acts only through mate's reply formats: its edits to the canvas are applied at once (`C-/` undoes a whole reply), lookups run at once, and anything else, including every file change or program, needs your `y/n`.
 
 ## Keys
 
