@@ -568,3 +568,26 @@ from `replies' (t when empty); `said' collects harness lines."
 
 (provide 'mate-elisp-tests)
 ;;; mate-elisp-tests.el ends here
+
+(ert-deftest mate-elisp-excerpt-read-outside-but-edit-inside-only ()
+  "What the prompt says about excerpts: Lisp may read any line, edits stay inside."
+  (with-temp-buffer
+    (insert (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 60) "\n") "\n")
+    (let ((mate-context-lines 1) (mate-send-scope 'excerpt) (transient-mark-mode t))
+      (goto-char (point-min)) (search-forward "line 30") (set-mark (match-beginning 0)) (activate-mark)
+      (let ((scope (mate--make-scope (current-buffer))))
+        (unwind-protect
+            (progn
+              (should (eq (plist-get scope :kind) 'excerpt))
+              ;; A lookup reads line 5, far outside the excerpt.
+              (should (string-match-p "line 5\\b"
+                                      (plist-get (mate--elisp-answer (current-buffer) '("(mate-canvas-lines 5)") 1 scope)
+                                                 :text)))
+              ;; An edit there is still skipped; one inside applies.
+              (let ((r (mate--apply (current-buffer) '(("line 5\n" . "FIVE\n") ("line 30\n" . "THIRTY\n")) scope)))
+                (should (= 1 (length (car r))))
+                (should (= 1 (length (cdr r)))))
+              (should (string-match-p "^line 5$" (buffer-string)))
+              (should (string-match-p "^THIRTY$" (buffer-string))))
+          (mate--free-scope scope))))))
+

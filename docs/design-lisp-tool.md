@@ -1,6 +1,6 @@
 # Design note: Lisp as mate's primary tool
 
-Status: **phases 1–6 implemented** (2026-12-15), not committed; phase 7 to do.
+Status: **phases 1–7 implemented** (2026-12-15). Phases 1–5 in `c4183dd`; 6 and 7 on branch `lisp-tool-run-to-lisp`. Not yet tried live with the agent after phase 6.
 Tests: `tests/mate-elisp-tests.el`.
 
 ## tl;dr
@@ -231,6 +231,14 @@ to do the same thing.
    a function that prompts still prompts the user (the rules tell the AI to avoid such
    forms); the acting list is a label, not a guarantee, as before.
 7. Shrink the system prompt to: edits, FILES, PLAN, ELISP and the helper list.
+   *As built:* one prompt, `mate--system-prompt` = `mate--rules` (core, sent alone when Lisp
+   is off) + `mate--elisp-rules` (sections: format, lookups, helpers, keys, the canvas,
+   other files, acting). Each rule is stated once (a test counts them); where the core and
+   the Lisp rules give two ways (asking the user to open a file, or `mate-open-file`), the
+   Lisp rules say which wins; the excerpt rule now says Lisp may read other lines but edits
+   stay inside, backed by a behaviour test. The size barely moved, 10,947 to 10,680
+   characters (about 2,700 tokens, sent once per session): what remains is the lookup list,
+   the helpers, the FILES format and the safety rules, none of which was cut for size.
 
 ## 7. Testing and evaluation
 
