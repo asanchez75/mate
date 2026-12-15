@@ -45,10 +45,9 @@ Kill the harness buffer to stop the agent. Nothing is saved for you. A selected 
 ## What the AI can do
 
 - **Edit the canvas** with SEARCH/REPLACE blocks. A block applies only if its SEARCH text occurs exactly once, so your hand edits are never overwritten. Skipped blocks are reported: trust that report over the AI's wording.
-- **Run one Emacs command** (rename file, save, Dired copy, `shell-command`, ...). Emacs checks it, shows exactly what it will run, and asks `y/n`. Deletes go to the trash. `mate-command-scope` widens the allowed set.
-- **Probe in a loop**: a `shell-command` with `"more": true` sends its output back so the AI can continue. Every step needs its own `y/n`. Capped by `mate-run-max-rounds` (100).
-- **Learn what happened**: the next request carries a short `<last-outcome>` (edits applied/skipped, command result with secrets masked).
-- **Look things up with Lisp**: an `ELISP` block runs forms in the canvas buffer (`key-binding`, `documentation`, `mate-canvas-keys`, `mate-function-source`, ...). Lookups from `mate-elisp-safe-functions` run at once; any other form needs a `y/n`; forms that change files are refused. Results are masked and capped. `mate-elisp-enabled` switches it off. See `docs/design-lisp-tool.md`.
+- **Make Emacs act with Lisp**: save or rename the file, a Dired or Magit operation, `(mate-shell "du -sh *")`. A form that changes files or runs programs is shown in full and runs only after a `y/n` that says so; one such form per reply; deletes go to the trash. Its result (for `mate-shell`: exit status and the end of the output, secrets masked) goes back to the AI at once, so it can probe, see and adapt, within `mate-tool-max-rounds` (8). Edits may come before the Lisp, for example "fix this, then save".
+- **Learn what happened**: the next request carries a short `<last-outcome>` (edits applied/skipped).
+- **Look things up with Lisp**: an `ELISP` block runs forms in the canvas buffer (`key-binding`, `documentation`, `mate-canvas-keys`, `mate-function-source`, ...). Lookups from `mate-elisp-safe-functions` run at once; any other form needs a `y/n`. Results are masked and capped. `mate-elisp-enabled` switches it off. See `docs/design-lisp-tool.md`.
 
 ## Workspace (optional, read-only map of a folder)
 
@@ -111,14 +110,14 @@ sequenceDiagram
         A-->>M: ELISP block (keys, docs, canvas lines, other files)
         M->>A: masked results (next round)
     end
-    A-->>M: reply (SEARCH/REPLACE, optional RUN / FILES / PLAN)
+    A-->>M: reply (SEARCH/REPLACE, optional ELISP / FILES / PLAN)
     M->>C: apply edits (unique match only)
-    opt RUN or FILES proposed
+    opt Lisp that acts, or FILES, proposed
         M->>U: show exact action, ask y/n
         U-->>M: y or n
         M->>M: check again, then run
-        opt RUN with "more": true
-            M->>A: exit status + output tail
+        opt Lisp
+            M->>A: result, e.g. exit status + output tail (next round)
         end
     end
     M->>H: report applied / skipped / result

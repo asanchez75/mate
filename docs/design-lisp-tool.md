@@ -1,6 +1,6 @@
 # Design note: Lisp as mate's primary tool
 
-Status: **phases 1–5 implemented** (2026-12-15), not committed; phases 6–7 to do.
+Status: **phases 1–6 implemented** (2026-12-15), not committed; phase 7 to do.
 Tests: `tests/mate-elisp-tests.el`.
 
 ## tl;dr
@@ -98,7 +98,7 @@ only one kind of action disappears.
 |---|---|---|
 | **0: lookups** | A form whose head and every nested call are on the hand-written read-only list `mate-elisp-safe-functions`, with arguments that are literals or such calls. No macros, no special forms except `quote` and `function`, no `funcall`, `apply`, `eval` or `intern`. | Runs at once. The result is masked and capped. |
 | **1: anything else** | Any other form. | The form is shown in the harness and needs a y/n every time. |
-| **Refused** | Calls that obviously change files (`delete-file`, `rename-file`, `copy-file`, `write-region`, `make-directory`, `shell-command`, `call-process` …) get an error telling the model to use FILES or RUN. | This is *advice to the model*, not a guarantee (see §5). |
+| **Refused** | Calls that obviously change files (`delete-file`, `rename-file`, `copy-file`, `write-region`, `make-directory`, `shell-command`, `call-process` …) get an error telling the model to use FILES or RUN. | This is *advice to the model*, not a guarantee (see §5). *Superseded in phase 6*: such forms now ask a y/n that says they change files (see phase 6, as built); only `kill-emacs` and its kin are refused. |
 
 The safe list is written by hand. The byte compiler's `side-effect-free` property is no
 help: it is `nil` for `key-binding`, `documentation`, `symbol-function`,
@@ -212,6 +212,24 @@ to do the same thing.
    the file-text y/n, or the end-of-request after an open each makes a test fail.
 6. **RUN.** Delete the prompt-answer simulation; keep `mate--allowed-commands` only if
    still useful as tier-1 hints.
+   *As built (decision: allow file-changing Lisp):* RUN blocks, the prompt answering, the
+   allowed-command checks (`mate-command-scope`, `mate-file-commands`,
+   `mate-extra-commands`) and the separate shell loop (`mate-run-max-rounds`) are gone. A
+   form that mentions a function of `mate--elisp-acting-functions` (file changes,
+   processes, `call-interactively`) is shown in full and asks "Run this Lisp, which
+   changes files or runs programs, in BUF?"; one such form runs per reply (a second gets
+   an error result without a y/n); every approved form runs with deletes forced to the
+   trash (`delete-file`/`delete-directory` advised during the form); Dired, Magit and
+   workspace views are refreshed after it. Inside a workspace, a form that moves or
+   deletes files (or a shell line with mv, rm, ...) is flagged, as RUN was; so is an
+   acting form after a Lisp round, which may have read files. `mate-shell` replaces the
+   probe loop: it returns the exit status and the masked end of the output as the form's
+   result, with empty input. Edits may now come before an ELISP block: they are applied
+   first and the next message starts with `<edits>`. Results now defuse `</result>`,
+   `</elisp>` and similar closing tags (a gap that predates this phase). A stale RUN block
+   is reported and not run. Known limits: the probe loop now shares the 8-round cap;
+   a function that prompts still prompts the user (the rules tell the AI to avoid such
+   forms); the acting list is a label, not a guarantee, as before.
 7. Shrink the system prompt to: edits, FILES, PLAN, ELISP and the helper list.
 
 ## 7. Testing and evaluation
@@ -236,7 +254,7 @@ to do the same thing.
 - Is the hand-written safe list too narrow (too many y/n prompts) or too wide?
 - Who owns the repository? It lives in `straight/repos`, so `straight-pull` can conflict
   with local work, and there is no license file yet.
-- Should tier 1 allow `shell-command`, or keep RUN for it?
+- Should tier 1 allow `shell-command`, or keep RUN for it? *Decided 2026-12-15: allow it, behind a y/n that says so (phase 6).*
 - Should existing Emacs agent clients be checked before building this?
 
 ## 9. Alternatives considered
