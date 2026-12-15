@@ -1200,6 +1200,39 @@ JSON-MORE is the JSON text of \"more\" (default true)."
           (should (equal (face-attribute 'mate-ai-reply :background nil t) "#abcdef")))
       (set-face-attribute 'org-block nil :background old))))
 
+(ert-deftest mate-ai-reply-survives-font-lock-in-the-harness ()
+  "Found live: with font-lock on in the harness, the reply had no background.
+Font-lock removes plain `face' properties as it redraws; the reply's
+faces are also put in `font-lock-face', which it shows instead."
+  (let* ((eshell-banner-message "")
+         (mate--harness (let ((eshell-buffer-name "*mate-test-font-lock*"))
+                          (save-window-excursion (eshell t)))))
+    (unwind-protect
+        (with-current-buffer mate--harness
+          ;; As in the user's Emacs; batch mode would keep font-lock off.
+          (setq-local font-lock-defaults '(nil))
+          (let ((noninteractive nil)) (font-lock-mode 1))
+          (should font-lock-mode)
+          (mate--say (concat "ai> Intro line.\n" (mate--render-tables mate-test--table 80))
+                     mate--ai-reply-faces)
+          (mate--say "-- applied 1 edit" 'success)
+          (let ((noninteractive nil)) (font-lock-ensure (point-min) (point-max)))
+          (let ((reply (save-excursion (goto-char (point-min)) (search-forward "Intro") (point)))
+                (cell (save-excursion (goto-char (point-min)) (search-forward "│") (1- (point))))
+                (note (save-excursion (goto-char (point-min)) (search-forward "applied") (point))))
+            ;; The bug, reproduced: font-lock wiped the plain property.
+            ;; (the raw property, not the font-lock-face alias that lookups follow).
+            (should-not (plist-get (text-properties-at reply) 'face))
+            ;; What is shown: `get-char-property' follows the font-lock-face alias.
+            (should (memq 'mate-ai-reply (ensure-list (get-text-property reply 'font-lock-face))))
+            (should (memq 'mate-ai-reply (ensure-list (get-char-property reply 'face))))
+            ;; Table rules keep their own face and the reply background.
+            (should (memq 'shadow (ensure-list (get-char-property cell 'face))))
+            (should (memq 'mate-ai-reply (ensure-list (get-char-property cell 'face))))
+            ;; Status lines too.
+            (should (memq 'success (ensure-list (get-char-property note 'face))))))
+      (kill-buffer mate--harness))))
+
 (ert-deftest mate-ai-reply-covers-whole-reply-and-tables ()
   (mate-test-with-buffer "canvas text\n"
     (let* ((reply (concat "Intro line.\n" mate-test--table

@@ -1103,6 +1103,21 @@ git add) does not update them by itself."
 
 ;;;; Harness buffer
 
+(defun mate--font-lock-proof (s)
+  "Copy each `face' run of the string S to `font-lock-face', in place.
+When font-lock is on in the harness (as with `global-font-lock-mode' in
+some setups, even for Eshell), it removes plain `face' properties as it
+redraws, and the AI's reply loses its background; `font-lock-face' is
+what font-lock shows instead of removing it.  `face' stays for when
+font-lock is off.  Return S."
+  (let ((i 0) (len (length s)))
+    (while (< i len)
+      (let ((next (next-single-property-change i 'face s len))
+            (f (get-text-property i 'face s)))
+        (when f (put-text-property i next 'font-lock-face f s))
+        (setq i next))))
+  s)
+
 (defun mate--say (text &optional face)
   "Insert TEXT above the prompt in the harness, in FACE.
 FACE is a face or a list of faces (earlier ones win)."
@@ -1119,6 +1134,7 @@ FACE is a face or a list of faces (earlier ones win)."
             ;; One by one, so the property stays a flat list of faces.
             (dolist (f (if (and (consp face) (not (keywordp (car face)))) face (list face)))
               (when f (add-face-text-property 0 (length s) f t s)))
+            (mate--font-lock-proof s)
             (insert-before-markers s)))
         ;; `insert-before-markers' also drags a window start sitting at the
         ;; prompt below the new text; put it back so the text stays visible.
