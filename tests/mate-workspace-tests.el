@@ -1544,5 +1544,20 @@ reaches the user's real trash."
                 "Never move, rename, copy or delete files of the workspace with a RUN shell command"))
     (should (string-match-p (regexp-quote re) mate--rules))))
 
+(ert-deftest mate-ws-read-round-prose-has-ai-reply-face ()
+  ;; The prose shown before a READ round is an AI reply too.
+  (mate-ws-test-with-loop "chapters/intro.tex"
+    (insert "check data.tex first")
+    (mate-send)
+    (mate-ws-test--reply requests "Let me look.\n<<<READ\npath: chapters/methods/data.tex lines 1-2\nREAD>>>")
+    (with-current-buffer mate--harness
+      (let* ((s (buffer-string))
+             (beg (string-search "ai> Let me look." s))
+             (end (string-search "-- AI reads" s)))
+        (should (and beg end))
+        (cl-loop for i from beg below end
+                 do (should (memq 'mate-ai-reply (ensure-list (get-text-property i 'face s)))))
+        (should-not (memq 'mate-ai-reply (ensure-list (get-text-property end 'face s))))))))
+
 (provide 'mate-workspace-tests)
 ;;; mate-workspace-tests.el ends here

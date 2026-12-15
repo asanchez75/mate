@@ -1821,5 +1821,68 @@ JSON-MORE is the JSON text of \"more\" (default true)."
                 "Stop as soon as you have the answer" "If no output arrived, say you do not know"))
     (should (string-match-p (regexp-quote re) mate--rules))))
 
+;;;; The background of the AI's replies
+
+(defun mate-test--has-face (face pos &optional object)
+  "Non-nil if the face property at POS (in OBJECT) is or holds FACE."
+  (let ((f (get-text-property pos 'face object)))
+    (if (listp f) (memq face f) (eq f face))))
+
+(defun mate-test--line-span (re s)
+  "Return (BEG . END) of the line of S matching RE, END after its newline."
+  (should (string-match (concat "^" re) s))
+  (let ((beg (match-beginning 0)))
+    (cons beg (1+ (or (string-search "\n" s beg) (1- (length s)))))))
+
+(ert-deftest mate-ai-reply-face-inherits-org-block ()
+  (should (facep 'mate-ai-reply))
+  (should (eq (face-attribute 'mate-ai-reply :inherit) 'org-block))
+  (should (eq (face-attribute 'mate-ai-reply :extend) t))
+  (should (assq 'mate-ai-reply (get 'mate 'custom-group))))
+
+(ert-deftest mate-ai-reply-face-follows-org-block ()
+  ;; A theme switch changes `org-block'; the reply face resolves to it.
+  (let ((old (face-attribute 'org-block :background)))
+    (unwind-protect
+        (progn
+          (set-face-attribute 'org-block nil :background "#123456")
+          (should (equal (face-attribute 'mate-ai-reply :background nil t) "#123456"))
+          (set-face-attribute 'org-block nil :background "#abcdef")
+          (should (equal (face-attribute 'mate-ai-reply :background nil t) "#abcdef")))
+      (set-face-attribute 'org-block nil :background old))))
+
+(ert-deftest mate-ai-reply-covers-whole-reply-and-tables ()
+  (mate-test-with-buffer "canvas text\n"
+    (let* ((reply (concat "Intro line.\n" mate-test--table
+                          "\n\nA long last line " (make-string 200 ?x)))
+           (s (mate-test--finish (current-buffer) reply))
+           (beg (string-search "ai> Intro" s))
+           (end (string-search "-- no edits" s)))
+      (should (and beg end))
+      ;; Every character of the reply, its table and newlines included.
+      (cl-loop for i from beg below end
+               do (should (mate-test--has-face 'mate-ai-reply i s)))
+      (should (eq (aref s (1- end)) ?\n))
+      ;; Faces inside the table still come first, so they still show.
+      (let* ((bar (string-search "│" s beg))
+             (f (get-text-property bar 'face s)))
+        (should (memq 'shadow f))
+        (should (< (cl-position 'shadow f) (cl-position 'mate-ai-reply f))))
+      (let ((cmd (string-search "dired-find-file" s beg)))
+        (should (mate-test--has-face 'font-lock-constant-face cmd s)))
+      ;; The status line below is untouched.
+      (let ((span (mate-test--line-span "-- no edits" s)))
+        (cl-loop for i from (car span) below (cdr span)
+                 do (should-not (mate-test--has-face 'mate-ai-reply i s)))))))
+
+(ert-deftest mate-ai-reply-not-on-you-line ()
+  (mate-test-with-harness
+    (insert "fix it")
+    (mate-send)
+    (let* ((s (buffer-string))
+           (span (mate-test--line-span "you> fix it" s)))
+      (cl-loop for i from (car span) below (cdr span)
+               do (should-not (mate-test--has-face 'mate-ai-reply i s))))))
+
 (provide 'mate-tests)
 ;;; mate-tests.el ends here

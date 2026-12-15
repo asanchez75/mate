@@ -26,6 +26,7 @@ You also need the agent: `npm install -g @agentclientprotocol/claude-agent-acp`.
 
 - Each request sends the canvas text plus your sentence to the agent (and, with a workspace, a map of the folder; see "Workspace"). Its own tools are switched off and MCP tools are hidden, so it cannot touch files.
 - Markdown tables in the AI's answer are shown with aligned columns, fitted to the harness width when the reply arrives (long cells wrap inside their column); backticks and `**` inside tables become colours. This is display only. Other Markdown, and tables that do not parse cleanly, show as written.
+- The AI's replies (`ai>` lines, wrapped lines and tables) have the background of Org source blocks, through the face `mate-ai-reply`, which inherits from `org-block` and so follows your theme; `you>` and `--` lines keep the normal background. Change it with `M-x customize-face RET mate-ai-reply`. mate loads only Org's face definitions (`org-faces`), not Org itself. Without a theme, `org-block` has no background, so the replies look as before.
 - It replies with SEARCH/REPLACE blocks. Emacs applies a block only if its SEARCH text occurs exactly once in the canvas, so your hand edits are never overwritten. Skipped blocks are reported in the harness. Trust that report over the AI's wording, which may claim success. An empty canvas (a new, 0-char file) can be filled: the AI then sends a block with an empty SEARCH text, which Emacs accepts only when the whole buffer is empty; in any other buffer an empty SEARCH is refused.
 
 ## What the AI learns about earlier steps

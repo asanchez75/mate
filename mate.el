@@ -66,11 +66,28 @@
 (require 'json)
 (require 'acp)
 (require 'mate-workspace)
+;; Only Org's face definitions (with org-macs and org-version), not Org
+;; itself: `mate-ai-reply' inherits from `org-block'.
+(require 'org-faces)
 
 (defgroup mate nil
   "Conversational harness that edits the other window's buffer."
   :group 'tools
   :prefix "mate-")
+
+(defface mate-ai-reply
+  '((t :inherit org-block :extend t))
+  "Face added to the AI's replies (\"ai>\") in the harness.
+It inherits from `org-block', so the reply has the background of Org
+source blocks in the current theme, and follows theme changes.  The
+text keeps the colour of `font-lock-doc-face'; only the background
+comes from this face.  Change it with \\[customize-face]."
+  :group 'mate)
+
+(defconst mate--ai-reply-faces '(font-lock-doc-face mate-ai-reply)
+  "Faces of the AI's reply in the harness: text colour, then background.
+`font-lock-doc-face' comes first so its foreground wins over the grey
+that `org-block' inherits from `shadow' when no theme is loaded.")
 
 (defcustom mate-agent-command '("claude-agent-acp")
   "Command (and arguments) that starts the ACP agent."
@@ -1076,7 +1093,7 @@ OUTSIDE is the number of applied edits that fell outside the selection."
        (list (cons (concat (if (and (string-prefix-p "|" prose) (not (string-prefix-p "|" shown)))
                                "ai>\n" "ai> ")
                            shown)
-                   'font-lock-doc-face)))
+                   mate--ai-reply-faces)))
      (cond
       ((and (null blocks) (string-match-p "<<<<<<<\\|>>>>>>> REPLACE" reply))
        (list (cons "-- the reply had an edit marker but no complete block; nothing applied" 'warning)))
@@ -1457,7 +1474,8 @@ request\", and a missing output is noted as not captured."
 ;;;; Harness buffer
 
 (defun mate--say (text &optional face)
-  "Insert TEXT above the prompt in the harness, in FACE."
+  "Insert TEXT above the prompt in the harness, in FACE.
+FACE is a face or a list of faces (earlier ones win)."
   (when (buffer-live-p mate--harness)
     (with-current-buffer mate--harness
       (let* ((inhibit-read-only t)
@@ -1468,7 +1486,9 @@ request\", and a missing output is noted as not captured."
           (goto-char at)
           ;; Append FACE so faces inside TEXT (rendered tables) still show.
           (let ((s (concat text "\n")))
-            (when face (add-face-text-property 0 (length s) face t s))
+            ;; One by one, so the property stays a flat list of faces.
+            (dolist (f (if (and (consp face) (not (keywordp (car face)))) face (list face)))
+              (when f (add-face-text-property 0 (length s) f t s)))
             (insert-before-markers s)))
         ;; `insert-before-markers' also drags a window start sitting at the
         ;; prompt below the new text; put it back so the text stays visible.
@@ -1695,7 +1715,7 @@ the busy flag is cleared and SCOPE freed."
         (let ((prose (mate--prose reply)))
           (unless (string-empty-p prose)
             (mate--say (concat "ai> " (mate--render-tables prose (mate--harness-width)))
-                       'font-lock-doc-face))
+                       mate--ai-reply-faces))
           (let* ((ans (mate-workspace-read-answer mate--workspace items round))
                  (chars (plist-get ans :chars))
                  (what (string-join (plist-get ans :report) "; "))
