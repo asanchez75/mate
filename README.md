@@ -8,12 +8,24 @@ Chat with an AI that edits the buffer in the other window, from an Eshell-style 
 2. In the new window, run `M-x mate`. The other window's buffer is the **canvas**.
 3. Type a sentence, press `RET`. The AI edits the canvas. You can keep editing by hand.
 
-Install (from a checkout):
+Install with [straight.el](https://github.com/radian-software/straight.el):
 
 ```elisp
-(add-to-list 'load-path "/path/to/mate")
-(add-to-list 'load-path "/path/to/acp.el")   ; acp.el >= 0.14
+(straight-use-package
+ '(acp :type git :host github :repo "xenodium/acp.el"))   ; acp.el >= 0.14
+(straight-use-package
+ '(mate :type git :host github :repo "asanchez75/mate"))
 (require 'mate)
+```
+
+Or with `use-package`:
+
+```elisp
+(use-package acp
+  :straight (:host github :repo "xenodium/acp.el"))
+(use-package mate
+  :straight (:host github :repo "asanchez75/mate")
+  :commands mate)
 ```
 
 Also needed: `npm install -g @agentclientprotocol/claude-agent-acp` (uses your Claude login by default; see `mate-agent-command`, `mate-agent-environment`).
