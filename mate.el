@@ -1198,6 +1198,20 @@ git add) does not update them by itself."
 
 ;;;; Harness buffer
 
+(defun mate--harness-font-lock ()
+  "Keep font-lock from reading the harness as a program.
+The harness holds prose and quoted code: an unclosed quote in a shown
+form (one cut with \"...\") made font-lock paint everything after it
+as a string, hiding the reply faces.  No keywords and no syntactic
+fontification: mate puts its faces in itself.  Set in
+`font-lock-defaults' too, for when font-lock turns on later; font-lock
+reads it once per buffer, so if on already it is set directly and the
+buffer is redrawn."
+  (setq-local font-lock-defaults '(nil t))
+  (setq-local font-lock-keywords-only t)
+  (when font-lock-mode
+    (font-lock-flush)))
+
 (defun mate--font-lock-proof (s)
   "Copy each `face' run of the string S to `font-lock-face', in place.
 When font-lock is on in the harness (as with `global-font-lock-mode' in
@@ -2848,6 +2862,7 @@ window is the canvas the AI edits; with more windows, choose it with
       (push (cons 'mate-mode mate-map) minor-mode-overriding-map-alist)
       (mate--bind-evil-keys)
       (setq-local header-line-format '(:eval (mate--header)))
+      (mate--harness-font-lock)
       (add-hook 'kill-buffer-hook #'mate--on-kill nil t)
       (mate--say "Type a request and press RET. C-c C-c cancels." 'shadow)
       (when (and (cddr (window-list nil 'never))

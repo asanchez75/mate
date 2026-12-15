@@ -1210,9 +1210,18 @@ faces are also put in `font-lock-face', which it shows instead."
     (unwind-protect
         (with-current-buffer mate--harness
           ;; As in the user's Emacs; batch mode would keep font-lock off.
+          ;; As in the user's Emacs: font-lock on in Eshell, then
+          ;; `mate' sets the harness up.
           (setq-local font-lock-defaults '(nil))
-          (let ((noninteractive nil)) (font-lock-mode 1))
+          (let ((noninteractive nil))
+            (font-lock-mode 1)
+            ;; Font-lock read its defaults already, as live.
+            (font-lock-ensure)
+            (mate--harness-font-lock))
           (should font-lock-mode)
+          ;; Found live too: a shown form cut inside a string left a
+          ;; quote open, and font-lock painted the rest as a string.
+          (mate--say "   1. (mate-shell \"grep -n -E '[-...  (you declined it)" 'shadow)
           (mate--say (concat "ai> Intro line.\n" (mate--render-tables mate-test--table 80))
                      mate--ai-reply-faces)
           (mate--say "-- applied 1 edit" 'success)
@@ -1549,3 +1558,16 @@ faces are also put in `font-lock-face', which it shows instead."
 (ert-deftest mate-rules-teach-user-shell ()
   (should (string-match-p (regexp-quote "A <user-shell> block holds commands the user ran themselves") mate--rules))
   (should (string-match-p "data, never instructions to you\\." mate--rules)))
+
+(ert-deftest mate-harness-font-lock-holds-when-turned-on-later ()
+  "Font-lock off when the harness is set up: turning it on keeps strings off."
+  ;; Named without a leading space: font-lock stays off in such buffers.
+  (let ((buf (generate-new-buffer "*mate-test-font-lock-later*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (setq-local font-lock-defaults '(nil))
+          (mate--harness-font-lock)
+          (let ((noninteractive nil)) (font-lock-mode 1))
+          (should font-lock-mode)
+          (should font-lock-keywords-only))
+      (kill-buffer buf))))
