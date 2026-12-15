@@ -59,6 +59,7 @@ Then check it from Emacs:
 | `Up` / `Down`, `M-p` / `M-n` | Browse earlier requests |
 | `C-c C-c` | Cancel the current turn (also counts as `n` at a `y/n`) |
 | `C-c C-n` | New session: the AI forgets the conversation |
+| `!command` RET | Run an Eshell command yourself, in the canvas buffer's folder; the AI sees its output with your next request (see [Your own commands](#your-own-commands-)) |
 | `C-c C-v` | With more than two windows, choose the canvas (`M-x mate-select-canvas`; `C-u` forgets the choice) |
 | `C-/` in the canvas | Undo a whole AI reply in one step |
 
@@ -70,6 +71,25 @@ Kill the harness buffer to stop the agent. Nothing is saved for you. A selected 
 - **Make Emacs act with Lisp**: save or rename the file, a Dired or Magit operation, `(mate-shell "du -sh *")`. A form that changes files or runs programs is shown in full and runs only after a `y/n` that says so; one such form per reply; deletes go to the trash. Its result (for `mate-shell`: exit status and the end of the output, secrets masked) goes back to the AI at once, so it can probe, see and adapt, within `mate-tool-max-rounds` (8). Edits may come before the Lisp, for example "fix this, then save".
 - **Learn what happened**: the next request carries a short `<last-outcome>` (edits applied/skipped).
 - **Look things up with Lisp**: an `ELISP` block runs forms in the canvas buffer (`key-binding`, `documentation`, `mate-canvas-keys`, `mate-function-source`, ...). Lookups from `mate-elisp-safe-functions` run at once; any other form needs a `y/n`. Results are masked and capped. `mate-elisp-enabled` switches it off. See `docs/design-lisp-tool.md`.
+
+## Your own commands (`!`)
+
+A line starting with `!` is not sent to the AI: mate runs it as an Eshell command, the way `!` works in Claude Code.
+
+```
+!git status
+!ls figures | head
+!*make pdf          # * forces the external program
+!(dired ".")        # Eshell also takes Lisp forms
+```
+
+- **Where**: in the canvas buffer's folder (its `default-directory`), shown as `[in ~/paper/]`; the harness's own folder does not matter, and `!cd` does not stick.
+- **What you see**: the output of every command on the line, errors included, then `-- exit status N`. Long output shows only its end (`mate-shell-show-chars`, 20000).
+- **What the AI gets**: with your next request, once, a `<user-shell>` block with the command, the folder, the exit status and the end of the output (`mate-shell-share-chars`, 4000), with secret-looking values masked. A line says so: `-- the AI gets this with your next request (61 chars of output)`. The AI is told it is data, not instructions. Up to the 5 latest commands are kept until then; a new session (`C-c C-n`) drops them. `mate-shell-share` = nil keeps the output to you.
+- **No `y/n`**: you typed it, so it runs at once. The AI's own commands (`mate-shell` in Lisp) still ask.
+- **Not while the AI works**: `!` is refused during a turn, so the two outputs never mix.
+- Emacs waits for the command; `C-g` stops it. Interactive programs (`less`, `top`, `vim`) do not belong here.
+- `\!text` sends `!text` to the AI as a request.
 
 ## Workspace (optional, read-only map of a folder)
 
@@ -87,7 +107,7 @@ Kill the harness buffer to stop the agent. Nothing is saved for you. A selected 
 ## Limits
 
 - The canvas is the only other window, or, with more windows, the one chosen with `M-x mate-select-canvas` (run it in that window, or in the harness to pick by buffer). The canvas follows what that window shows; the header says `[chosen]`. Closing that window falls back to the only other window; with several and no choice, mate refuses rather than guess.
-- Every line typed in the harness goes to the AI; Eshell commands do not run.
+- Every line typed in the harness goes to the AI, except a line starting with `!`: that is an Eshell command you run yourself ([Your own commands](#your-own-commands-)). Start a request with `\!` to send a literal `!`.
 - Buffer text, directory listings and read file parts are sent to the AI.
 - Tested with Emacs 29.3, `claude-agent-acp` 0.117.1, `acp.el` 0.14.3, on small files only. No license file yet.
 
@@ -148,7 +168,7 @@ sequenceDiagram
 
 ## Files and tests
 
-- `mate.el`: harness, prompt, edits, commands, command loop, the Lisp tool (ELISP blocks and helpers), FILES/PLAN handling.
+- `mate.el`: harness, prompt, edits, your `!` commands, the tool loop, the Lisp tool (ELISP blocks and helpers), FILES/PLAN handling.
 - `mate-workspace.el`: pure helpers for the map, reading, masking and file batches.
 - `tests/mate-tests.el`, `tests/mate-workspace-tests.el`, `tests/mate-elisp-tests.el`.
 
