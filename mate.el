@@ -290,6 +290,15 @@ cannot reach into a following block.")
 (defvar mate--session nil)
 (defvar mate--state nil "One of nil, `starting', `ready'.")
 (defvar mate--busy nil "Non-nil while a request is in flight.")
+(defvar mate--started nil
+  "When the request in flight was sent (a `float-time'), or nil.
+Its Lisp rounds count as the same request.")
+(defvar mate--last-activity nil
+  "When the agent last sent anything, or a round was sent (a `float-time').")
+(defvar mate--tick-timer nil
+  "Timer redrawing the header and mode lines once a second while busy.")
+(defconst mate--quiet-seconds 60
+  "Seconds without output from the agent after which the header says so.")
 (defvar mate--text "" "Reply text collected so far.")
 (defvar mate--last-sent nil
   "Alist of what was last sent in this session, to avoid resending it unchanged.
@@ -1256,9 +1265,72 @@ FACE is a face or a list of faces (earlier ones win)."
     (goto-char (point-max))
     (insert (format-time-string "%H:%M:%S ") (apply #'format fmt args) "\n")))
 
+(defun mate--duration (seconds)
+  "Return SECONDS as 42s or 3m05s."
+  (let ((n (max 0 (floor seconds))))
+    (if (< n 60) (format "%ds" n) (format "%dm%02ds" (/ n 60) (% n 60)))))
+
+(defun mate--status ()
+  "Return what mate is doing, for the start of the header."
+  (cond (mate--asking "? waiting for your y/n")
+        (mate--busy
+         (let* ((now (float-time))
+                (quiet (and mate--last-activity (- now mate--last-activity))))
+           (concat (format "... working %s" (mate--duration (- now (or mate--started now))))
+                   (if (> mate--round 0) (format " (Lisp round %d)" mate--round) "")
+                   (cond ((null quiet) "")
+                         ((>= quiet mate--quiet-seconds)
+                          (format ", no output for %s; C-c C-c cancels" (mate--duration quiet)))
+                         ((>= quiet 10) (format ", last output %s ago" (mate--duration quiet)))
+                         (t "")))))
+        ((eq mate--state 'ready) "ready")
+        ((eq mate--state 'starting) "agent starting")
+        (mate--session-lost "agent off (session lost; the next request starts a new one)")
+        (t "agent off")))
+
+(defun mate--mode-line ()
+  "Return the mode-line note shown in every window while mate works."
+  (cond ((not (buffer-live-p mate--harness)) "")
+        (mate--asking " mate: y/n?")
+        (mate--busy (format " mate: %s" (mate--duration (- (float-time) (or mate--started (float-time))))))
+        (t "")))
+
+(defconst mate--mode-line-entry '(:eval (mate--mode-line))
+  "The entry `mate' adds to `global-mode-string'.")
+
+(defun mate--start-ticking ()
+  "Redraw the status once a second until mate is no longer busy."
+  (unless (timerp mate--tick-timer)
+    (setq mate--tick-timer (run-with-timer 1 1 #'mate--tick))))
+
+(defun mate--tick ()
+  "Redraw the status; stop when nothing is in flight.
+What is shown comes from mate's state, not from this timer: a timer
+left running could only redraw, never claim work."
+  (if (and mate--busy (buffer-live-p mate--harness))
+      (force-mode-line-update t)
+    (mate--stop-ticking)
+    (force-mode-line-update t)))
+
+(defun mate--stop-ticking ()
+  "Cancel the status timer, and any other left calling `mate--tick'."
+  (cancel-function-timers #'mate--tick)
+  (setq mate--tick-timer nil))
+
+(defun mate--end-clock ()
+  "Say how long the request took, and stop the clock."
+  (when mate--started
+    (mate--say (format "-- %s %s" (if mate--cancelled "cancelled after" "done in")
+                       (mate--duration (- (float-time) mate--started)))
+               'shadow))
+  (setq mate--started nil mate--last-activity nil)
+  (mate--stop-ticking))
+
 (defun mate--header ()
-  "Header line for the harness."
-  (format " canvas: %s%s   agent: %s"
+  "Header line for the harness: what mate is doing first, so a narrow
+window still shows it."
+  (format " %s | canvas: %s%s"
+          (mate--status)
           (condition-case err
               (let ((c (mate--canvas)))
                 (concat (buffer-name c)
@@ -1270,14 +1342,7 @@ FACE is a face or a list of faces (earlier ones win)."
             (user-error (concat "(" (error-message-string err) ")")))
           (if mate--plan
               (format "   plan %d/%d" (seq-count #'car mate--plan) (length mate--plan))
-            "")
-          (cond (mate--asking "waiting for your y/n")
-                ((and mate--busy (> mate--round 0)) (format "working (Lisp round %d)" mate--round))
-                (mate--busy "working")
-                ((eq mate--state 'ready) "ready")
-                ((eq mate--state 'starting) "starting")
-                (mate--session-lost "off (session lost; the next request starts a new one)")
-                (t "off"))))
+            "")))
 
 ;;;; Agent connection
 
@@ -1293,6 +1358,7 @@ A session that existed is marked lost (see `mate--session-lost')."
         mate--last-sent nil mate--confirmed nil
         mate--outcome nil mate--files-result nil mate--user-shell nil
         mate--cancelled nil mate--round 0 mate--read-chars 0
+        mate--started nil mate--last-activity nil
         mate--turn (1+ mate--turn)))
 
 (defconst mate--forgotten
@@ -1353,7 +1419,9 @@ killed harness never reports a death."
                         (mate--agent-gone event)))))))
 
 (defun mate--on-notification (note)
-  "Collect agent message text from NOTE."
+  "Collect agent message text from NOTE.
+Any notification counts as a sign of life for the header."
+  (setq mate--last-activity (float-time))
   (let ((upd (map-nested-elt note '(params update))))
     (when (equal (map-elt upd 'sessionUpdate) "agent_message_chunk")
       (setq mate--text
@@ -1492,6 +1560,7 @@ whatever happens."
         (when mate--outcome
           (mate--log "outcome noted for the next request (%d chars): %S"
                      (length (mate--outcome-text)) mate--outcome))
+        (mate--end-clock)
         (setq mate--busy nil mate--asking nil)
         (when scope (mate--free-scope scope))))))
   (force-mode-line-update t))
@@ -1940,6 +2009,7 @@ happened to the edits is noted for the next request."
               (setq sent t)))))
       (unless sent
         (when edits (mate--note edits))
+        (mate--end-clock)
         (setq mate--busy nil mate--round 0)
         (when scope (mate--free-scope scope))
         (force-mode-line-update t)))))
@@ -2493,7 +2563,10 @@ window other than the harness."
 (defun mate--dispatch (canvas prompt &optional scope round)
   "Send PROMPT about CANVAS to the agent, starting it if needed.
 SCOPE and ROUND (ELISP rounds served so far) are passed on to `mate--finish'."
-  (setq mate--busy t mate--text "" mate--round (or round 0))
+  (setq mate--busy t mate--text "" mate--round (or round 0)
+        mate--started (or mate--started (float-time))
+        mate--last-activity (float-time))
+  (mate--start-ticking)
   (let* ((turn mate--turn)
          (send (lambda ()
                 (acp-send-request
@@ -2920,6 +2993,8 @@ window is the canvas the AI edits; with more windows, choose it with
       (push (cons 'mate-mode mate-map) minor-mode-overriding-map-alist)
       (mate--bind-evil-keys)
       (setq-local header-line-format '(:eval (mate--header)))
+      (unless (member mate--mode-line-entry global-mode-string)
+        (setq global-mode-string (append global-mode-string (list mate--mode-line-entry))))
       (mate--harness-font-lock)
       (add-hook 'kill-buffer-hook #'mate--on-kill nil t)
       (mate--say "Type a request and press RET. C-c C-c cancels." 'shadow)
@@ -2939,6 +3014,9 @@ window is the canvas the AI edits; with more windows, choose it with
 (defun mate--on-kill ()
   "Stop the agent when the harness is killed."
   (mate--stop)
+  (mate--stop-ticking)
+  (setq global-mode-string (delete mate--mode-line-entry global-mode-string)
+        mate--started nil mate--last-activity nil)
   (setq mate--harness nil mate--plan nil mate--files-result nil mate--chosen-window nil
         mate--outcome nil mate--session-lost nil mate--user-shell nil))
 

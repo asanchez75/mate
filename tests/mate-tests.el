@@ -1125,6 +1125,7 @@ was freed.  No agent is started."
             (mate--cancelled nil) (mate--round 0) (mate--read-chars 0) (mate--text "")
             (mate--confirmed nil) (mate--outcome nil) (mate--files-result nil)
             (mate--plan nil) (mate--asking nil) (mate--turn 0) (mate--session-lost nil)
+            (mate--started nil) (mate--last-activity nil) (mate--tick-timer nil)
             (mate--harness (let ((eshell-buffer-name " *mate-test-harness*")
                                  (eshell-banner-message ""))
                              (save-window-excursion (eshell t)))))
@@ -1144,6 +1145,7 @@ was freed.  No agent is started."
                (goto-char (point-max))
                ,@body))
          (when (buffer-live-p mate--harness) (kill-buffer mate--harness))
+         (mate--stop-ticking)
          (when (buffer-live-p canvas)
            (with-current-buffer canvas (set-buffer-modified-p nil))
            (kill-buffer canvas))))))
@@ -1294,7 +1296,7 @@ faces are also put in `font-lock-face', which it shows instead."
     (should (string-match-p "changes files or runs programs, in a.txt\\? (mate-shell" (car asked)))
     (should (= (length requests) 2))
     (should mate--busy)
-    (should (string-match-p "working (Lisp round 1)" (mate--header)))
+    (should (string-match-p "\\` \\.\\.\\. working [0-9]+s (Lisp round 1) | canvas: " (mate--header)))
     (let ((p (mate-test--sent-text (car requests))))
       (should (string-match-p "\\`<elisp round=\"1\">\n<result form=\"1\">exit status 3; Output:\nno-javac-here</result>" p))
       ;; No canvas, no request text: only the result and the footer.
@@ -1571,3 +1573,65 @@ faces are also put in `font-lock-face', which it shows instead."
           (should font-lock-mode)
           (should font-lock-keywords-only))
       (kill-buffer buf))))
+
+;;;; Knowing whether mate is still working
+
+(ert-deftest mate-status-comes-first-with-a-clock ()
+  (mate-test-with-loop
+    (insert "first request")
+    (mate-send)
+    (should mate--busy)
+    (should (timerp mate--tick-timer))
+    ;; First in the header, so a narrow window still shows it.
+    (should (string-match-p "\\` \\.\\.\\. working [0-9]s | canvas: a.txt" (mate--header)))
+    (should (string-match-p "\\` mate: [0-9]s\\'" (mate--mode-line)))
+    ;; Time comes from the state, not the timer.
+    (setq mate--started (- (float-time) 83) mate--last-activity (- (float-time) 20))
+    (should (string-match-p "\\` \\.\\.\\. working 1m2[34]s, last output 2[01]s ago |" (mate--header)))
+    (setq mate--last-activity (- (float-time) 75))
+    (should (string-match-p "no output for 1m1[56]s; C-c C-c cancels |" (mate--header)))
+    ;; Any notification from the agent is a sign of life.
+    (mate--on-notification '((params (update (sessionUpdate . "agent_thought_chunk")))))
+    (should-not (string-match-p "output" (mate--header)))
+    ;; Waiting for you is not waiting for the AI.
+    (let ((mate--asking t))
+      (should (string-match-p "\\` \\? waiting for your y/n |" (mate--header)))
+      (should (equal (mate--mode-line) " mate: y/n?")))
+    (mate-test--answer requests "Done.")
+    (should-not mate--busy)
+    (should (string-match-p "^-- done in 1m2[34]s$" (mate-test--harness-text)))
+    (should (string-match-p "\\` ready |" (mate--header)))
+    (should (equal (mate--mode-line) ""))
+    (should-not mate--tick-timer)
+    (should-not (seq-find (lambda (tm) (eq (timer--function tm) #'mate--tick)) timer-list))))
+
+(ert-deftest mate-status-clock-spans-lisp-rounds-and-cancel ()
+  (mate-test-with-loop
+    (insert "look it up")
+    (mate-send)
+    (setq mate--started (- (float-time) 30))
+    (mate-test--answer requests "Checking.\n<<<ELISP\n(list 1 2)\nELISP>>>")
+    ;; The Lisp round goes on: same request, same clock, no end line yet.
+    (should mate--busy)
+    (should-not (string-match-p "-- done in" (mate-test--harness-text)))
+    (should (string-match-p "working 3[01]s (Lisp round 1)" (mate--header)))
+    (mate-cancel)
+    (mate-test--answer requests "Stopped.")
+    (should (string-match-p "^-- cancelled after 3[01]s$" (mate-test--harness-text)))
+    (should-not mate--started)))
+
+(ert-deftest mate-status-a-stray-timer-claims-nothing ()
+  (mate-test-with-loop
+    ;; A timer left behind finds nothing in flight: it stops itself.
+    (let ((tm (run-with-timer 60 1 #'mate--tick)))
+      (mate--tick)
+      (should-not (memq tm timer-list))
+      (should (string-match-p "\\` ready |" (mate--header))))))
+
+(ert-deftest mate-status-mode-line-entry-removed-with-the-harness ()
+  (let ((global-mode-string (list "x" mate--mode-line-entry))
+        (mate--harness (generate-new-buffer "*mate-test-kill*"))
+        (mate--client nil) (mate--session nil))
+    (with-current-buffer mate--harness (mate--on-kill))
+    (kill-buffer mate--harness)
+    (should (equal global-mode-string '("x")))))

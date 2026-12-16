@@ -65,6 +65,8 @@ Then check it from Emacs:
 
 Kill the harness buffer to stop the agent. Nothing is saved for you. A selected region in the canvas is sent along ("make the selection uppercase").
 
+**Is it still working?** The harness header starts with the status, so a narrow window still shows it: `... working 23s, last output 12s ago`, `? waiting for your y/n`, `ready` or `agent off`. After 60 s without any output from the agent it says `no output for 1m05s; C-c C-c cancels`. While mate works, every window's mode line shows ` mate: 23s` (` mate: y/n?` while it waits for you). Each request ends with `-- done in 23s` or `-- cancelled after 23s`; its Lisp rounds count as the same request.
+
 ## What the AI can do
 
 - **Edit the canvas** with SEARCH/REPLACE blocks. A block applies only if its SEARCH text occurs exactly once, so your hand edits are never overwritten. Skipped blocks are reported: trust that report over the AI's wording.
