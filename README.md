@@ -189,9 +189,9 @@ menu, or with nvm), give its full path; `which claude-agent-acp` in a terminal p
 mate uses your subscription login even if your shell sets `ANTHROPIC_API_KEY`. To use
 that API key instead, set `mate-agent-environment` to `nil`.
 
-### Other AIs: Codex, Antigravity, opencode, pi
+### Other AIs: Codex, Antigravity, opencode, pi, Mistral Vibe
 
-mate can use any AI program that speaks the Agent Client Protocol. Four are set up
+mate can use any AI program that speaks the Agent Client Protocol. Five are set up
 already. Install the one you want, log in with its own program once, then press
 `C-c C-a` in the harness (`M-x mate-switch-agent`) and pick its name.
 
@@ -201,6 +201,7 @@ already. Install the one you want, log in with its own program once, then press
 | `agy` | Antigravity's `agy` | `agy` | mate refuses every tool it asks to use |
 | `opencode` | [opencode](https://opencode.ai) | `opencode auth login` | an agent named `mate` with every permission denied |
 | `pi` | `npm install -g pi-acp` (and pi) | `pi`, then `/login` | pi starts with `--no-tools` |
+| `vibe` | `uv tool install mistral-vibe` | `vibe --setup` | an agent named `mate` with every tool set to never run |
 
 The switch takes effect at your next request. The new AI starts a fresh session, so it
 doesn't know the conversation so far. The mode line always names the AI in use:
@@ -212,7 +213,11 @@ quits; to keep the choice, set `mate-agent`:
 ```
 
 Each AI comes with mate's rules. Claude, Codex and pi get them in their system
-prompt. Antigravity and opencode get them through their own settings. If one of these
+prompt. Antigravity and opencode get them through their own settings. Mistral Vibe
+gets them from a Vibe home folder that belongs to mate: a temporary, private folder,
+deleted when Emacs quits. It holds an agent named `mate` (mate's rules as its prompt,
+every tool set to never run, the policy "ask") and uses Mistral Large 4. mate reads your
+`~/.vibe` only for your login and never writes to it. If one of these
 AIs still uses a tool of its own, the harness shows it as a step line, and mate refuses
 any file, terminal or permission request it makes.
 
@@ -410,7 +415,7 @@ is switched off and the buffer is that large), select a smaller part.
 | Setting | Default | What it does |
 |---|---|---|
 | `mate-agent` | `claude` | Which AI to use (`C-c C-a` switches) |
-| `mate-agents` | Claude, Codex, Antigravity, opencode, pi | How to start each AI and keep its tools off |
+| `mate-agents` | Claude, Codex, Antigravity, opencode, pi, Mistral Vibe | How to start each AI and keep its tools off |
 | `mate-agent-command` | `nil` | A full path to `claude-agent-acp`, if Emacs can't find it |
 | `mate-agent-environment` | hides `ANTHROPIC_API_KEY` | `nil` makes Claude use your API key instead of the subscription |
 | `mate-view-enabled` | `t` | `nil` stops the AI from looking at images and PDFs |
