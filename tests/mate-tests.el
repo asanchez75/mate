@@ -869,6 +869,57 @@ popup is open, they must move in it, not browse the history."
       (should (= (line-number-at-pos) 2))
       (should (equal (mate-test--input) "one\ntwo\nthree")))))
 
+(ert-deftest mate-history-keys-move-between-wrapped-rows ()
+  "A long request wraps over several rows: Up and Down move between them,
+and browse the history only from its top or bottom row.  M-p and M-n
+browse from anywhere."
+  (let ((buf (generate-new-buffer " wrapped")))
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (switch-to-buffer buf)
+          (setq-local mate--history nil truncate-lines nil line-move-visual t)
+          (insert "$ ")
+          (cl-letf (((symbol-function 'eshell-bol) (lambda () (goto-char 3))))
+            (let* ((long (mapconcat #'identity (make-list 40 "word") " "))
+                   (input (lambda () (buffer-substring-no-properties 3 (point-max)))))
+              (should (> (length long) (* 2 (window-width))))
+              (mate--remember "old request")
+              (insert long)
+              ;; No line break, yet the end is on another row than the prompt.
+              (should-not (mate--on-input-line-p t))
+              (should (mate--on-input-line-p))
+              ;; Up from the last row moves up a row, Down from a middle
+              ;; row moves down: the draft stays.  (Batch Emacs cannot
+              ;; move by screen rows, so the motions are recorded.)
+              (let ((moves nil))
+                (cl-letf (((symbol-function 'previous-line)
+                           (lambda (&rest _) (interactive) (push 'up moves)
+                             (vertical-motion -1)))
+                          ((symbol-function 'next-line)
+                           (lambda (&rest _) (interactive) (push 'down moves)
+                             (vertical-motion 1))))
+                  (mate-previous-input)
+                  (should (equal moves '(up)))
+                  (should-not (mate--on-input-line-p))
+                  (mate-next-input)
+                  (should (equal moves '(down up)))
+                  (should (mate--on-input-line-p))))
+              (should (equal (funcall input) long))
+              ;; From the top row, Up recalls the history.
+              (goto-char 5)
+              (mate-previous-input)
+              (should (equal (funcall input) "old request"))
+              (mate-next-input)
+              (should (equal (funcall input) long))
+              ;; M-p and M-n browse from any row.
+              (goto-char (point-max))
+              (mate-history-previous)
+              (should (equal (funcall input) "old request"))
+              (mate-history-next)
+              (should (equal (funcall input) long)))))
+      (kill-buffer buf))))
+
 (ert-deftest mate-history-keys-win-over-eshell-history ()
   ;; Live in emacs -Q: Eshell's history mode, loaded after mate, took <up>.
   (let ((mate--harness nil) (mate--workspace nil) (mate-workspace-folder nil)
@@ -882,8 +933,8 @@ popup is open, they must move in it, not browse the history."
           (progn
             (mate)
             (with-current-buffer mate--harness
-              (pcase-dolist (`(,key . ,cmd) '(("<up>" . mate-previous-input) ("M-p" . mate-previous-input)
-                                              ("<down>" . mate-next-input) ("M-n" . mate-next-input)
+              (pcase-dolist (`(,key . ,cmd) '(("<up>" . mate-previous-input) ("M-p" . mate-history-previous)
+                                              ("<down>" . mate-next-input) ("M-n" . mate-history-next)
                                               ("RET" . mate-send)))
                 (should (eq (key-binding (kbd key)) cmd)))))
         (when (buffer-live-p mate--harness) (kill-buffer mate--harness))

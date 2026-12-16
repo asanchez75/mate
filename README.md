@@ -259,7 +259,8 @@ In the harness:
 | Key | Action |
 |---|---|
 | `RET` | Send the request |
-| `Up` / `Down`, `M-p` / `M-n` | Earlier requests |
+| `Up` / `Down` | Earlier requests, from the top or bottom row of your request; on other rows of a long or several-line request, move the cursor |
+| `M-p` / `M-n` | Earlier requests, from anywhere in your request |
 | `C-c C-c` | Cancel the current request (also answers `n` to a question) |
 | `C-c C-n` | New conversation: the AI forgets the previous one |
 | `C-c C-a` | Switch to another AI (Codex, Antigravity, opencode, pi); it starts fresh |

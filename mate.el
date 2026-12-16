@@ -3232,15 +3232,27 @@ the prompt, so it stays there."
     (goto-char start)
     (insert text)))
 
+(defun mate--row-start (pos)
+  "Return where the row holding POS starts.
+A row is a line as the harness window shows it, wrapped, when
+`line-move-visual' is on (the default) and the harness is in a window;
+else a line of the buffer."
+  (save-excursion
+    (goto-char pos)
+    (let ((win (get-buffer-window (current-buffer))))
+      (if (and line-move-visual win)
+          (progn (vertical-motion 0 win) (point))
+        (line-beginning-position)))))
+
 (defun mate--on-input-line-p (&optional first)
-  "Return non-nil when point is on the last line of the input.
-With FIRST, on its first line instead (the prompt's line).  In a
-one-line input both are the same line."
+  "Return non-nil when point is on the last row of the input.
+With FIRST, on its first row instead (the prompt's row).  Rows are the
+lines on screen (see `mate--row-start'): a long request wrapped over
+two rows has two, like one with a line break."
   (let ((start (mate--input-start)))
     (and (>= (point) (save-excursion (goto-char start) (line-beginning-position)))
-         (not (string-match-p "\n" (if first
-                                       (buffer-substring-no-properties (min start (point)) (point))
-                                     (buffer-substring-no-properties (point) (point-max))))))))
+         (= (mate--row-start (point))
+            (mate--row-start (if first start (point-max)))))))
 
 (defun mate--popup-command (key move)
   "Return the command an open completion popup binds to KEY, or nil.
@@ -3262,31 +3274,21 @@ before them, so mate passes KEY on.  MOVE (`previous-line' or
     (if (> (length keys) 0) (vector (aref keys (1- (length keys)))) default)))
 
 (defun mate-previous-input ()
-  "Show the previous request when point is on the input's first line.
-Elsewhere (a lower line of a draft of several lines, or the
-conversation above), move up a line.  While a completion popup is
+  "Show the previous request when point is on the input's first row.
+Elsewhere (a lower row of a long or several-line request, or the
+conversation above), move up a row.  While a completion popup is
 open, its own key runs instead (see `mate--popup-command')."
   (interactive)
-  (if-let* ((popup (mate--popup-command (mate--key-pressed [up]) 'previous-line)))
+  (cond
+   ((when-let* ((popup (mate--popup-command (mate--key-pressed [up]) 'previous-line)))
       (call-interactively popup)
-    (mate--previous-input)))
-
-(defun mate--previous-input ()
-  "The history part of `mate-previous-input'."
-  (if (not (mate--on-input-line-p t))
-      (call-interactively #'previous-line)
-    (let ((next (1+ (or mate--history-pos -1))))
-      (if (>= next (length mate--history))
-          (message "Beginning of history")
-        (unless mate--history-pos
-          (setq mate--history-draft
-                (buffer-substring-no-properties (mate--input-start) (point-max))))
-        (setq mate--history-pos next)
-        (mate--show-input (nth next mate--history))))))
+      t))
+   ((not (mate--on-input-line-p t)) (call-interactively #'previous-line))
+   (t (mate-history-previous))))
 
 (defun mate-next-input ()
-  "Show the next request when point is on the input's last line.
-Elsewhere, move down a line.  While a completion popup is open, its
+  "Show the next request when point is on the input's last row.
+Elsewhere, move down a row.  While a completion popup is open, its
 own key runs instead (see `mate--popup-command')."
   (interactive)
   (cond
@@ -3294,11 +3296,29 @@ own key runs instead (see `mate--popup-command')."
       (call-interactively popup)
       t))
    ((not (mate--on-input-line-p)) (call-interactively #'next-line))
-   ((null mate--history-pos) (message "End of history"))
-   (t (let ((prev (1- mate--history-pos)))
-        (setq mate--history-pos (and (>= prev 0) prev))
-        (mate--show-input
-         (if (>= prev 0) (nth prev mate--history) mate--history-draft))))))
+   (t (mate-history-next))))
+
+(defun mate-history-previous ()
+  "Show the previous request, wherever point is."
+  (interactive)
+  (let ((next (1+ (or mate--history-pos -1))))
+    (if (>= next (length mate--history))
+        (message "Beginning of history")
+      (unless mate--history-pos
+        (setq mate--history-draft
+              (buffer-substring-no-properties (mate--input-start) (point-max))))
+      (setq mate--history-pos next)
+      (mate--show-input (nth next mate--history)))))
+
+(defun mate-history-next ()
+  "Show the next request (or the draft), wherever point is."
+  (interactive)
+  (if (null mate--history-pos)
+      (message "End of history")
+    (let ((prev (1- mate--history-pos)))
+      (setq mate--history-pos (and (>= prev 0) prev))
+      (mate--show-input
+       (if (>= prev 0) (nth prev mate--history) mate--history-draft)))))
 
 (defun mate--remember (text)
   "Add TEXT to the history and stop browsing."
@@ -3592,8 +3612,8 @@ not served."
   "RET" #'mate-send
   "<up>" #'mate-previous-input
   "<down>" #'mate-next-input
-  "M-p" #'mate-previous-input
-  "M-n" #'mate-next-input
+  "M-p" #'mate-history-previous
+  "M-n" #'mate-history-next
   "C-c C-c" #'mate-cancel
   "C-c C-n" #'mate-new-session
   "C-c C-a" #'mate-switch-agent
