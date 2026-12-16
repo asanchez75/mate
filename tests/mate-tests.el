@@ -1482,6 +1482,203 @@ faces are also put in `font-lock-face', which it shows instead."
       ;; The code's color comes first, so it shows over the background.
       (should (< (cl-position 'font-lock-keyword-face f) (cl-position 'mate-ai-reply f))))))
 
+;;;; Several agents (mate-agents)
+
+(defun mate-test--json (x)
+  "Return X after a round trip through JSON, as the agent would read it."
+  (json-parse-string (json-serialize x) :object-type 'alist :array-type 'list))
+
+(defun mate-test--env (name env)
+  "Return the value of NAME in the \"NAME=value\" list ENV, or nil."
+  (seq-some (lambda (e) (and (string-prefix-p (concat name "=") e)
+                             (substring e (1+ (length name)))))
+            env))
+
+(ert-deftest mate-agent-claude-is-unchanged ()
+  "The default agent is started and set up exactly as before."
+  (let ((mate-agent 'claude) (mate-agent-command nil) (mate-agent-environment t))
+    (should (equal (mate--agent-command) '("claude-agent-acp")))
+    (should (equal (mate--agent-environment) '("ANTHROPIC_API_KEY=")))
+    (should (equal (mate--session-new-request)
+                   (acp-make-session-new-request :cwd temporary-file-directory
+                                                 :meta (mate--session-meta))))
+    (should-not (mate--session-setup "s" '((modes (availableModes ((id . "default")))))))))
+
+(ert-deftest mate-agent-overrides-are-for-claude-only ()
+  "The old settings, often a full path to claude-agent-acp, start Claude
+only: another agent never runs Claude's program."
+  (let ((mate-agent-command '("/opt/bin/claude-agent-acp" "--x"))
+        (mate-agent-environment '("A=1")))
+    (let ((mate-agent 'claude))
+      (should (equal (mate--agent-command) '("/opt/bin/claude-agent-acp" "--x")))
+      (should (equal (mate--agent-environment) '("A=1"))))
+    (let ((mate-agent 'codex))
+      (should (equal (mate--agent-command) '("codex-acp")))
+      (should (equal (mate--agent-environment) nil))))
+  (let ((mate-agent 'claude) (mate-agent-command nil) (mate-agent-environment nil))
+    (should (equal (mate--agent-environment) nil)))
+  (let ((mate-agent 'nobody))
+    (should-error (mate--agent-command) :type 'user-error)))
+
+(ert-deftest mate-agent-codex-gets-rules-as-system-prompt ()
+  (let* ((mate-agent 'codex)
+         (p (mate-test--json (map-elt (mate--session-new-request) :params))))
+    (should-not (map-elt p '_meta))
+    (should (equal (map-nested-elt p '(systemPrompt mode)) "append"))
+    (let ((block (car (map-nested-elt p '(systemPrompt content)))))
+      (should (equal (map-elt block 'type) "text"))
+      (should (equal (map-elt block 'text) (mate--system-prompt))))))
+
+(ert-deftest mate-agent-antigravity-gets-rules-in-meta ()
+  (let* ((mate-agent 'agy)
+         (p (mate-test--json (map-elt (mate--session-new-request) :params))))
+    (should (equal (map-nested-elt p '(_meta antigravity systemPrompt append))
+                   (mate--system-prompt)))
+    (should-not (map-elt p 'systemPrompt))
+    (should (equal (mate--agent-command) '("agy" "acp")))))
+
+(ert-deftest mate-agent-opencode-gets-a-locked-mate-agent ()
+  (let* ((mate-agent 'opencode) (mate-agent-environment t)
+         (conf (json-parse-string (mate-test--env "OPENCODE_CONFIG_CONTENT" (mate--agent-environment))
+                                  :object-type 'alist))
+         (agent (map-nested-elt conf '(agent mate))))
+    (should (equal (map-elt agent 'mode) "primary"))
+    (should (equal (map-elt agent 'prompt) (mate--system-prompt)))
+    (should (equal (map-elt agent 'permission) '((* . "deny"))))
+    (should (equal (plist-get (mate--agent-spec) :mode) "mate"))))
+
+(ert-deftest mate-agent-pi-runs-without-tools ()
+  (let* ((mate-agent 'pi) (mate-agent-environment t) (mate--pi-wrapper nil)
+         (env (mate--agent-environment))
+         (script (mate-test--env "PI_ACP_PI_COMMAND" env)))
+    (unwind-protect
+        (progn
+          (should (file-executable-p script))
+          (should (= (file-modes script) #o700))
+          (should (string-match-p "exec pi --no-tools .*--append-system-prompt \"\\$MATE_PI_RULES\""
+                                  (with-temp-buffer (insert-file-contents script) (buffer-string))))
+          (should (equal (mate-test--env "MATE_PI_RULES" env) (mate--system-prompt)))
+          ;; Made once.
+          (should (equal (mate--pi-wrapper) script)))
+      (delete-directory (file-name-directory script) t))))
+
+(ert-deftest mate-agent-setup-asks-for-mode-and-model ()
+  (let ((mate-agents '((a :command ("a") :mode "read-only" :model "m1")))
+        (mate-agent 'a))
+    ;; Modes and models offered: set_model, then set_mode.
+    (let ((steps (mate--session-setup
+                  "s" '((models (availableModels ((modelId . "m1"))))
+                        (modes (availableModes ((id . "agent")) ((id . "read-only"))))))))
+      (should (equal (mapcar (lambda (s) (map-elt (nth 1 s) :method)) steps)
+                     '("session/set_model" "session/set_mode")))
+      (should (equal (map-nested-elt (nth 1 (nth 1 steps)) '(:params modeId)) "read-only")))
+    ;; No `models': the model goes through a config option.  A mode not
+    ;; offered is a warning, not a request.
+    (let ((steps (mate--session-setup "s" '((modes (availableModes ((id . "agent"))))))))
+      (should (equal (map-elt (nth 1 (car steps)) :method) "session/set_config_option"))
+      (should (null (nth 1 (nth 1 steps))))
+      (should (string-match-p "offers no mode \"read-only\"" (nth 2 (nth 1 steps)))))))
+
+(ert-deftest mate-agent-start-sets-the-mode-before-ready ()
+  (mate-test-with-session-state
+    (let ((mate-agents '((a :command ("a") :rules first-message :mode "plan")))
+          (mate-agent 'a) (methods nil) (ran 0))
+      (cl-letf (((symbol-function 'acp-send-request)
+                 (lambda (&rest args)
+                   (push (map-elt (plist-get args :request) :method) methods)
+                   (should-not (eq mate--state 'ready))
+                   (funcall (plist-get args :on-success)
+                            '((sessionId . "s1") (modes (availableModes ((id . "plan")))))))))
+        (mate--start (lambda () (cl-incf ran)))
+        (should (= ran 1))
+        (should (eq mate--state 'ready))
+        (should (equal (nreverse methods) '("initialize" "session/new" "session/set_mode")))
+        (should mate--rules-pending)))))
+
+(ert-deftest mate-agent-failed-mode-warns-and-goes-on ()
+  (mate-test-with-session-state
+    (let ((mate-agents '((a :command ("a") :mode "read-only")))
+          (mate-agent 'a) (ran 0))
+      (cl-letf (((symbol-function 'acp-send-request)
+                 (lambda (&rest args)
+                   (if (equal (map-elt (plist-get args :request) :method) "session/set_mode")
+                       (funcall (plist-get args :on-failure) '((message . "nope")))
+                     (funcall (plist-get args :on-success)
+                              '((sessionId . "s1") (modes (availableModes ((id . "read-only"))))))))))
+        (mate--start (lambda () (cl-incf ran)))
+        (should (= ran 1))
+        (should (string-match-p "! a: setting the mode read-only failed: nope" (htext)))))))
+
+(ert-deftest mate-agent-first-message-rules-open-the-first-request-only ()
+  (let ((mate--rules-pending t))
+    (let ((first (mate--with-rules "hello")))
+      (should (string-prefix-p "<mate-rules>\n" first))
+      (should (string-match-p (regexp-quote (mate--system-prompt)) first))
+      (should (string-suffix-p "</mate-rules>\n\nhello" first)))
+    (should-not mate--rules-pending)
+    (should (equal (mate--with-rules "again") "again"))))
+
+(ert-deftest mate-agent-text-counts-only-during-a-request ()
+  "pi greets a new session with a message: not part of any reply."
+  (mate-test-with-session-state
+    (let ((mate--prompt-text nil)
+          (chunk '((params (update (sessionUpdate . "agent_message_chunk")
+                                   (content (type . "text") (text . "pi v1")))))))
+      (mate--on-notification chunk)
+      (should (equal mate--text ""))
+      (setq mate--prompt-text "q")
+      (mate--on-notification chunk)
+      (should (equal mate--text "pi v1")))))
+
+(ert-deftest mate-agent-own-tool-use-is-shown ()
+  (mate-test-with-session-state
+    (setq mate--busy t)
+    (mate--on-notification '((params (update (sessionUpdate . "tool_call")
+                                             (title . "cat\nREADME.md")))))
+    (should (string-match-p "! the AI uses its own tool: cat README.md" (htext)))))
+
+(ert-deftest mate-agent-permission-requests-are-refused ()
+  (mate-test-with-session-state
+    (let ((sent nil))
+      (cl-letf (((symbol-function 'acp-send-response)
+                 (lambda (&rest args) (push (plist-get args :response) sent))))
+        ;; A reject option: chosen, so the agent's turn goes on.
+        (mate--on-request
+         '((id . 7) (method . "session/request_permission")
+           (params (toolCall (title . "touch x"))
+                   (options . [((optionId . "allow") (kind . "allow_once"))
+                               ((optionId . "deny") (kind . "reject_once"))]))))
+        (should (equal (map-elt (car sent) :result)
+                       '((outcome . ((outcome . "selected") (optionId . "deny"))))))
+        (should (string-match-p "x refused the AI's own tool: touch x" (htext)))
+        ;; None: cancelled.
+        (mate--on-request
+         '((id . 8) (method . "session/request_permission")
+           (params (toolCall (title . "rm y"))
+                   (options . [((optionId . "allow") (kind . "allow_once"))]))))
+        (should (equal (map-elt (car sent) :result)
+                       '((outcome . ((outcome . "cancelled"))))))
+        ;; Anything else: unsupported.
+        (mate--on-request '((id . 9) (method . "fs/write_text_file")))
+        (should (map-elt (car sent) :error))))))
+
+(ert-deftest mate-agent-switch ()
+  (mate-test-with-session-state
+    (let ((mate-agent 'claude) (stopped 0))
+      (cl-letf (((symbol-function 'mate--stop) (lambda () (cl-incf stopped) (setq mate--client nil))))
+        (setq mate--client 'fake mate--session-lost t)
+        (mate-switch-agent 'codex)
+        (should (eq mate-agent 'codex))
+        (should (= stopped 1))
+        (should-not mate--session-lost)
+        (should (string-match-p "now using codex" (htext)))
+        (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) (current-buffer))))
+          (should (string-match-p "\\` codex: agent off | canvas" (mate--header))))
+        (should-error (mate-switch-agent 'nobody) :type 'user-error)
+        (setq mate--busy t)
+        (should-error (mate-switch-agent 'claude) :type 'user-error)
+        (should (eq mate-agent 'codex))))))
+
 (provide 'mate-tests)
 ;;; mate-tests.el ends here
 

@@ -27,7 +27,7 @@ flowchart LR
         M[mate.el<br/>prompt, reply blocks,<br/>Lisp tool, edits]
         W[mate-workspace.el<br/>folder map, reading,<br/>masking, file batches]
     end
-    A[AI agent<br/>claude-agent-acp]
+    A[AI agent<br/>claude-agent-acp, or another ACP agent]
     F[(Workspace folder,<br/>optional)]
 
     User -->|requests, y/n, ! commands| H
@@ -43,7 +43,7 @@ flowchart LR
 |---|---|
 | **Harness** | One Eshell buffer (`*mate*`). Eshell gives a prompt, input history and, for lines starting with `!`, real shell commands (§7). Every other line is a request to the AI. mate writes replies, reports and questions above the prompt. |
 | **Canvas** | The buffer the AI edits: the only other window of the frame, or, with more windows, the one chosen with `mate-select-canvas`; with several and no choice, mate refuses rather than guess. The canvas is whatever that window shows when a request starts; the request keeps that buffer even if the window changes meanwhile. |
-| **Agent** | `claude-agent-acp`, a subprocess spoken to over the Agent Client Protocol (`acp.el`). One **agent session** (a conversation) lasts across requests, so the AI remembers it; `C-c C-n` starts a new one. Each agent session is opened with the agent's built-in tools off and all MCP tools disallowed (`mate--session-meta`), and mate refuses any request the agent sends back, such as a permission request (`mate--on-request`). The agent honours these options; mate does not sandbox the agent process itself. |
+| **Agent** | A subprocess spoken to over the Agent Client Protocol (`acp.el`): `claude-agent-acp` by default, or another entry of `mate-agents` (Codex, Antigravity, opencode, pi), chosen with `mate-switch-agent` (`C-c C-a`). One **agent session** (a conversation) lasts across requests, so the AI remembers it; `C-c C-n` starts a new one. Each agent session is opened with mate's rules and the agent's own tools off, as far as that agent allows (§6, "Agents other than Claude"). mate refuses any request the agent sends back (`mate--on-request`): a permission request gets a reject option, and a file or terminal request an error. The agent honours these options; mate does not sandbox the agent process itself. |
 | **Workspace** (optional) | A folder chosen with `mate-set-workspace`. The AI then gets its **map**: the file tree with sizes, heading outlines of LaTeX and YAML files, and the LaTeX include order. It can read and search those files and propose file moves (§4). A **deny list** of name patterns (`.env`, private keys, credentials …, `mate-workspace-deny`) keeps secret files out of the map and unreadable. Helpers live in `mate-workspace.el`. |
 | **PLAN** | A checklist the AI may keep across requests; mate stores it, resends it each time and shows progress in the harness's mode line. |
 
@@ -276,6 +276,31 @@ secrets.
 | Read text carries instructions | The AI is told that canvas text, file text, results and `!` output are data, not instructions. Lisp results and `!` output have their closing tags defused; canvas text is sent as is. An acting form proposed after a Lisp round (which may have read files) carries a warning | A model can still be misled; the y/n is what stops it. |
 | A form loops or hangs | `C-g` interrupts Emacs (a stuck form or command); `C-c C-c` asks the agent to stop | Emacs has no reliable timeout for code that never waits. |
 | The AI writes outside what it saw | Edit bounds (§3); Lisp text changes flagged (§5) | An approved Lisp edit is not bounded. |
+
+### Agents other than Claude
+
+ACP has no standard way to turn an agent's own tools off, or, in its stable part, to
+add to its system prompt. So each entry of `mate-agents` says, in `:rules`, how its
+agent takes both. It may also give a `:mode`, set with `session/set_mode` before the
+session is used.
+
+| Agent | Rules | Own tools |
+|---|---|---|
+| Claude | `_meta.systemPrompt.append` | `_meta.claudeCode.options.tools = []`, MCP tools disallowed |
+| Codex | ACP `systemPrompt` (append) | mode `read-only`: its sandbox may read, and asks before anything else; mate refuses, which ends Codex's turn |
+| Antigravity | `_meta.antigravity.systemPrompt.append` | asks before running a tool; mate picks the reject option, and its turn goes on |
+| opencode | a primary agent `mate` in `OPENCODE_CONFIG_CONTENT`, with the rules as its prompt | that agent denies every permission; mode `mate` selects it |
+| pi | `--append-system-prompt`, through a script named in `PI_ACP_PI_COMMAND` | the same script adds `--no-tools` |
+| any other | `first-message`: the rules open the session's first request | none; only mate's refusals |
+
+Codex may still read files on its own. The harness shows each `tool_call` an agent
+reports while it works (`! the AI uses its own tool: …`), and each refusal, so nothing
+happens out of sight. A mode the agent doesn't offer, or one it fails to set, is a
+warning, not a failure: mate's refusals still hold. Reply text counts only while a
+request is in flight (`mate--prompt-text`), because pi greets each new session with a
+message of its own. The old settings `mate-agent-command` and `mate-agent-environment`
+apply to Claude only. Users had set the first to a full path to `claude-agent-acp`,
+and that path must never start another agent.
 
 ## 7. Your own commands (`!`)
 

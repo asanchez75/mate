@@ -143,7 +143,8 @@ shows you is colored too. A block without a language name stays plain.
 ## Install
 
 You need Emacs 29 or newer, [acp.el](https://github.com/xenodium/acp.el) 0.14 or newer,
-and the `claude-agent-acp` program (below).
+and an AI program that speaks ACP: `claude-agent-acp` by default (below), or one of the
+[other AIs](#other-ais-codex-antigravity-opencode-pi).
 
 With [straight.el](https://github.com/radian-software/straight.el):
 
@@ -188,6 +189,52 @@ menu, or with nvm), give its full path; `which claude-agent-acp` in a terminal p
 mate uses your subscription login even if your shell sets `ANTHROPIC_API_KEY`. To use
 that API key instead, set `mate-agent-environment` to `nil`.
 
+### Other AIs: Codex, Antigravity, opencode, pi
+
+mate can use any AI program that speaks the Agent Client Protocol. Four are set up
+already. Install the one you want, log in with its own program once, then press
+`C-c C-a` in the harness (`M-x mate-switch-agent`) and pick its name.
+
+| Name | Install | Log in once with | How mate keeps its own tools off |
+|---|---|---|---|
+| `codex` | `npm install -g @agentclientprotocol/codex-acp` | `codex` (ChatGPT or API key) | read-only mode; mate refuses anything else it asks for |
+| `agy` | Antigravity's `agy` | `agy` | mate refuses every tool it asks to use |
+| `opencode` | [opencode](https://opencode.ai) | `opencode auth login` | an agent named `mate` with every permission denied |
+| `pi` | `npm install -g pi-acp` (and pi) | `pi`, then `/login` | pi starts with `--no-tools` |
+
+The switch takes effect at your next request. The new AI starts a fresh session, so it
+doesn't know the conversation so far. The mode line names any AI other than Claude:
+`codex: ready · done in 7s at 15:17`. `M-x mate-switch-agent` lasts until Emacs
+quits; to keep the choice, set `mate-agent`:
+
+```elisp
+(setq mate-agent 'codex)
+```
+
+Each AI comes with mate's rules. Claude, Codex and pi get them in their system
+prompt. Antigravity and opencode get them through their own settings. If one of these
+AIs still uses a tool of its own, the harness shows it as a step line, and mate refuses
+any file, terminal or permission request it makes.
+
+```
+  ! the AI uses its own tool: touch notes.txt
+  ✗ refused the AI's own tool: touch notes.txt (mate keeps them off)
+```
+
+To add another AI, or to give one a full path or a model, change `mate-agents`. Each
+entry gives the command, the environment, how mate's rules reach that AI, a mode and a
+model:
+
+```elisp
+(setf (alist-get 'codex mate-agents)
+      '(:command ("/home/you/.nvm/versions/node/v22.x.y/bin/codex-acp")
+        :rules system-prompt :mode "read-only" :model "gpt-6.2-sol[medium]"))
+```
+
+For an AI mate doesn't know, use `:rules first-message`: mate's rules then open the
+first request of each session. That works with any AI, but it can't turn the AI's own
+tools off; mate still refuses the AI's requests.
+
 ## Start
 
 1. Open the file you want to work on.
@@ -215,6 +262,7 @@ In the harness:
 | `Up` / `Down`, `M-p` / `M-n` | Earlier requests |
 | `C-c C-c` | Cancel the current request (also answers `n` to a question) |
 | `C-c C-n` | New conversation: the AI forgets the previous one |
+| `C-c C-a` | Switch to another AI (Codex, Antigravity, opencode, pi); it starts fresh |
 | `C-c C-v` | Choose the canvas when there are more than two windows |
 | `!command RET` | Run a command yourself (see below) |
 
@@ -286,6 +334,7 @@ request:
 | `? waiting for your y/n` | mate is waiting for your answer |
 | `ready · done in 21s at 13:47` | Done; type the next request. It says how long the last request took and when it ended, until the next one starts |
 | `agent off` | Not started yet; your next request starts it |
+| `codex: ready` | The AI isn't Claude: its name comes first |
 
 After 60 seconds with no sign of life from the AI, it says
 `no output for 1m05s; C-c C-c cancels`. While mate works, every other window's mode
@@ -322,8 +371,10 @@ is switched off and the buffer is that large), select a smaller part.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `mate-agent-command` | `("claude-agent-acp")` | How to start the agent |
-| `mate-agent-environment` | hides `ANTHROPIC_API_KEY` | `nil` uses your API key instead of the subscription |
+| `mate-agent` | `claude` | Which AI to use (`C-c C-a` switches) |
+| `mate-agents` | Claude, Codex, Antigravity, opencode, pi | How to start each AI and keep its tools off |
+| `mate-agent-command` | `nil` | A full path to `claude-agent-acp`, if Emacs can't find it |
+| `mate-agent-environment` | hides `ANTHROPIC_API_KEY` | `nil` makes Claude use your API key instead of the subscription |
 | `mate-shell-share` | `t` | `nil` keeps the output of your `!` commands from the AI |
 | `mate-elisp-enabled` | `t` | `nil` stops the AI from looking things up or acting: it then gets the whole buffer (or your selection) and can only edit |
 | `mate-confirm-chars` | `20000` | Ask before sending more than this |

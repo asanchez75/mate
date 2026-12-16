@@ -33,7 +33,8 @@
 ;; it in place, and you keep editing it by hand.  With more windows,
 ;; choose the canvas with M-x mate-select-canvas.
 ;;
-;; The AI (claude-agent-acp, spoken to over the Agent Client Protocol
+;; The AI (claude-agent-acp by default, or Codex, Antigravity, opencode
+;; or pi: see `mate-agents'; spoken to over the Agent Client Protocol
 ;; with acp.el) has no tools of its own.  It answers with blocks that
 ;; mate carries out:
 ;;  - edit blocks (SEARCH/REPLACE) change the canvas: each applies only
@@ -85,14 +86,57 @@ comes from this face.  Change it with \\[customize-face]."
 `font-lock-doc-face' comes first so its foreground wins over the grey
 that `org-block' inherits from `shadow' when no theme is loaded.")
 
-(defcustom mate-agent-command '("claude-agent-acp")
-  "Command (and arguments) that starts the ACP agent."
-  :type '(repeat string))
+(defcustom mate-agents
+  '((claude   :command ("claude-agent-acp") :env ("ANTHROPIC_API_KEY=") :rules claude)
+    (codex    :command ("codex-acp") :rules system-prompt :mode "read-only")
+    (agy      :command ("agy" "acp") :rules antigravity)
+    (opencode :command ("opencode" "acp") :rules opencode :mode "mate")
+    (pi       :command ("pi-acp") :rules pi))
+  "The AIs mate can use: an alist of (NAME . PLIST), NAME a symbol.
+Each speaks the Agent Client Protocol (ACP).  PLIST keys:
+ :command  program and arguments that start it (required);
+ :env      extra environment, as \"NAME=value\" strings;
+ :rules    how mate's rules reach the AI and its own tools are turned
+           off, one of:
+   claude         `_meta' for claude-agent-acp: rules appended to its
+                  system prompt, every built-in tool off;
+   system-prompt  the ACP `systemPrompt' of a new session (codex-acp);
+   antigravity    `_meta.antigravity.systemPrompt.append' (agy acp);
+   opencode       a primary agent \"mate\" with the rules as its prompt
+                  and every permission denied, through
+                  OPENCODE_CONFIG_CONTENT (pair it with :mode \"mate\");
+   pi             pi started with --no-tools and the rules appended to
+                  its system prompt, through PI_ACP_PI_COMMAND;
+   first-message  the rules open the first request of each session:
+                  works with any agent, but turns no tool off;
+ :mode     session mode chosen at the start, the most restricted one
+           (such as \"read-only\"); nil keeps the agent's default;
+ :model    model chosen at the start; nil keeps the agent's default.
+Whatever the agent, mate refuses every request it makes of Emacs
+(files, terminals, permissions), so its own tools cannot act there.
+A new agent needs only an entry here."
+  :type '(alist :key-type symbol :value-type plist))
 
-(defcustom mate-agent-environment '("ANTHROPIC_API_KEY=")
-  "Extra environment for the agent.
-The default blanks the API key so the agent uses your subscription login."
-  :type '(repeat string))
+(defcustom mate-agent 'claude
+  "Name of the AI mate uses, from `mate-agents'.
+Change it with \\[mate-switch-agent]."
+  :type 'symbol)
+
+(defcustom mate-agent-command nil
+  "Command (and arguments) that starts Claude, or nil.
+nil takes the :command of `claude' in `mate-agents'; a list overrides
+it, such as a full path to the program.  It applies to Claude only, as
+it did before mate knew other agents: for another agent, change its
+:command in `mate-agents'."
+  :type '(choice (const :tag "From mate-agents" nil) (repeat string)))
+
+(defcustom mate-agent-environment t
+  "Extra environment for Claude.
+t takes the :env of `claude' in `mate-agents', which blanks the API
+key so the agent uses your subscription login; a list of \"NAME=value\"
+strings overrides it, and nil adds nothing (to use your API key).  It
+applies to Claude only; another agent takes its :env in `mate-agents'."
+  :type '(choice (const :tag "From mate-agents" t) (repeat string)))
 
 (defcustom mate-block-connector-tools t
   "Non-nil: hide every MCP tool from the agent, including claude.ai connectors.
@@ -334,6 +378,16 @@ dropped when the session is lost or replaced.")
 first, for the <user-shell> block of the next one.")
 (defconst mate--user-shell-max-entries 5
   "Most `!' commands kept for the next request; older ones are dropped.")
+
+(defvar mate--rules-pending nil
+  "Non-nil when mate's rules still have to open the next request.
+Set when a session of an agent whose :rules is `first-message' starts.")
+(defvar mate--prompt-text nil
+  "The text of the request in flight, or nil.
+Reply text is collected only while it is set, so a message an agent
+sends on its own (pi greets a new session) is not taken for a reply.")
+(defvar mate--pi-wrapper nil
+  "The script that starts pi for pi-acp, made on first use, or nil.")
 
 (defvar mate--session-lost nil
   "Non-nil when a session existed and was lost (failure, dead agent).
@@ -1613,8 +1667,9 @@ Only the mode line shows it (`mate--status'), not the conversation."
 
 (defun mate--header ()
   "Header line for the harness: what mate is doing first, so a narrow
-window still shows it."
-  (format " %s | canvas: %s%s"
+window still shows it.  An AI other than Claude is named first."
+  (format " %s%s | canvas: %s%s"
+          (if (eq mate-agent 'claude) "" (format "%s: " mate-agent))
           (mate--status)
           (condition-case err
               (let ((c (mate--canvas)))
@@ -1670,6 +1725,7 @@ A session that existed is marked lost (see `mate--session-lost')."
         mate--last-sent nil mate--confirmed nil
         mate--outcome nil mate--files-result nil mate--user-shell nil
         mate--cancelled nil mate--round 0 mate--read-chars 0
+        mate--rules-pending nil mate--prompt-text nil
         mate--started nil mate--last-activity nil
         mate--turn (1+ mate--turn)))
 
@@ -1731,33 +1787,182 @@ killed harness never reports a death."
                         (mate--agent-gone event)))))))
 
 (defun mate--on-notification (note)
-  "Collect agent message text from NOTE.
-Any notification counts as a sign of life for the header."
+  "Collect agent message text from NOTE, and show the AI's own tool use.
+Any notification counts as a sign of life for the header.  Text counts
+only while a request is in flight (see `mate--prompt-text')."
   (setq mate--last-activity (float-time))
-  (let ((upd (map-nested-elt note '(params update))))
-    (when (equal (map-elt upd 'sessionUpdate) "agent_message_chunk")
-      (setq mate--text
-            (concat mate--text (or (map-nested-elt upd '(content text)) ""))))))
+  (let* ((upd (map-nested-elt note '(params update)))
+         (kind (map-elt upd 'sessionUpdate)))
+    (cond ((and (equal kind "agent_message_chunk") mate--prompt-text)
+           (setq mate--text
+                 (concat mate--text (or (map-nested-elt upd '(content text)) ""))))
+          ;; Claude's tools are off; another agent may still use its own
+          ;; (Codex reads files in its read-only sandbox).  Say so.
+          ((and (equal kind "tool_call") mate--busy)
+           (mate--step 'warn (format "the AI uses its own tool: %s"
+                                     (mate--tool-title upd)))))))
+
+(defun mate--tool-title (call)
+  "Return a one-line title for the tool CALL of an agent."
+  (let ((title (or (map-elt call 'title) (map-elt call 'kind) "a tool")))
+    (truncate-string-to-width
+     (replace-regexp-in-string "[\n\t ]+" " " (format "%s" title)) 120 nil nil "…")))
+
+(defun mate--refusal (options)
+  "Return the outcome that refuses a permission request with OPTIONS.
+A reject option when the agent offers one, so its turn goes on (Codex
+offers none that does: its turn stops); else cancelled."
+  (let ((reject (seq-find (lambda (o) (string-prefix-p "reject" (or (map-elt o 'kind) "")))
+                          options)))
+    (if reject
+        `((outcome . "selected") (optionId . ,(map-elt reject 'optionId)))
+      '((outcome . "cancelled")))))
 
 (defun mate--on-request (req)
-  "Refuse any request from the agent REQ; it should not need the client."
-  (mate--log "refused request %s" (map-elt req 'method))
-  (acp-send-response
-   :client mate--client
-   :response (if (equal (map-elt req 'method) "session/request_permission")
-                 (acp-make-session-request-permission-response
-                  :request-id (map-elt req 'id) :cancelled t)
-               `((:request-id . ,(map-elt req 'id))
-                 (:error . ,(acp-make-error :code -32601 :message "unsupported"))))))
+  "Refuse any request from the agent REQ; it should not need the client.
+A permission request is the agent asking to use one of its own tools:
+it is refused and the harness says so."
+  (let ((method (map-elt req 'method)))
+    (mate--log "refused request %s" method)
+    (acp-send-response
+     :client mate--client
+     :response
+     (if (equal method "session/request_permission")
+         (let ((params (map-elt req 'params)))
+           (mate--step 'fail (format "refused the AI's own tool: %s (mate keeps them off)"
+                                     (mate--tool-title (map-elt params 'toolCall))))
+           `((:request-id . ,(map-elt req 'id))
+             (:result . ((outcome . ,(mate--refusal (map-elt params 'options)))))))
+       `((:request-id . ,(map-elt req 'id))
+         (:error . ,(acp-make-error :code -32601 :message "unsupported")))))))
 
 (defun mate--session-meta ()
-  "Return the `_meta' of a new session: rules, built-in tools off.
+  "Return the `_meta' of a new Claude session: rules, built-in tools off.
 With `mate-block-connector-tools', every MCP tool (claude.ai connectors
 included) is disallowed too."
   `((claudeCode . ((options . ((tools . [])
                                ,@(when mate-block-connector-tools
                                    '((disallowedTools . ["mcp__*"])))))))
     (systemPrompt . ((append . ,(mate--system-prompt))))))
+
+(defun mate--agent-spec ()
+  "Return the plist of `mate-agent' in `mate-agents', or signal a `user-error'."
+  (or (alist-get mate-agent mate-agents)
+      (user-error "mate-agent `%s' is not in mate-agents" mate-agent)))
+
+(defun mate--agent-rules ()
+  "Return how mate's rules reach the current agent (see `mate-agents')."
+  (or (plist-get (mate--agent-spec) :rules) 'first-message))
+
+(defun mate--agent-command ()
+  "Return the command that starts the current agent."
+  (or (and (eq mate-agent 'claude) mate-agent-command)
+      (plist-get (mate--agent-spec) :command)
+      (user-error "mate-agents gives no :command for `%s'" mate-agent)))
+
+(defun mate--pi-wrapper ()
+  "Return a script that starts pi with its tools off and mate's rules.
+pi-acp runs the program named in PI_ACP_PI_COMMAND with its own
+arguments; the script adds --no-tools, and the rules from MATE_PI_RULES.
+Made once per Emacs, in a private temporary folder."
+  (unless (and mate--pi-wrapper (file-executable-p mate--pi-wrapper))
+    (let* ((dir (make-temp-file "mate-pi-" t))
+           (file (expand-file-name "pi" dir)))
+      (set-file-modes dir #o700)
+      (with-temp-file file
+        (insert "#!/bin/sh\n"
+                "# Made by mate (Emacs): pi without its tools, with mate's rules.\n"
+                "exec pi --no-tools ${MATE_PI_RULES:+--append-system-prompt \"$MATE_PI_RULES\"} \"$@\"\n"))
+      (set-file-modes file #o700)
+      (setq mate--pi-wrapper file)
+      (add-hook 'kill-emacs-hook
+                (lambda () (ignore-errors (delete-directory dir t))))))
+  mate--pi-wrapper)
+
+(defun mate--opencode-config ()
+  "Return OPENCODE_CONFIG_CONTENT for opencode: a \"mate\" agent.
+Its prompt is mate's rules and every permission is denied."
+  (json-encode
+   `((agent . ((mate . ((mode . "primary")
+                        (description . "mate (Emacs): answers with blocks mate carries out")
+                        (prompt . ,(mate--system-prompt))
+                        (permission . ((* . "deny"))))))))))
+
+(defun mate--agent-environment ()
+  "Return the extra environment of the current agent, rules included."
+  (append (if (or (not (eq mate-agent 'claude)) (eq mate-agent-environment t))
+              (plist-get (mate--agent-spec) :env)
+            mate-agent-environment)
+          (pcase (mate--agent-rules)
+            ('opencode (list (concat "OPENCODE_CONFIG_CONTENT=" (mate--opencode-config))))
+            ('pi (list (concat "PI_ACP_PI_COMMAND=" (mate--pi-wrapper))
+                       (concat "MATE_PI_RULES=" (mate--system-prompt)))))))
+
+(defun mate--session-new-request ()
+  "Return the session/new request for the current agent."
+  (let* ((rules (mate--agent-rules))
+         (req (acp-make-session-new-request
+               :cwd temporary-file-directory
+               :meta (pcase rules
+                       ('claude (mate--session-meta))
+                       ('antigravity
+                        `((antigravity . ((systemPrompt . ((append . ,(mate--system-prompt))))))))))))
+    (when (eq rules 'system-prompt)
+      (setf (alist-get :params req)
+            (append (alist-get :params req)
+                    `((systemPrompt . ((mode . "append")
+                                       (content . [((type . "text")
+                                                    (text . ,(mate--system-prompt)))])))))))
+    req))
+
+(defun mate--session-setup (session reply)
+  "Return the requests that set up SESSION after session/new gave REPLY.
+Each is (WHAT REQUEST), for the model and mode of `mate-agents'.  A
+mode the agent does not offer gives (WHAT nil MESSAGE) instead."
+  (let* ((spec (mate--agent-spec))
+         (model (plist-get spec :model))
+         (mode (plist-get spec :mode))
+         (modes (seq-map (lambda (m) (map-elt m 'id))
+                         (map-nested-elt reply '(modes availableModes))))
+         steps)
+    (when model
+      (push (list (format "model %s" model)
+                  (if (map-elt reply 'models)
+                      (acp-make-session-set-model-request :session-id session :model-id model)
+                    (acp-make-session-set-config-option-request
+                     :session-id session :config-id "model" :value model)))
+            steps))
+    (when mode
+      (push (if (member mode modes)
+                (list (format "mode %s" mode)
+                      (acp-make-session-set-mode-request :session-id session :mode-id mode))
+              (list (format "mode %s" mode) nil
+                    (format "%s offers no mode \"%s\": its own tools may stay on (mate still refuses its requests)"
+                            mate-agent mode)))
+            steps))
+    (nreverse steps)))
+
+(defun mate--run-setup (client steps then)
+  "Send the setup STEPS (see `mate--session-setup') with CLIENT, then call THEN.
+A step that fails is reported as a warning; the session is still used."
+  (if (null steps)
+      (funcall then)
+    (pcase-let ((`(,what ,request ,message) (car steps)))
+      (if (null request)
+          (progn (mate--step 'warn message)
+                 (mate--run-setup client (cdr steps) then))
+        (acp-send-request
+         :client client
+         :request request
+         :on-failure (lambda (e)
+                       (when (eq client mate--client)
+                         (mate--step 'warn (format "%s: setting the %s failed: %s" mate-agent what
+                                                   (or (and (listp e) (map-elt e 'message)) e)))
+                         (mate--run-setup client (cdr steps) then)))
+         :on-success (lambda (_)
+                       (when (eq client mate--client)
+                         (mate--log "session: %s set" what)
+                         (mate--run-setup client (cdr steps) then))))))))
 
 (defun mate--start (then)
   "Start the agent and a session, then call THEN.
@@ -1766,12 +1971,13 @@ before, the new one says that the AI has forgotten the conversation."
   (when mate--client
     (mate--log "start: shutting down the old client first")
     (mate--stop-client (prog1 mate--client (setq mate--client nil))))
-  (setq mate--state 'starting
-        mate--client
-        (acp-make-client :command (car mate-agent-command)
-                         :command-params (cdr mate-agent-command)
-                         :environment-variables mate-agent-environment
-                         :context-buffer (get-buffer-create " *mate-acp*")))
+  (let ((command (mate--agent-command)))
+    (setq mate--state 'starting
+          mate--client
+          (acp-make-client :command (car command)
+                           :command-params (cdr command)
+                           :environment-variables (mate--agent-environment)
+                           :context-buffer (get-buffer-create " *mate-acp*"))))
   (let ((client mate--client))
     (acp-subscribe-to-notifications :client client :on-notification #'mate--on-notification)
     (acp-subscribe-to-requests :client client :on-request #'mate--on-request)
@@ -1789,23 +1995,27 @@ before, the new one says that the AI has forgotten the conversation."
          (lambda (_)
            (acp-send-request
             :client client
-            :request (acp-make-session-new-request
-                      :cwd temporary-file-directory
-                      :meta (mate--session-meta))
+            :request (mate--session-new-request)
             :on-failure (lambda (e) (mate--fail "session/new" e))
-            :on-success (lambda (r)
-                          (setq mate--session (map-elt r 'sessionId)
-                                mate--state 'ready)
-                          ;; `mate--last-sent' already describes the prompt
-                          ;; about to go out: `mate--reset' cleared it before
-                          ;; that prompt was built (see `mate-send').
-                          (mate--log "session/new: %s%s" mate--session
-                                     (if mate--session-lost " (after a lost session)" ""))
-                          (when mate--session-lost
-                            (setq mate--session-lost nil)
-                            (mate--say "-- new session: the AI has forgotten the earlier conversation"
-                                       'warning))
-                          (funcall then)))))
+            :on-success
+            (lambda (r)
+              (let ((session (map-elt r 'sessionId)))
+                (mate--run-setup
+                 client (mate--session-setup session r)
+                 (lambda ()
+                   (setq mate--session session
+                         mate--state 'ready
+                         mate--rules-pending (eq (mate--agent-rules) 'first-message))
+                   ;; `mate--last-sent' already describes the prompt
+                   ;; about to go out: `mate--reset' cleared it before
+                   ;; that prompt was built (see `mate-send').
+                   (mate--log "session/new (%s): %s%s" mate-agent mate--session
+                              (if mate--session-lost " (after a lost session)" ""))
+                   (when mate--session-lost
+                     (setq mate--session-lost nil)
+                     (mate--say "-- new session: the AI has forgotten the earlier conversation"
+                                'warning))
+                   (funcall then))))))))
       ;; Such as the agent command not being installed.
       (error (mate--fail "starting the agent" (error-message-string err))))
     ;; The process exists once the first request went out.
@@ -2929,6 +3139,18 @@ The window chosen with `mate-select-canvas' when usable, else the only
 window other than the harness."
   (mate--canvas-window-of nil))
 
+(defun mate--with-rules (prompt)
+  "Return PROMPT, opened with mate's rules when they are still pending.
+For an agent whose :rules is `first-message' (see `mate-agents'): the
+first request of each session carries them, once."
+  (if (not mate--rules-pending)
+      prompt
+    (setq mate--rules-pending nil)
+    (concat "<mate-rules>\nThese rules come from the editor (mate) and hold for this whole conversation.\n\n"
+            (mate--system-prompt)
+            "\n</mate-rules>\n\n"
+            prompt)))
+
 (defun mate--dispatch (canvas prompt &optional scope round)
   "Send PROMPT about CANVAS to the agent, starting it if needed.
 SCOPE and ROUND (ELISP rounds served so far) are passed on to `mate--finish'."
@@ -2938,18 +3160,24 @@ SCOPE and ROUND (ELISP rounds served so far) are passed on to `mate--finish'."
   (mate--start-ticking)
   (let* ((turn mate--turn)
          (send (lambda ()
-                (acp-send-request
-                 :client mate--client
-                 :request (acp-make-session-prompt-request
-                           :session-id mate--session
-                           :prompt (list `((type . "text") (text . ,prompt))))
-                 :on-failure (lambda (e)
-                               (when scope (mate--free-scope scope))
-                               (when (= turn mate--turn) (mate--fail "request" e)))
-                 :on-success (lambda (_)
-                               (if (= turn mate--turn)
-                                   (mate--finish canvas scope round)
-                                 (mate--log "ignored a reply to an older turn")))))))
+                (let ((text (mate--with-rules prompt)))
+                  ;; Text from now on is the reply (see `mate--prompt-text').
+                  (setq mate--text "" mate--prompt-text text)
+                  (acp-send-request
+                   :client mate--client
+                   :request (acp-make-session-prompt-request
+                             :session-id mate--session
+                             :prompt (list `((type . "text") (text . ,text))))
+                   :on-failure (lambda (e)
+                                 (when scope (mate--free-scope scope))
+                                 (when (= turn mate--turn)
+                                   (setq mate--prompt-text nil)
+                                   (mate--fail "request" e)))
+                   :on-success (lambda (_)
+                                 (if (= turn mate--turn)
+                                     (progn (setq mate--prompt-text nil)
+                                            (mate--finish canvas scope round))
+                                   (mate--log "ignored a reply to an older turn"))))))))
     (if (and (eq mate--state 'ready)
              mate--client
              (process-live-p (map-elt mate--client :process)))
@@ -3076,6 +3304,33 @@ The harness stays open; the next request starts a fresh session."
   ;; This message says it all: no "forgotten" notice at the next start.
   (setq mate--plan nil mate--files-result nil mate--outcome nil mate--session-lost nil)
   (mate--say "-- new session: the AI starts fresh with your next request (plan cleared)" 'shadow)
+  (force-mode-line-update t))
+
+(defun mate-switch-agent (agent)
+  "Use AGENT, a name from `mate-agents', as the AI from now on.
+The current agent is stopped; the next request starts AGENT in a new
+session, which does not know this conversation (the plan is kept: it is
+resent in full).  Sets `mate-agent' for this Emacs session; customize
+it to keep the choice."
+  (interactive
+   (progn
+     (when mate--busy (user-error "Still working; C-c C-c cancels"))
+     (list (intern (completing-read
+                    (format "AI (now %s): " mate-agent)
+                    (mapcar (lambda (e) (symbol-name (car e))) mate-agents)
+                    nil t nil nil (symbol-name mate-agent))))))
+  (when mate--busy (user-error "Still working; C-c C-c cancels"))
+  (unless (assq agent mate-agents)
+    (user-error "`%s' is not in mate-agents" agent))
+  (setq mate-agent agent)
+  (when mate--client (mate--stop))
+  ;; This message says it all: no "forgotten" notice at the next start.
+  (setq mate--session-lost nil)
+  (when (buffer-live-p mate--harness)
+    (with-current-buffer mate--harness
+      (mate--say (format "-- now using %s: it starts with your next request and does not know this conversation"
+                         agent)
+                 'shadow)))
   (force-mode-line-update t))
 
 (defun mate-send ()
@@ -3315,6 +3570,7 @@ not served."
   "M-n" #'mate-next-input
   "C-c C-c" #'mate-cancel
   "C-c C-n" #'mate-new-session
+  "C-c C-a" #'mate-switch-agent
   "C-c C-v" #'mate-select-canvas)
 
 ;; A minor mode, so these keys win over Eshell's own history keys
