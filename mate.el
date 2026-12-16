@@ -39,7 +39,7 @@
 ;;    `mate-search-files').  Lookups run at once; any other form needs
 ;;    a y/n.  Emacs checks each path against the map's file list, masks
 ;;    secret values, shows every read and asks y/n above
-;;    `mate-read-auto-approve-chars'.  See docs/design-lisp-tool.md.
+;;    `mate-read-auto-approve-chars'.  See docs/design.md.
 ;;  - Inside a workspace the AI may also propose to reorganize it: a
 ;;    FILES batch (mkdir, move, trash), checked whole by Emacs on a
 ;;    simulated tree, shown numbered and run after one y/n; a PLAN
@@ -127,7 +127,7 @@ the canvas lies inside the workspace.  Limits:
 A form that calls only `mate-elisp-safe-functions', with literal
 arguments, runs at once; any other form runs only after your y/n.
 Results are masked (`mate--mask-output') and capped at
-`mate-elisp-max-chars'.  See docs/design-lisp-tool.md."
+`mate-elisp-max-chars'.  See docs/design.md."
   :type 'boolean)
 
 (defcustom mate-read-auto-approve-chars 4000
@@ -1565,7 +1565,7 @@ whatever happens."
         (when scope (mate--free-scope scope))))))
   (force-mode-line-update t))
 
-;;;; The Lisp tool: ELISP blocks (see docs/design-lisp-tool.md)
+;;;; The Lisp tool: ELISP blocks (see docs/design.md)
 
 (defcustom mate-tool-max-rounds 8
   "Most ELISP rounds served for one request; then the AI must answer."

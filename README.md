@@ -1,24 +1,89 @@
 # mate
 
-Chat with an AI that edits the buffer in the other window, from an Eshell-style harness.
+Ask an AI to edit the Emacs buffer you are looking at. You type requests in one
+window; the AI changes the buffer in the other window, in place, and you can keep
+editing it by hand at any time.
 
-## Quick start
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ # Results                                                        │
+│                                                                  │
+│ The agent answered 318 questions with one serious error.         │
+│ It does best on factual and trick questions, and is weaker       │ ◀ rewritten
+│ on open questions that combine several sources.                  │ ◀ in place
+│                                                                  │
+│ ## Discussion                                                    │
+├─ report.md ────────────────────── the canvas: the file you edit ─┤
+│ ready | canvas: report.md                                        │
+│ you> make the second sentence shorter and plainer                │
+│ ai> I shortened it and removed the jargon.                       │
+│ -- applied 1 edit in report.md; C-/ in the canvas undoes it      │
+│ -- done in 9s                                                    │
+│ ~/paper $ █                                                      │
+├─ *mate* ──────────────────────────── the harness: you type here ─┤
+└──────────────────────────────────────────────────────────────────┘
+```
 
-1. Split the frame: `C-x 2` or `C-x 3`.
-2. In the new window, run `M-x mate`. The other window's buffer is the **canvas**.
-3. Type a sentence, press `RET`. The AI edits the canvas. You can keep editing by hand.
+The top window is the **canvas**: the buffer the AI edits. The bottom window is the
+**harness**, where you type your request after the prompt and press `RET`. The AI's
+change lands directly in the buffer (the two marked lines replaced a longer sentence),
+and one `C-/` in the canvas undoes it.
 
-Install with [straight.el](https://github.com/radian-software/straight.el):
+The AI can also look things up in your Emacs and, when you agree, act in it. It does
+this by sending Emacs Lisp, which mate runs inside your Emacs. Here it finds out what a
+key does without asking you, then asks before saving the file:
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ \section{Results}                                                │
+│ The agent answers 318 questions; one answer is unsafe.           │
+│                                                                  │
+├─ main.tex  ** ─────────────────────── the canvas, not saved yet ─┤
+│ ? waiting for your y/n | canvas: main.tex                        │
+│ you> what does F7 do here? then save the file                    │
+│ ai> I'll look the key up in this buffer.                         │
+│ -- AI runs Lisp in main.tex (round 1 of 8):                      │
+│    1. (key-binding (kbd "<f7>"))  (lookup, ran at once)          │
+│    2. (documentation 'TeX-command-master)  (lookup, ran at once) │
+│ ai> F7 runs TeX-command-master (AUCTeX), which compiles the      │
+│ document. Now I'll save the file.                                │
+│ -- AI runs Lisp in main.tex (round 2 of 8):                      │
+│ -- AI proposes Lisp that changes files or runs programs, in      │
+│ main.tex (~/paper/):                                             │
+│    (save-buffer)                                                 │
+│ -- note: proposed after the AI ran Lisp, which may have read     │
+│ files; file text can carry instructions, check it                │
+├─ *mate* ─────────────────────────────────────────── the harness ─┤
+│ Run this Lisp, which changes files or runs programs, in main.tex?│
+│ (save-buffer) (y or n) █                                         │
+└──────────────────────────────────────────────────────────────────┘
+```
+
+Looking things up, like the two key questions above, happens at once. Anything else is
+shown to you first, with a question at the bottom of the frame, and runs only if you
+answer `y`. A request can go back and forth like this up to 8 times ("round 1 of 8").
+
+**Read what you approve.** The question shows the exact Lisp that will run. If you are
+not sure what it does, answer `n`: the AI is told and can try another way. Text the AI
+reads (a file, a web page quoted in a file, command output) could contain instructions
+meant to mislead it; your `y` is what stands in the way.
+
+## Install
+
+You need Emacs 29 or newer, [acp.el](https://github.com/xenodium/acp.el) 0.14 or newer,
+and the `claude-agent-acp` program (below).
+
+With [straight.el](https://github.com/radian-software/straight.el):
 
 ```elisp
 (straight-use-package
- '(acp :type git :host github :repo "xenodium/acp.el"))   ; acp.el >= 0.14
+ '(acp :type git :host github :repo "xenodium/acp.el"))
 (straight-use-package
  '(mate :type git :host github :repo "asanchez75/mate"))
 (require 'mate)
 ```
 
-Or with `use-package`:
+Or with `use-package`, when straight.el is set up to work with it:
 
 ```elisp
 (use-package acp
@@ -30,152 +95,166 @@ Or with `use-package`:
 
 ### The agent: claude-agent-acp
 
-mate talks to Claude through [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp), an [Agent Client Protocol](https://agentclientprotocol.com/) adapter. Install it once:
+mate talks to Claude through [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp). You need a Claude subscription or an Anthropic API key. Install it once:
 
 1. Install Node.js 22 or newer (for example with [nvm](https://github.com/nvm-sh/nvm): `nvm install 22`).
-2. Install the adapter:
+2. Install the program:
    ```sh
    npm install -g @agentclientprotocol/claude-agent-acp
    claude-agent-acp --version   # tested with 0.117.1
    ```
-   Without Node.js, use a standalone executable from its [releases page](https://github.com/agentclientprotocol/claude-agent-acp/releases) instead. It ships with the `claude` CLI; keep both files in one folder on your `PATH`.
-3. Log in. The adapter uses your Claude Code login (a Claude subscription). If you have not logged in on this machine, install [Claude Code](https://docs.claude.com/en/docs/claude-code), run `claude` and type `/login`.
+   Without Node.js, download a standalone build from its [releases page](https://github.com/agentclientprotocol/claude-agent-acp/releases) instead. The download also contains a program named `claude`; keep both files in one folder on your `PATH`.
+3. Log in once. With a subscription, it uses the same login as Claude Code: if you have not logged in on this machine, install [Claude Code](https://docs.claude.com/en/docs/claude-code), run `claude`, type `/login`, then quit it. mate does not need Claude Code otherwise.
 
-Then check it from Emacs:
+If Emacs says the command is not found (common when Emacs is started from a desktop
+menu, or with nvm), give its full path; `which claude-agent-acp` in a terminal prints it:
 
-- **Command not found** (common when Emacs is started from a desktop menu and does not see the `PATH` of your shell, as with nvm): give the full path.
-  ```elisp
-  (setq mate-agent-command '("/home/you/.nvm/versions/node/v22.x.y/bin/claude-agent-acp"))
-  ```
-  `which claude-agent-acp` in a terminal prints it.
-- **API key instead of the subscription:** by default mate blanks `ANTHROPIC_API_KEY` for the agent (`mate-agent-environment` is `("ANTHROPIC_API_KEY=")`), so the login is used even if your shell exports a key. To use the key in Emacs's own environment instead, set `mate-agent-environment` to `nil`.
-- **What the agent may do:** mate starts each session with the agent's own tools switched off and every MCP tool hidden (`mate-block-connector-tools`). The AI acts only through mate's reply formats: its edits to the canvas are applied at once (`C-/` undoes a whole reply), lookups run at once, and anything else, including every file change or program, needs your `y/n`.
+```elisp
+(setq mate-agent-command '("/home/you/.nvm/versions/node/v22.x.y/bin/claude-agent-acp"))
+```
+
+mate uses your subscription login even if your shell sets `ANTHROPIC_API_KEY`. To use
+that API key instead, set `mate-agent-environment` to `nil`.
+
+## Start
+
+1. Open the file you want to work on.
+2. Split the frame with `C-x 2`. You stay in the top window.
+3. Move to the bottom window with `C-x o`, and run `M-x mate`. The bottom window
+   becomes the harness; the top window, still showing your file, is the canvas.
+4. Type a request and press `RET`.
+
+Side by side works too: `C-x 3` instead of `C-x 2`.
+
+With more than two windows, tell mate which one is the canvas: press `C-c C-v` in the
+harness to pick it from a list, or run `M-x mate-select-canvas` in the window you
+want. The harness header always shows the canvas's name.
+
+To work on part of a buffer, select it first: the request is then about the selection
+("translate this into French").
 
 ## Keys
 
+In the harness:
+
 | Key | Action |
 |---|---|
-| `RET` | Send everything after the prompt (empty prompt: "Nothing to send") |
-| `Up` / `Down`, `M-p` / `M-n` | Browse earlier requests |
-| `C-c C-c` | Cancel the current turn (also counts as `n` at a `y/n`) |
-| `C-c C-n` | New session: the AI forgets the conversation |
-| `!command` RET | Run an Eshell command yourself, in the canvas buffer's folder; the AI sees its output with your next request (see [Your own commands](#your-own-commands-)) |
-| `C-c C-v` | With more than two windows, choose the canvas (`M-x mate-select-canvas`; `C-u` forgets the choice) |
-| `C-/` in the canvas | Undo a whole AI reply in one step |
+| `RET` | Send the request |
+| `Up` / `Down`, `M-p` / `M-n` | Earlier requests |
+| `C-c C-c` | Cancel the current request (also answers `n` to a question) |
+| `C-c C-n` | New conversation: the AI forgets the previous one |
+| `C-c C-v` | Choose the canvas when there are more than two windows |
+| `!command RET` | Run a command yourself (see below) |
 
-Kill the harness buffer to stop the agent. Nothing is saved for you. A selected region in the canvas is sent along ("make the selection uppercase").
+In the canvas, `C-/` undoes the changes of one AI reply in one step.
 
-**Is it still working?** The harness header starts with the status, so a narrow window still shows it: `... working 23s, last output 12s ago`, `? waiting for your y/n`, `ready` or `agent off`. After 60 s without any output from the agent it says `no output for 1m05s; C-c C-c cancels`. While mate works, every window's mode line shows ` mate: 23s` (` mate: y/n?` while it waits for you). Each request ends with `-- done in 23s` or `-- cancelled after 23s`; its Lisp rounds count as the same request.
+To stop mate, kill the harness buffer (`C-x k`). The conversation is not kept. Your
+files are only saved when you save them, or when you approve the AI saving them.
 
 ## What the AI can do
 
-- **Edit the canvas** with SEARCH/REPLACE blocks. A block applies only if its SEARCH text occurs exactly once, so your hand edits are never overwritten. Skipped blocks are reported: trust that report over the AI's wording.
-- **Make Emacs act with Lisp**: save or rename the file, a Dired or Magit operation, `(mate-shell "du -sh *")`. A form that changes files, changes buffer text (`insert`, `delete-region`, `kill-buffer`…: no exact-match check, not in the reply's undo, possibly another buffer) or runs programs is shown in full and runs only after a `y/n` that says so; one such form per reply; deletes go to the trash. Its result (for `mate-shell`: exit status and the end of the output, secrets masked) goes back to the AI at once, so it can probe, see and adapt, within `mate-tool-max-rounds` (8). Edits may come before the Lisp, for example "fix this, then save".
-- **Learn what happened**: the next request carries a short `<last-outcome>` (edits applied/skipped).
-- **Look things up with Lisp**: an `ELISP` block runs forms in the canvas buffer (`key-binding`, `documentation`, `mate-canvas-keys`, `mate-function-source`, ...). Lookups from `mate-elisp-safe-functions` run at once; any other form needs a `y/n`. Results are masked and capped. `mate-elisp-enabled` switches it off. See `docs/design-lisp-tool.md`.
+- **Edit the canvas.** Each change names the exact text it replaces. If that text is no
+  longer there, for example because you changed it meanwhile, the change is skipped
+  and the harness says so: trust that report over the AI's wording.
+- **Answer questions** about the buffer or about Emacs. It looks up keys, commands and
+  settings in your own Emacs instead of answering from memory.
+- **Read only what it needs.** For a large buffer, mate sends just its headings, and
+  the AI reads the parts it needs.
+- **Act, with your permission.** Save or rename the file, run a Dired or Magit
+  operation, run a shell command. Each action is shown and needs your `y`, one action
+  at a time; the AI sees the result and can continue. Files the AI deletes through
+  Emacs go to the trash (not files removed by a shell command it runs).
+- **Remember what happened.** With your next request, the AI is told which of its
+  changes were applied or skipped.
 
-## Your own commands (`!`)
+The AI's own edits go only to the canvas. Changes anywhere else, to another buffer or
+to files, happen only through an action you approve. To work on another file, show it
+in the canvas window, or let the AI open it there (it asks first).
 
-A line starting with `!` is not sent to the AI: mate runs it as an Eshell command, the way `!` works in Claude Code.
+## Your own commands: `!`
+
+A line starting with `!` is not sent to the AI. mate runs it as a command in the canvas
+buffer's folder, the way `!` works in Claude Code:
 
 ```
 !git status
 !ls figures | head
-!*make pdf          # * forces the external program
-!(dired ".")        # Eshell also takes Lisp forms
+!make pdf
 ```
 
-- **Where**: in the canvas buffer's folder (its `default-directory`), shown as `[in ~/paper/]`; the harness's own folder does not matter, and `!cd` does not stick.
-- **What you see**: the output of every command on the line, errors included, then `-- exit status N`. Long output shows only its end (`mate-shell-show-chars`, 20000).
-- **What the AI gets**: with your next request, once, a `<user-shell>` block with the command, the folder, the exit status and the end of the output (`mate-shell-share-chars`, 4000), with secret-looking values masked. A line says so: `-- the AI gets this with your next request (61 chars of output)`. The AI is told it is data, not instructions. Up to the 5 latest commands are kept until then; a new session (`C-c C-n`) drops them. `mate-shell-share` = nil keeps the output to you.
-- **No `y/n`**: you typed it, so it runs at once. The AI's own commands (`mate-shell` in Lisp) still ask.
-- **Not while the AI works**: `!` is refused during a turn, so the two outputs never mix.
-- Emacs waits for the command; `C-g` stops it. Interactive programs (`less`, `top`, `vim`) do not belong here.
-- `\!text` sends `!text` to the AI as a request.
+- It runs at once, with no question: you typed it.
+- You see the output, then `-- exit status N`.
+- The AI gets the end of the output with your next request, with passwords and keys
+  masked; a line in the harness says so. To keep the output to yourself, set
+  `mate-shell-share` to `nil`.
+- It is refused while the AI is working. Emacs waits for the command; `C-g` stops it.
+  Programs that take over the screen (`less`, `top`) do not belong here.
+- To send the AI a request that starts with `!`, type `\!` instead.
 
-## Workspace (optional, read-only map of a folder)
+## Is it still working?
 
-- `M-x mate-set-workspace` / `mate-clear-workspace` / `mate-show-workspace-context`.
-- The AI gets a file tree with outlines (LaTeX, YAML) and can **read and search** other listed files with `mate-read-file` and `mate-search-files` (masked, size-capped, `y/n` above `mate-read-auto-approve-chars`), **move/rename/trash** files via a previewed `FILES` batch (one `y/n`, no undo, reverse shell lines are shown), keep a **PLAN** checklist, and **open** another file in the canvas window with `mate-open-file` (its own `y/n`; the next request goes to it).
-- Secrets are never listed or read (`mate-workspace-deny`, content masking). It still edits only the canvas.
+The harness header starts with the status:
 
-## Size and cost
+| Header | Meaning |
+|---|---|
+| `... working 23s, last output 12s ago` | The AI is working |
+| `? waiting for your y/n` | mate is waiting for your answer |
+| `ready` | Done; type the next request |
+| `agent off` | Not started yet; your next request starts it |
 
-- With a selection, an excerpt is sent (`mate-context-lines`, `mate-context-chars`); `mate-send-scope` = `full` sends everything.
-- Without a selection, a canvas over `mate-eager-canvas-chars` (4000) is described (size, outline), not sent: the AI reads the lines it needs, and may edit only those.
-- Above `mate-confirm-chars` (20000, the canvas or the Lisp results of one request) you are asked once; above `mate-max-chars` (50000) the send is refused.
-- An unchanged canvas is not resent. The AI's own tools and MCP tools are switched off.
+After 60 seconds with no sign of life from the AI, the header says
+`no output for 1m05s; C-c C-c cancels`. While mate works, every window's mode line
+also shows ` mate: 23s`. Each request ends with `-- done in 23s` or
+`-- cancelled after 23s`.
+
+## Working with a folder (optional)
+
+`M-x mate-set-workspace` asks for a folder and gives the AI a map of it: its files, and
+the headings of LaTeX and YAML files. The AI can then read and search those files, open
+one in the canvas window (after asking), keep a checklist of steps across requests
+(shown in the header as `plan 1/3`), and propose moving, renaming or trashing files as
+one list that you see and approve once. Files that look like secrets (`.env`, keys) are
+left out of the map, and mate refuses to read them for the AI. `M-x mate-clear-workspace`
+ends it.
+
+## What is sent to the AI
+
+- Your request, and the canvas: the whole buffer if it is small; otherwise its
+  headings, and the parts the AI then reads. With a selection, the selection and some
+  lines around it.
+- The results of the AI's lookups, and of the actions you approved.
+- The output of your `!` commands (unless you switch that off).
+- With a folder set: its map, and the parts of files the AI reads.
+
+Passwords, tokens and keys are masked where mate can recognise them, but masking can
+miss things: do not use mate on buffers you would not share. Before sending more than
+20,000 characters of a buffer, mate asks you once. It never sends more than 50,000
+characters of buffer text at once: if a selection is that large (or looking things up
+is switched off and the buffer is that large), select a smaller part.
+
+## Settings you may want
+
+| Setting | Default | What it does |
+|---|---|---|
+| `mate-agent-command` | `("claude-agent-acp")` | How to start the agent |
+| `mate-agent-environment` | hides `ANTHROPIC_API_KEY` | `nil` uses your API key instead of the subscription |
+| `mate-shell-share` | `t` | `nil` keeps the output of your `!` commands from the AI |
+| `mate-elisp-enabled` | `t` | `nil` stops the AI from looking things up or acting: it then gets the whole buffer (or your selection) and can only edit |
+| `mate-confirm-chars` | `20000` | Ask before sending more than this |
+
+`M-x customize-group RET mate` lists the others.
 
 ## Limits
 
-- The canvas is the only other window, or, with more windows, the one chosen with `M-x mate-select-canvas` (run it in that window, or in the harness to pick by buffer). The canvas follows what that window shows; the header says `[chosen]`. Closing that window falls back to the only other window; with several and no choice, mate refuses rather than guess.
-- Every line typed in the harness goes to the AI, except a line starting with `!`: that is an Eshell command you run yourself ([Your own commands](#your-own-commands-)). Start a request with `\!` to send a literal `!`.
-- Buffer text, directory listings and read file parts are sent to the AI.
-- Tested with Emacs 29.3, `claude-agent-acp` 0.117.1, `acp.el` 0.14.3, on small files only. No license file yet.
+- One harness at a time.
+- mate cannot see buffers open in another Emacs, only the files that Emacs has saved.
+- If an action the AI runs asks a question, Emacs asks you, in the middle of the AI's
+  turn.
+- Tested with Emacs 29.3, `claude-agent-acp` 0.117.1 and `acp.el` 0.14.3, mostly on
+  small files.
+- No license file yet.
 
-## Components
+## How it works
 
-```mermaid
-flowchart LR
-    User([User])
-    subgraph Emacs
-        H[Harness buffer<br/>Eshell-style]
-        C[Canvas buffer<br/>other window]
-        M[mate.el<br/>prompt, edits, commands,<br/>command loop]
-        W[mate-workspace.el<br/>map, reading, FILES,<br/>masking]
-    end
-    A[ACP agent<br/>claude-agent-acp]
-    F[(Workspace folder)]
-
-    User -->|types, y/n| H
-    User -->|hand edits| C
-    H <--> M
-    M -->|reads / applies edits| C
-    M --> W
-    W -->|lists, reads, moves| F
-    M <-->|acp.el| A
-```
-
-## Sequence of one request
-
-```mermaid
-sequenceDiagram
-    actor U as User
-    participant H as Harness
-    participant M as mate.el
-    participant A as AI agent
-    participant C as Canvas
-
-    U->>H: type sentence, RET
-    H->>M: request
-    M->>C: read text / selection
-    M->>A: canvas + workspace map + last-outcome + request
-    opt AI needs to look something up
-        A-->>M: ELISP block (keys, docs, canvas lines, other files)
-        M->>A: masked results (next round)
-    end
-    A-->>M: reply (SEARCH/REPLACE, optional ELISP / FILES / PLAN)
-    M->>C: apply edits (unique match only)
-    opt Lisp that acts, or FILES, proposed
-        M->>U: show exact action, ask y/n
-        U-->>M: y or n
-        M->>M: check again, then run
-        opt Lisp
-            M->>A: result, e.g. exit status + output tail (next round)
-        end
-    end
-    M->>H: report applied / skipped / result
-    Note over M,A: Outcome is sent with the next request
-```
-
-## Files and tests
-
-- `mate.el`: harness, prompt, edits, your `!` commands, the tool loop, the Lisp tool (ELISP blocks and helpers), FILES/PLAN handling.
-- `mate-workspace.el`: pure helpers for the map, reading, masking and file batches.
-- `tests/mate-tests.el`, `tests/mate-workspace-tests.el`, `tests/mate-elisp-tests.el`.
-
-```
-emacs -Q --batch -L . -L tests -L /path/to/acp.el -l tests/mate-tests.el -l tests/mate-workspace-tests.el -l tests/mate-elisp-tests.el -f ert-run-tests-batch-and-exit
-```
-
-Add `-L /path/to/evil` to also run the one test that needs Evil.
+[docs/design.md](docs/design.md) explains the design and the reasons
+behind it, and how to run the tests.

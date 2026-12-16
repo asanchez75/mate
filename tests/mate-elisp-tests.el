@@ -1,8 +1,8 @@
-;;; mate-elisp-tests.el --- Tests for the Lisp tool (docs/design-lisp-tool.md)  -*- lexical-binding: t; -*-
+;;; mate-elisp-tests.el --- Tests for the Lisp tool (docs/design.md)  -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 
-;; Tests for "Lisp as mate's primary tool" (docs/design-lisp-tool.md).
+;; Tests for the Lisp tool (docs/design.md, section 5).
 ;;
 ;; The F7 and large-canvas tests were written first (phase 1) and failed;
 ;; phases 2 and 3 made them pass.  Phase 4 replaced the test that pinned
