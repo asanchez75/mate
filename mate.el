@@ -1389,10 +1389,12 @@ Return the position where TEXT starts."
             ;; Wrapped lines of a reply or a step line up under its text.
             ;; The indent wears the line's faces, so a reply's background
             ;; has no notch.
-            (when (string-match "\\`\\(?:ai> \\|  . \\)" s)
-              (let ((indent (copy-sequence "    ")))
+            ;; Indented lines (folded details) wrap under their own text.
+            (when (string-match "\\`\\(?:\\( \\{6,\\}\\)\\|ai> \\|  . \\)" s)
+              (let* ((n (if (match-beginning 1) (- (match-end 1) (match-beginning 1)) 4))
+                     (indent (make-string n ?\s)))
                 (dolist (f (if (and (consp face) (not (keywordp (car face)))) face (list face)))
-                  (when f (add-face-text-property 0 4 f t indent)))
+                  (when f (add-face-text-property 0 n f t indent)))
                 (put-text-property 0 (length s) 'wrap-prefix indent s)))
             (mate--font-lock-proof s)
             (insert-before-markers s)))

@@ -1358,6 +1358,11 @@ faces are also put in `font-lock-face', which it shows instead."
         (should (funcall hidden "^      (copy-file \"a.txt\" \"c.txt\")$"))
         (should (funcall hidden "^      → nil$"))
         (should (funcall hidden "^      (copy-file \"a.txt\" \"d.txt\")$"))
+        ;; A long folded line wraps under its own text.
+        (save-excursion
+          (goto-char (point-min))
+          (re-search-forward "^      (copy-file \"a.txt\" \"c.txt\")$")
+          (should (equal (get-text-property (match-beginning 0) 'wrap-prefix) "      ")))
         ;; The line's own text stays visible, and TAB is bound on it.
         (should-not (funcall hidden "You approved it"))
         (goto-char (point-min))

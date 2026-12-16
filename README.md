@@ -61,11 +61,34 @@ key does without asking you, then asks before saving the file:
 
 Looking things up, like the two key questions above, happens at once. Anything else is
 shown to you first, with a question at the bottom of the frame, and runs only if you
-answer `y`. Once you have answered, the question shrinks to one line ending in `▸`:
-the code, any warnings and the full result are folded under it. Press `TAB` on that
-line to show them, and `TAB` again to hide them. A request can go
-back and forth like this up to 8 times; near that limit, the harness says which round
-it is.
+answer `y`. A request can go back and forth like this up to 8 times; near that limit,
+the harness says which round it is.
+
+Once you have answered, the question shrinks to one line ending in `▸`. The code, any
+warnings you were shown and the full result are folded under it. Press `TAB` on that
+line to show them, and `TAB` again to hide them. Here is the same request after you
+answered `y`, folded and then unfolded:
+
+```
+┌──────────────────────────────────────────────────────────────────┐
+│ ai> F7 runs TeX-command-master (AUCTeX), which compiles the      │
+│     document. Now I'll save the file.                            │
+│   ✓ You approved it and it ran: (save-buffer) → nil  ▸           │
+│ ai> main.tex is saved.                                           │
+│   — done in 21s                                                  │
+├─ *mate* ────────────────────────── folded, as it is shown first ─┤
+│ ai> F7 runs TeX-command-master (AUCTeX), which compiles the      │
+│     document. Now I'll save the file.                            │
+│   ✓ You approved it and it ran: (save-buffer) → nil  ▾           │
+│       (save-buffer)                                              │
+│       ! Proposed after the AI ran Lisp that may have read files; │
+│       read text can carry instructions: check it                 │
+│       → nil                                                      │
+│ ai> main.tex is saved.                                           │
+│   — done in 21s                                                  │
+├─ *mate* ─────────────────────────────── after TAB on the ✓ line ─┤
+└──────────────────────────────────────────────────────────────────┘
+```
 
 Each step the AI takes gets one line, which starts with a symbol:
 
