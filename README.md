@@ -69,10 +69,48 @@ shown to you first, with a question at the bottom of the frame, and runs only if
 answer `y`. A request can go back and forth like this up to 8 times; near that limit,
 the harness says which round it is.
 
-Once you have answered, the question shrinks to one line ending in `▸`. The code, any
-warnings you were shown and the full result are folded under it. Press `TAB` on that
-line to show them, and `TAB` again to hide them. Here is the same request after you
-answered `y`, folded and then unfolded:
+**Read what you approve.** The question shows the exact Lisp that will run. If you are
+not sure what it does, answer `n`: the AI is told and can try another way. Text the AI
+reads (a file, a web page quoted in a file, command output) could contain instructions
+meant to mislead it; your `y` is what stands in the way.
+
+## Reading the harness
+
+The harness reads like Claude Code. Your requests start with `❯`, the AI's messages
+start with `●`, and a blank line separates them. The AI's text has a light background,
+and everything that belongs to one message is indented under it:
+
+```
+❯ shorten the abstract, then save
+
+● I'll shorten the abstract, then save the file.
+  ✓ 1 edit applied  (C-/ in main.tex undoes this reply's edits)
+  ✓ You approved it and it ran: (save-buffer) → nil  ▸
+
+● main.tex is saved.
+  — done in 21s
+
+❯ █
+```
+
+Each step the AI takes gets one line, which starts with a symbol:
+
+| Symbol | Meaning |
+|---|---|
+| `·` | Looked up; no question needed |
+| `✓` | Done: edits applied, or Lisp you approved ran |
+| `?` | Waiting for your y/n |
+| `!` | Read this before you answer |
+| `✗` | Failed or not applied (in red) |
+| `–` | You declined |
+
+Each request ends with a `—` line: how long it took, and whether the canvas still has
+unsaved changes.
+
+**Folds.** Once you answer a y/n question, it shrinks to one line ending in `▸`. The
+code, any warnings you were shown and the full result are folded under it. Press `TAB`
+on that line to show them, and `TAB` again to hide them. Here is the F7 request above
+after you answered `y`, folded and then unfolded:
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
@@ -97,25 +135,14 @@ answered `y`, folded and then unfolded:
 └──────────────────────────────────────────────────────────────────┘
 ```
 
-Each step the AI takes gets one line, which starts with a symbol:
+**Code colors.** Code in the AI's replies is colored like the same code in a file:
+a block marked ```` ```python ```` is colored by `python-mode`, ```` ```elisp ```` by
+`emacs-lisp-mode`, and so on for every language you have a mode for. The Lisp mate
+shows you is colored too. A block without a language name stays plain.
 
-| Symbol | Meaning |
-|---|---|
-| `·` | Looked up; no question needed |
-| `✓` | Done: edits applied, or Lisp you approved ran |
-| `?` | Waiting for your y/n |
-| `!` | Read this before you answer |
-| `✗` | Failed or not applied (in red) |
-| `–` | You declined |
-
-If your display cannot show these symbols, mate uses `. + ? ! x -` instead (and `>`
-and `*` for `❯` and `●`); set
+**Plain symbols.** If your display cannot show these symbols, mate uses ASCII instead:
+`>` for `❯`, `*` for `●`, `. + x -` for `· ✓ ✗ –`, and `> v` for `▸ ▾`. Set
 `mate-step-symbols` to `ascii` to always use them.
-
-**Read what you approve.** The question shows the exact Lisp that will run. If you are
-not sure what it does, answer `n`: the AI is told and can try another way. Text the AI
-reads (a file, a web page quoted in a file, command output) could contain instructions
-meant to mislead it; your `y` is what stands in the way.
 
 ## Install
 
