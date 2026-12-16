@@ -61,7 +61,9 @@ key does without asking you, then asks before saving the file:
 
 Looking things up, like the two key questions above, happens at once. Anything else is
 shown to you first, with a question at the bottom of the frame, and runs only if you
-answer `y`. Once you have answered, the question shrinks to one line. A request can go
+answer `y`. Once you have answered, the question shrinks to one line ending in `▸`:
+the code, any warnings and the full result are folded under it. Press `TAB` on that
+line to show them, and `TAB` again to hide them. A request can go
 back and forth like this up to 8 times; near that limit, the harness says which round
 it is.
 

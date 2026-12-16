@@ -1337,6 +1337,48 @@ faces are also put in `font-lock-face', which it shows instead."
     (mate-test--answer requests "Nothing to change.")
     (should (string-match-p "Nothing to change\\.\n  — done in [0-9]+s\n" (mate-test--harness-text)))))
 
+(ert-deftest mate-answered-lisp-is-folded-and-tab-unfolds-it ()
+  (mate-test-with-loop
+    (insert "copy it, then copy again")
+    (mate-send)
+    (mate-test--answer requests "Copying.\n<<<ELISP\n(copy-file \"a.txt\" \"c.txt\")\nELISP>>>")
+    (setq yn nil)
+    (mate-test--answer requests "And again.\n<<<ELISP\n(copy-file \"a.txt\" \"d.txt\")\nELISP>>>")
+    (mate-test--answer requests "Done.")
+    (with-current-buffer mate--harness
+      (let ((hidden (lambda (re)
+                      (save-excursion
+                        (goto-char (point-min))
+                        (re-search-forward re)
+                        (invisible-p (match-beginning 0))))))
+        ;; Approved and declined: one line each, the code hidden under it.
+        (goto-char (point-min))
+        (should (re-search-forward "^  \\+ You approved it and it ran: (copy-file \"a.txt\" \"c.txt\") → nil  >$" nil t))
+        (should (re-search-forward "^  - You declined: (copy-file \"a.txt\" \"d.txt\")  >$" nil t))
+        (should (funcall hidden "^      (copy-file \"a.txt\" \"c.txt\")$"))
+        (should (funcall hidden "^      → nil$"))
+        (should (funcall hidden "^      (copy-file \"a.txt\" \"d.txt\")$"))
+        ;; The line's own text stays visible, and TAB is bound on it.
+        (should-not (funcall hidden "You approved it"))
+        (goto-char (point-min))
+        (re-search-forward "You approved it")
+        (should (eq (key-binding (kbd "TAB")) #'mate-fold-toggle))
+        ;; TAB shows it, and the mark says so; the other fold stays closed.
+        (mate-fold-toggle)
+        (should-not (funcall hidden "^      (copy-file \"a.txt\" \"c.txt\")$"))
+        (should (funcall hidden "^      (copy-file \"a.txt\" \"d.txt\")$"))
+        (should (string-match-p "→ nil  v$" (buffer-substring (line-beginning-position) (line-end-position))))
+        ;; TAB on a shown line hides it again, and goes back to its first line.
+        (goto-char (point-min))
+        (re-search-forward "^      → nil$")
+        (mate-fold-toggle)
+        (should (funcall hidden "^      (copy-file \"a.txt\" \"c.txt\")$"))
+        (should (looking-at "  \\+ You approved it"))
+        (should (string-match-p "→ nil  >$" (buffer-substring (line-beginning-position) (line-end-position))))
+        ;; Elsewhere TAB is not taken.
+        (goto-char (point-max))
+        (should-not (eq (key-binding (kbd "TAB")) #'mate-fold-toggle))))))
+
 (provide 'mate-tests)
 ;;; mate-tests.el ends here
 
@@ -1365,7 +1407,7 @@ faces are also put in `font-lock-face', which it shows instead."
       (should (string-match-p "ai> Plan: about 3 steps\\." h))
       ;; The question and the form are taken back once answered: one line.
       (should-not (string-match-p "Run this Lisp\\?" h))
-      (should (string-match-p "^  \\+ You approved it and it ran: (mate-shell \"echo no-javac-here; exit 3\") → exit status 3; Output:$" h)))
+      (should (string-match-p "^  \\+ You approved it and it ran: (mate-shell \"echo no-javac-here; exit 3\") → exit status 3; Output:  >$" h)))
     ;; Round 2 adapts; round 1's output is not sent again.
     (mate-test--answer requests (mate-test--shell "echo second-probe" "No javac. Next: the JVM folder."))
     (should (= (length requests) 3))

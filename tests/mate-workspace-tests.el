@@ -942,7 +942,11 @@ y/n answers (t, nil or `quit'), or a function called with the prompt."
       (setq yn (lambda (_p) (setq seen (mate-ws-test--harness-text)) nil))
       (mate-ws-test--reply requests "<<<ELISP\n(save-buffer)\nELISP>>>")
       (should (string-match-p "Proposed after the AI ran Lisp that may have read files" seen))
-      (should-not (string-match-p "Proposed after" (mate-ws-test--harness-text)))
+      ;; Once answered, it is folded away under the decline line.
+      (with-current-buffer mate--harness
+        (goto-char (point-min))
+        (should (search-forward "Proposed after" nil t))
+        (should (invisible-p (match-beginning 0))))
       (should (string-match-p "  - You declined: (save-buffer)" (mate-ws-test--harness-text))))
     (should (string-match-p "<error form=\"1\">the user declined" (mate-ws-test--sent-text (car requests))))
     (mate-ws-test--reply requests "OK.")

@@ -376,7 +376,7 @@ from `replies' (t when empty); `said' collects harness lines."
       (should (string-match-p "<result form=\"1\">nil</result>" text))
       (should (member "      (copy-file \"a.txt\" \"b.txt\")" said))
       (should (seq-some (lambda (s) (string-match-p "\\`  \\? Run this Lisp\\? It changes files or runs programs (in " s)) said))
-      (should (member "  + You approved it and it ran: (copy-file \"a.txt\" \"b.txt\") → nil" said)))))
+      (should (member "  + You approved it and it ran: (copy-file \"a.txt\" \"b.txt\") → nil  >" said)))))
 
 (ert-deftest mate-elisp-buffer-changing-form-is-acting ()
   "Lisp that changes another buffer's text says so, warns, and runs once per reply."
@@ -662,6 +662,15 @@ from `replies' (t when empty); `said' collects harness lines."
 
 (defun mate-elisp-test--block (old new)
   (format "<<<<<<< SEARCH\n%s\n=======\n%s\n>>>>>>> REPLACE" old new))
+
+(ert-deftest mate-rules-forbid-claiming-results-early ()
+  ;; Found live: "I shortened the abstract" shown before the edit was
+  ;; applied, and before the user declined the save that came with it.
+  (let ((mate-elisp-enabled t))
+    (should (string-match-p "Never claim a result before the editor reports it" (mate--system-prompt)))
+    (should (string-match-p "never that it is done" (mate--system-prompt)))
+    (should (string-match-p "Never state what a form returned or did before that block shows it"
+                            (mate--system-prompt)))))
 
 (provide 'mate-elisp-tests)
 ;;; mate-elisp-tests.el ends here
