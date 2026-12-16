@@ -253,7 +253,7 @@ those come from other packages, and work alongside mate.
 
 | | VS Code + Copilot | mate |
 |---|---|---|
-| Typing suggestions | Built in: AI completion as you type | Not part of mate. Emacs has them through other packages: Eglot or lsp-mode for language-server completion, and packages such as `copilot.el` for AI completion |
+| Typing suggestions | Built in: AI completion as you type | Emacs has them through other packages: Eglot or lsp-mode for language-server completion, and packages such as `copilot.el` for AI completion |
 | Where you talk to it | A chat panel | A window beside the file, inside Emacs |
 | How the AI acts | A fixed set of tools provided by the editor | Emacs Lisp: anything your Emacs can do, with your `y` |
 | What it knows about the editor | What those tools expose | Your own key bindings, commands and settings, looked up live |
