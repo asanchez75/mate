@@ -3242,11 +3242,37 @@ one-line input both are the same line."
                                        (buffer-substring-no-properties (min start (point)) (point))
                                      (buffer-substring-no-properties (point) (point-max))))))))
 
+(defun mate--popup-command (key move)
+  "Return the command an open completion popup binds to KEY, or nil.
+A popup of in-buffer completion (corfu, or Emacs's own) keeps its keys
+in `completion-in-region-mode'.  With Evil, mate's arrow keys come
+before them, so mate passes KEY on.  MOVE (`previous-line' or
+`next-line') covers a popup that remaps the line motions instead."
+  (when (bound-and-true-p completion-in-region-mode)
+    (let* ((map (or (alist-get 'completion-in-region-mode minor-mode-overriding-map-alist)
+                    completion-in-region-mode-map))
+           (cmd (lookup-key map key)))
+      (unless (commandp cmd)
+        (setq cmd (and (member key '([up] [down])) (command-remapping move nil (list map)))))
+      (and (commandp cmd) cmd))))
+
+(defun mate--key-pressed (default)
+  "Return the key that ran this command, or DEFAULT when there is none."
+  (let ((keys (this-command-keys-vector)))
+    (if (> (length keys) 0) (vector (aref keys (1- (length keys)))) default)))
+
 (defun mate-previous-input ()
   "Show the previous request when point is on the input's first line.
 Elsewhere (a lower line of a draft of several lines, or the
-conversation above), move up a line."
+conversation above), move up a line.  While a completion popup is
+open, its own key runs instead (see `mate--popup-command')."
   (interactive)
+  (if-let* ((popup (mate--popup-command (mate--key-pressed [up]) 'previous-line)))
+      (call-interactively popup)
+    (mate--previous-input)))
+
+(defun mate--previous-input ()
+  "The history part of `mate-previous-input'."
   (if (not (mate--on-input-line-p t))
       (call-interactively #'previous-line)
     (let ((next (1+ (or mate--history-pos -1))))
@@ -3260,9 +3286,13 @@ conversation above), move up a line."
 
 (defun mate-next-input ()
   "Show the next request when point is on the input's last line.
-Elsewhere, move down a line."
+Elsewhere, move down a line.  While a completion popup is open, its
+own key runs instead (see `mate--popup-command')."
   (interactive)
   (cond
+   ((when-let* ((popup (mate--popup-command (mate--key-pressed [down]) 'next-line)))
+      (call-interactively popup)
+      t))
    ((not (mate--on-input-line-p)) (call-interactively #'next-line))
    ((null mate--history-pos) (message "End of history"))
    (t (let ((prev (1- mate--history-pos)))

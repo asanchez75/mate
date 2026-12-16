@@ -225,6 +225,37 @@
         (mate-next-input)
         (should (equal (funcall input) "draft"))))))
 
+(ert-deftest mate-history-keys-move-in-an-open-completion-popup ()
+  "With Evil, mate's arrow keys come before corfu's: while a completion
+popup is open, they must move in it, not browse the history."
+  (with-temp-buffer
+    (setq-local mate--history nil)
+    (insert "$ ")
+    (cl-letf (((symbol-function 'eshell-bol) (lambda () (goto-char 3))))
+      (let* ((moves nil)
+             (popup (define-keymap
+                      "<up>" (lambda () (interactive) (push 'up moves))
+                      "<remap> <next-line>" (lambda () (interactive) (push 'down moves))))
+             (input (lambda () (buffer-substring-no-properties 3 (point-max)))))
+        (mate--remember "first")
+        (insert "/home/adam/.venvs/")
+        (setq-local minor-mode-overriding-map-alist
+                    (list (cons 'completion-in-region-mode popup)))
+        ;; Popup open: <up> is its own key, <down> its remapped motion.
+        (setq-local completion-in-region-mode t)
+        (cl-letf (((symbol-function 'this-command-keys-vector) (lambda () [up])))
+          (mate-previous-input))
+        (cl-letf (((symbol-function 'this-command-keys-vector) (lambda () [down])))
+          (mate-next-input))
+        (should (equal moves '(down up)))
+        (should (equal (funcall input) "/home/adam/.venvs/"))
+        ;; Popup closed: the history again.
+        (setq-local completion-in-region-mode nil)
+        (cl-letf (((symbol-function 'this-command-keys-vector) (lambda () [up])))
+          (mate-previous-input))
+        (should (equal (funcall input) "first"))
+        (should (equal moves '(down up)))))))
+
 (ert-deftest mate-prompt-includes-selection ()
   (mate-test-with-buffer "alpha beta gamma"
     (should-not (string-match-p "<selection>" (mate--prompt (current-buffer) "x")))
