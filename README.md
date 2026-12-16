@@ -244,6 +244,27 @@ is switched off and the buffer is that large), select a smaller part.
 
 `M-x customize-group RET mate` lists the others.
 
+## Compared with VS Code and Copilot
+
+mate is closest to the chat and agent side of VS Code with GitHub Copilot (or
+Cursor): you ask in plain language, and the AI edits your file, looks around and acts,
+asking you before risky actions. It has no typing suggestions (autocomplete).
+
+| | VS Code + Copilot | mate |
+|---|---|---|
+| Typing suggestions | Yes | No |
+| Where you talk to it | A chat panel | A window beside the file, inside Emacs |
+| How the AI acts | A fixed set of tools provided by the editor | Emacs Lisp: anything your Emacs can do, with your `y` |
+| What it knows about the editor | What those tools expose | Your own key bindings, commands and settings, looked up live |
+| Main use | Code | Any text: papers, reports, configuration files, code |
+| How edits are applied | Proposed changes for you to accept | Applied at once; one `C-/` undoes the whole reply |
+| AI model | A choice of models through GitHub | Claude, through your Claude login |
+| Maturity | A large, widely used product | Early, one author, tested mostly on small files |
+
+The closest relative is Claude Code: an AI that works through one general tool and
+asks before risky actions. For Claude Code that tool is a shell; for mate it is Emacs
+Lisp, focused on the buffer you are editing.
+
 ## Limits
 
 - One harness at a time.
