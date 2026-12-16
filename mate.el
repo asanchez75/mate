@@ -1062,6 +1062,86 @@ tables that do not parse cleanly are returned unchanged."
                 (t (push line out)))))
       (string-join (nreverse out) "\n"))))
 
+(defcustom mate-code-colors t
+  "Non-nil: color code in the harness with the Emacs mode of its language.
+Code blocks in the AI's replies (```python ... ```) and the Lisp mate
+shows you are colored by the same major mode that colors such a file."
+  :type 'boolean)
+
+(defcustom mate-code-colors-max-chars 20000
+  "Code blocks longer than this are shown without colors."
+  :type 'integer)
+
+(defconst mate--code-languages
+  '(("elisp" . emacs-lisp-mode) ("emacs-lisp" . emacs-lisp-mode) ("el" . emacs-lisp-mode)
+    ("sh" . sh-mode) ("bash" . sh-mode) ("shell" . sh-mode) ("zsh" . sh-mode) ("console" . sh-mode)
+    ("py" . python-mode) ("python3" . python-mode)
+    ("js" . js-mode) ("javascript" . js-mode) ("json" . js-json-mode)
+    ("tex" . latex-mode) ("latex" . latex-mode) ("yml" . yaml-mode)
+    ("c++" . c++-mode) ("cpp" . c++-mode) ("rb" . ruby-mode) ("rs" . rust-mode)
+    ("md" . markdown-mode) ("diff" . diff-mode) ("patch" . diff-mode))
+  "Fence names whose mode is not NAME-mode.")
+
+(defun mate--code-mode (lang)
+  "Return the major mode that colors code in LANG (a fence name), or nil.
+The name comes from the AI, so only modes that visit files are used:
+those named in `auto-mode-alist' or `interpreter-mode-alist', or
+loaded ones that derive from `prog-mode', `text-mode' or `conf-mode'.
+A name like \"server\" never calls `server-mode'."
+  (let* ((l (downcase lang))
+         (mode (or (cdr (assoc l mate--code-languages))
+                   (and (string-match-p "\\`[a-z0-9+#-]+\\'" l)
+                        (intern (concat l "-mode"))))))
+    (and mode (fboundp mode)
+         (or (rassq mode auto-mode-alist)
+             (rassq mode interpreter-mode-alist)
+             (and (not (autoloadp (symbol-function mode)))
+                  (provided-mode-derived-p mode 'prog-mode 'text-mode 'conf-mode)))
+         mode)))
+
+(defun mate--color-code (code mode)
+  "Return CODE with the `face' properties MODE gives it, or CODE as is.
+MODE runs in a temporary buffer with its hooks delayed (and so never
+run), so it starts no language server or other add-on."
+  (if (or (not mate-code-colors) (not mode) (> (length code) mate-code-colors-max-chars))
+      code
+    (condition-case nil
+        (with-temp-buffer
+          (insert code)
+          (delay-mode-hooks (funcall mode))
+          (font-lock-ensure)
+          (let ((out (copy-sequence code)) (i (point-min)))
+            (set-text-properties 0 (length out) nil out)
+            (while (< i (point-max))
+              (let ((next (next-single-property-change i 'face nil (point-max)))
+                    (f (or (get-text-property i 'face) (get-text-property i 'font-lock-face))))
+                (when f (put-text-property (1- i) (1- next) 'face f out))
+                (setq i next)))
+            out))
+      (error code))))
+
+(defun mate--color-code-blocks (text)
+  "Return TEXT with the code of its fenced blocks colored.
+The fence lines are dimmed; a block with no language name, or one with
+no mode (`mate--code-mode'), keeps its plain text."
+  (if (not (string-match-p "^[ \t]*```" text))
+      text
+    (let ((lines (split-string text "\n")) out)
+      (while lines
+        (let ((line (pop lines)))
+          (if (not (string-match "\\`[ \t]*```[ \t]*\\([^ \t`]*\\)" line))
+              (push line out)
+            (let ((mode (and (> (length (match-string 1 line)) 0)
+                             (mate--code-mode (match-string 1 line))))
+                  body)
+              (push (propertize line 'face 'shadow) out)
+              (while (and lines (not (string-match-p "\\`[ \t]*```" (car lines))))
+                (push (pop lines) body))
+              (when body
+                (push (mate--color-code (string-join (nreverse body) "\n") mode) out))
+              (when lines (push (propertize (pop lines) 'face 'shadow) out))))))
+      (string-join (nreverse out) "\n"))))
+
 (defun mate--harness-width ()
   "Return the usable text width of the harness window, or 80."
   (let ((w (and (buffer-live-p mate--harness) (get-buffer-window mate--harness t))))
@@ -1091,7 +1171,7 @@ CANVAS-NAME, if given, is named in the report of the applied edits.
 OUTSIDE is the number of applied edits that fell outside the selection."
   (let* ((where (if canvas-name (format " in %s" canvas-name) ""))
          (prose (mate--tidy-prose (mate--prose reply)))
-         (shown (mate--render-tables prose (mate--harness-width)))
+         (shown (mate--color-code-blocks (mate--render-tables prose (mate--harness-width))))
          (applied (length (car result)))
          (skipped (cdr result)))
     (append
@@ -1357,7 +1437,7 @@ and TAB on the line shows or hides them (`mate-fold-toggle')."
   "Return the lines folded under an answered Lisp step.
 SRC is the form as the AI sent it, FORM-WARNINGS the warnings shown
 when you were asked, RESULT the masked result or nil."
-  (append (list src)
+  (append (list (mate--color-code src 'emacs-lisp-mode))
           (mapcar (lambda (w) (concat (mate--step-symbol 'warn) " "
                                       (string-remove-prefix "-- " w)))
                   form-warnings)
@@ -2103,7 +2183,7 @@ non-nil when a form that changes files ran."
                                                                   (buffer-local-value 'default-directory canvas)))
                                                    "Run this Lisp? It is not a simple lookup.")))
                                       'warning))
-                (mate--say (concat "      " (string-replace "\n" "\n      " src)))
+                (mate--say (concat "      " (string-replace "\n" "\n      " (mate--color-code src 'emacs-lisp-mode))))
                 (when act
                   (setq warns (mate--elisp-act-warnings canvas form src round))
                   (dolist (w warns) (mate--say w 'warning)))
@@ -2181,7 +2261,8 @@ happened to the edits is noted for the next request."
         (let ((prose (mate--tidy-prose
                       (string-trim (replace-regexp-in-string mate--elisp-re "" (mate--prose reply))))))
           (unless (string-empty-p prose)
-            (mate--say (concat "ai> " (mate--render-tables prose (mate--harness-width)))
+            (mate--say (concat "ai> " (mate--color-code-blocks
+                                       (mate--render-tables prose (mate--harness-width))))
                        mate--ai-reply-faces))
           (when blocks
             (let ((result (mate--apply canvas blocks scope)))

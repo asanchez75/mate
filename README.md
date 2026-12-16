@@ -283,6 +283,7 @@ is switched off and the buffer is that large), select a smaller part.
 | `mate-shell-share` | `t` | `nil` keeps the output of your `!` commands from the AI |
 | `mate-elisp-enabled` | `t` | `nil` stops the AI from looking things up or acting: it then gets the whole buffer (or your selection) and can only edit |
 | `mate-confirm-chars` | `20000` | Ask before sending more than this |
+| `mate-code-colors` | `t` | Colors code in the AI's replies and the Lisp mate shows, with the Emacs mode of its language; `nil` shows it plain |
 | `mate-step-symbols` | `auto` | `ascii` shows `. + ? ! x -` instead of `· ✓ ? ! ✗ –` |
 
 `M-x customize-group RET mate` lists the others.

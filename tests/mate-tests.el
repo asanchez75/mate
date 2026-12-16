@@ -1358,6 +1358,12 @@ faces are also put in `font-lock-face', which it shows instead."
         (should (funcall hidden "^      (copy-file \"a.txt\" \"c.txt\")$"))
         (should (funcall hidden "^      → nil$"))
         (should (funcall hidden "^      (copy-file \"a.txt\" \"d.txt\")$"))
+        ;; The folded Lisp is colored as Lisp.
+        (save-excursion
+          (goto-char (point-min))
+          (re-search-forward "^      (\\(copy-file\\) \"a.txt\" \"c.txt\")$")
+          (should (memq 'font-lock-string-face
+                        (ensure-list (get-text-property (+ (match-end 1) 2) 'face)))))
         ;; A long folded line wraps under its own text.
         (save-excursion
           (goto-char (point-min))
@@ -1383,6 +1389,55 @@ faces are also put in `font-lock-face', which it shows instead."
         ;; Elsewhere TAB is not taken.
         (goto-char (point-max))
         (should-not (eq (key-binding (kbd "TAB")) #'mate-fold-toggle))))))
+
+(ert-deftest mate-code-blocks-are-colored-by-their-mode ()
+  (let* ((text "Try:\n```python\ndef f():\n    return 1  # one\n```\nDone.")
+         (r (mate--color-code-blocks text)))
+    ;; Same text; colors from python-mode; dim fences; prose untouched.
+    (should (equal (substring-no-properties r) text))
+    (should (eq (get-text-property (string-search "def" r) 'face r) 'font-lock-keyword-face))
+    (should (memq (get-text-property (string-search "one" r) 'face r)
+                  '(font-lock-comment-face font-lock-comment-delimiter-face)))
+    (should (eq (get-text-property (string-search "```python" r) 'face r) 'shadow))
+    (should (eq (get-text-property (string-search "```\nDone" r) 'face r) 'shadow))
+    (should-not (get-text-property (string-search "Done" r) 'face r)))
+  ;; No name, an unknown name, or colors off: plain code.
+  (dolist (fence '("```" "```nosuchlang" "```server"))
+    (let ((r (mate--color-code-blocks (concat fence "\n(defun f ())\n```"))))
+      (should-not (get-text-property (string-search "defun" r) 'face r))))
+  (let ((mate-code-colors nil))
+    (should-not (get-text-property 1 'face (mate--color-code "(defun f ())" 'emacs-lisp-mode))))
+  (let ((mate-code-colors-max-chars 5))
+    (should-not (get-text-property 1 'face (mate--color-code "(defun f ())" 'emacs-lisp-mode)))))
+
+(ert-deftest mate-code-mode-is-a-file-mode-only ()
+  ;; The fence name comes from the AI: it must never pick a minor mode
+  ;; or any other function.
+  (should (eq (mate--code-mode "elisp") 'emacs-lisp-mode))
+  (should (eq (mate--code-mode "Python") 'python-mode))
+  (should (eq (mate--code-mode "bash") 'sh-mode))
+  (dolist (name '("server" "global-auto-revert" "view" "auto-save" "../x" "a b" ""))
+    (should-not (mate--code-mode name))))
+
+(ert-deftest mate-code-colors-run-no-mode-hooks ()
+  ;; Hooks start language servers and the like: never for a display.
+  (let* ((ran nil)
+         (python-mode-hook (list (lambda () (setq ran t))))
+         (prog-mode-hook (list (lambda () (setq ran t))))
+         (after-change-major-mode-hook (list (lambda () (setq ran t)))))
+    ;; Colored all the same: the colors are not in the hooks.
+    (should (get-text-property 0 'face (mate--color-code "def f():\n    pass" 'python-mode)))
+    (should-not ran)))
+
+(ert-deftest mate-code-in-a-reply-keeps-the-reply-background ()
+  (mate-test-with-buffer "canvas text\n"
+    (let* ((s (mate-test--finish (current-buffer) "Run this:\n```elisp\n(defun f () 1)\n```\nThen done."))
+           (i (string-search "defun" s))
+           (f (get-text-property i 'face s)))
+      (should (memq 'font-lock-keyword-face f))
+      (should (memq 'mate-ai-reply f))
+      ;; The code's color comes first, so it shows over the background.
+      (should (< (cl-position 'font-lock-keyword-face f) (cl-position 'mate-ai-reply f))))))
 
 (provide 'mate-tests)
 ;;; mate-tests.el ends here
