@@ -247,7 +247,16 @@ is switched off and the buffer is that large), select a smaller part.
 ## Limits
 
 - One harness at a time.
-- mate cannot see buffers open in another Emacs, only the files that Emacs has saved.
+- **mate works inside the Emacs you start it in.** It sees every buffer, window and
+  frame of that running Emacs. It cannot see buffers of a separate Emacs program, for
+  example one running in another terminal; from there, only files that Emacs has
+  saved are visible.
+- **No Emacs server, on purpose.** A server opens a socket through which any program
+  running under your account can make Emacs run Lisp. mate does not need one: it runs
+  the AI's Lisp directly inside its own Emacs. There, Lisp is the AI's one general
+  tool, the way a shell is for coding agents: any Lisp command available in that Emacs
+  can be used, except quitting Emacs. Lookups run at once; everything else after your
+  `y`.
 - If an action the AI runs asks a question, Emacs asks you, in the middle of the AI's
   turn.
 - Tested with Emacs 29.3, `claude-agent-acp` 0.117.1 and `acp.el` 0.14.3, mostly on
