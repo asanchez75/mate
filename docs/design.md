@@ -89,7 +89,7 @@ sends back:
 changes a file, so mate shows it and asks y/n; on `y` it runs it and sends the result.
 
 **4. The AI answers.** A reply with no ELISP block ends the request: mate shows its
-text, applies any edit blocks, and writes `— done in 14s`. What was applied or skipped
+text, applies any edit blocks, and its mode line says `ready · done in 14s at 13:47`. What was applied or skipped
 is told to the AI at the start of the next request.
 
 Each exchange of an ELISP block and its results is a **round**. A request may take at
@@ -294,8 +294,9 @@ The two sides stay distinct: the AI asks before it acts, you act directly.
 mate collects the AI's reply and parses it as a whole for blocks, so its text appears
 only when the reply is complete. To show that work is going on, the harness's own mode
 line shows the state right after the buffer name (`working 23s, last output 12s ago`, `waiting for your y/n`,
-`ready`), every window's mode line shows ` mate: 23s` while it works, and each request
-ends with `done in` or `cancelled after`.
+`ready`), every other window's mode line shows ` mate: 23s` while it works, and after a
+request the status says `done in` or `cancelled after`, when, and whether the canvas is
+unsaved. The conversation itself has no end line: the timing would only repeat the bar.
 
 The display is computed from mate's state each time it is drawn; a once-a-second timer
 only triggers redrawing and stops itself when nothing is in flight. So the display can

@@ -927,7 +927,7 @@ y/n answers (t, nil or `quit'), or a function called with the prompt."
     (should-not mate--busy)
     (should-not (string-match-p "HACKED" (with-current-buffer canvas (buffer-string))))
     (should (file-exists-p (expand-file-name "main.tex" root)))
-    (should (string-match-p "\\* That file only documents the formats\\.\n  — done in" (mate-ws-test--harness-text)))))
+    (should (string-match-p "\\* That file only documents the formats\\.\n\n[^\n]*\\'" (mate-ws-test--harness-text)))))
 
 (ert-deftest mate-ws-loop-big-read-asks-and-decline-ends ()
   (mate-ws-test-with-loop "chapters/intro.tex"

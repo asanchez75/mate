@@ -1360,17 +1360,25 @@ faces are also put in `font-lock-face', which it shows instead."
 (ert-deftest mate-prose-blank-lines-collapse ()
   (should (equal (mate--tidy-prose "a\n\n\n  \nb\n\nc") "a\n\nb\n\nc")))
 
-(ert-deftest mate-end-line-says-the-canvas-is-not-saved ()
+(ert-deftest mate-mode-line-says-the-canvas-is-not-saved ()
   (mate-test-with-loop
     (insert "q")
     (mate-send)
     (mate-test--answer requests (concat "Done.\n" (mate-test--block "tiny" "small")))
-    (should (string-match-p "^  — done in [0-9]+s · a\\.txt not saved$" (mate-test--harness-text)))
+    ;; Only in the mode line: the conversation has no end line.
+    (should (string-match-p "\\` ready · done in [0-9]+s at [0-9:]+ · a\\.txt not saved | canvas: a\\.txt"
+                            (mate--header)))
+    (should-not (string-match-p "done in\\|not saved" (mate-test--harness-text)))
+    ;; Saving clears it at once, without a new request.
     (with-current-buffer canvas (save-buffer))
-    (insert "q")
+    (should (string-match-p "\\` ready · done in [0-9]+s at [0-9:]+ | canvas" (mate--header)))
+    ;; One blank line before the prompt, and still one before the next request.
+    (should (string-match-p "\\* Done\\.\n\\(?:.*\n\\)*\n[^\n]*\\'" (mate-test--harness-text)))
+    (insert "again")
     (mate-send)
-    (mate-test--answer requests "Nothing to change.")
-    (should (string-match-p "Nothing to change\\.\n  — done in [0-9]+s\n" (mate-test--harness-text)))))
+    (mate-test--answer requests "Again.")
+    (should (string-match-p "\n\n> again\n\n\\* Again\\.\n\n" (mate-test--harness-text)))
+    (should-not (string-match-p "\n\n\n" (mate-test--harness-text)))))
 
 (ert-deftest mate-answered-lisp-is-folded-and-tab-unfolds-it ()
   (mate-test-with-loop
@@ -1797,7 +1805,7 @@ faces are also put in `font-lock-face', which it shows instead."
       (should (equal (mate--mode-line) " mate: y/n?")))
     (mate-test--answer requests "Done.")
     (should-not mate--busy)
-    (should (string-match-p "^  — done in 1m2[34]s$" (mate-test--harness-text)))
+    (should-not (string-match-p "done in" (mate-test--harness-text)))
     ;; The bar says it too, with the time of day, until the next request.
     (should (string-match-p "\\` ready · done in 1m2[34]s at [0-9][0-9]:[0-9][0-9] | canvas: a.txt" (mate--header)))
     ;; A new session forgets it: it belonged to the old conversation.
@@ -1818,11 +1826,11 @@ faces are also put in `font-lock-face', which it shows instead."
     (mate-test--answer requests "Checking.\n<<<ELISP\n(list 1 2)\nELISP>>>")
     ;; The Lisp round goes on: same request, same clock, no end line yet.
     (should mate--busy)
-    (should-not (string-match-p "— done in" (mate-test--harness-text)))
+    (should-not (string-match-p "done in" (mate-test--harness-text)))
     (should (string-match-p "working 3[01]s (Lisp round 1)" (mate--header)))
     (mate-cancel)
     (mate-test--answer requests "Stopped.")
-    (should (string-match-p "^  — cancelled after 3[01]s$" (mate-test--harness-text)))
+    (should-not (string-match-p "cancelled after" (mate-test--harness-text)))
     (should (string-match-p "\\` ready · cancelled after 3[01]s at " (mate--header)))
     (should-not mate--started)))
 

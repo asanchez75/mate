@@ -1512,9 +1512,14 @@ Return the position where TEXT starts."
       (save-excursion (goto-char (mate--input-start)) (forward-line 0) (point)))))
 
 (defun mate--gap ()
-  "Say a blank line, the space before a message, unless nothing is above."
+  "Say a blank line, the space before a message.
+Not when nothing is above, nor right after another blank line."
   (let ((end (mate--said-end)))
-    (when (and end (> end (with-current-buffer mate--harness (point-min))))
+    (when (and end
+               (with-current-buffer mate--harness
+                 (and (> end (point-min))
+                      (not (and (> end (1+ (point-min)))
+                                (equal (buffer-substring-no-properties (- end 2) end) "\n\n"))))))
       (mate--say ""))))
 
 (defun mate--unsay (from to)
@@ -1553,7 +1558,14 @@ stretch goes."
                          ((>= quiet 10) (format ", last output %s ago" (mate--duration quiet)))
                          (t "")))))
         ((eq mate--state 'ready)
-         (if mate--last-done (concat "ready · " mate--last-done) "ready"))
+         (if (not mate--last-done)
+             "ready"
+           (concat "ready · " mate--last-done
+                   ;; Checked as it is drawn: saving the canvas clears it.
+                   (let ((c (ignore-errors (mate--canvas))))
+                     (if (and (buffer-live-p c) (buffer-file-name c) (buffer-modified-p c))
+                         (format " · %s not saved" (buffer-name c))
+                       "")))))
         ((eq mate--state 'starting) "agent starting")
         (mate--session-lost "agent off (session lost; the next request starts a new one)")
         (t "agent off")))
@@ -1587,20 +1599,15 @@ left running could only redraw, never claim work."
   (cancel-function-timers #'mate--tick)
   (setq mate--tick-timer nil))
 
-(defun mate--end-clock (&optional canvas)
-  "Say how long the request took, and stop the clock.
-When CANVAS visits a file with unsaved changes, say so too."
+(defun mate--end-clock ()
+  "Note how long the request took, for the status, and stop the clock.
+Only the mode line shows it (`mate--status'), not the conversation."
   (when mate--started
     (setq mate--last-done (format "%s %s at %s" (if mate--cancelled "cancelled after" "done in")
                                   (mate--duration (- (float-time) mate--started))
                                   (format-time-string "%H:%M")))
-    (mate--say (format "  — %s %s%s" (if mate--cancelled "cancelled after" "done in")
-                       (mate--duration (- (float-time) mate--started))
-                       (if (and (buffer-live-p canvas) (buffer-file-name canvas)
-                                (buffer-modified-p canvas))
-                           (format " · %s not saved" (buffer-name canvas))
-                         ""))
-               'shadow))
+    ;; Space before the prompt, as in Claude Code.
+    (mate--gap))
   (setq mate--started nil mate--last-activity nil)
   (mate--stop-ticking))
 
@@ -1865,7 +1872,7 @@ whatever happens."
         (when mate--outcome
           (mate--log "outcome noted for the next request (%d chars): %S"
                      (length (mate--outcome-text)) mate--outcome))
-        (mate--end-clock canvas)
+        (mate--end-clock)
         (setq mate--busy nil mate--asking nil)
         (when scope (mate--free-scope scope))))))
   (force-mode-line-update t))
@@ -2372,7 +2379,7 @@ happened to the edits is noted for the next request."
               (setq sent t)))))
       (unless sent
         (when edits (mate--note edits))
-        (mate--end-clock canvas)
+        (mate--end-clock)
         (setq mate--busy nil mate--round 0)
         (when scope (mate--free-scope scope))
         (force-mode-line-update t)))))

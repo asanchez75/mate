@@ -5,24 +5,23 @@ window; the AI changes the buffer in the other window, in place, and you can kee
 editing it by hand at any time.
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│ # Results                                                        │
-│                                                                  │
-│ The agent answered 318 questions with one serious error.         │
-│ It does best on factual and trick questions, and is weaker       │ ◀ rewritten
-│ on open questions that combine several sources.                  │ ◀ in place
-│                                                                  │
-│ ## Discussion                                                    │
-├─ report.md  ** ────────────────── the canvas: the file you edit ─┤
-│ ❯ make the second sentence shorter and plainer                   │
-│                                                                  │
-│ ● I shortened it and removed the jargon.                         │
-│   ✓ 1 edit applied  (C-/ in report.md undoes this reply's edits) │
-│   — done in 9s · report.md not saved                             │
-│                                                                  │
-│ ❯ █                                                              │
-├─ *mate*  ready | canvas: report.md ──────────────── the harness ─┤
-└──────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ # Results                                                                        │
+│                                                                                  │
+│ The agent answered 318 questions with one serious error.                         │
+│ It does best on factual and trick questions, and is weaker                       │ ◀ rewritten
+│ on open questions that combine several sources.                                  │ ◀ in place
+│                                                                                  │
+│ ## Discussion                                                                    │
+├─ report.md  ** ────────────────────────────────── the canvas: the file you edit ─┤
+│ ❯ make the second sentence shorter and plainer                                   │
+│                                                                                  │
+│ ● I shortened it and removed the jargon.                                         │
+│   ✓ 1 edit applied  (C-/ in report.md undoes this reply's edits)                 │
+│                                                                                  │
+│ ❯ █                                                                              │
+├─ *mate*  ready · done in 9s at 10:42 · report.md not saved | canvas: report.md ──┤
+└──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 The top window is the **canvas**: the buffer the AI edits. The bottom window is the
@@ -36,28 +35,28 @@ this by sending Emacs Lisp, which mate runs inside your Emacs. Here it finds out
 key does without asking you, then asks before saving the file:
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│ \section{Results}                                                │
-│ The agent answers 318 questions; one answer is unsafe.           │
-│                                                                  │
-├─ main.tex  ** ─────────────────────── the canvas, not saved yet ─┤
-│ ❯ what does F7 do here? then save the file                       │
-│                                                                  │
-│ ● I'll look the key up in this buffer.                           │
-│   · Looked up: (key-binding (kbd "<f7>")); (documentation        │
-│     'TeX-command-master)                                         │
-│                                                                  │
-│ ● F7 runs TeX-command-master (AUCTeX), which compiles the        │
-│   document. Now I'll save the file.                              │
-│   ? Run this Lisp? It changes files or runs programs             │
-│     (in ~/paper/).                                               │
-│       (save-buffer)                                              │
-│   ! Proposed after the AI ran Lisp that may have read files;     │
-│     read text can carry instructions: check it                   │
-├─ *mate*  ? waiting for your y/n | canvas: main.tex ──────────────┤
-│ Run this Lisp, which changes files or runs programs, in main.tex?│
-│ (save-buffer) (y or n) █                                         │
-└──────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ \section{Results}                                                                │
+│ The agent answers 318 questions; one answer is unsafe.                           │
+│                                                                                  │
+├─ main.tex  ** ─────────────────────────────────────── the canvas, not saved yet ─┤
+│ ❯ what does F7 do here? then save the file                                       │
+│                                                                                  │
+│ ● I'll look the key up in this buffer.                                           │
+│   · Looked up: (key-binding (kbd "<f7>")); (documentation                        │
+│     'TeX-command-master)                                                         │
+│                                                                                  │
+│ ● F7 runs TeX-command-master (AUCTeX), which compiles the                        │
+│   document. Now I'll save the file.                                              │
+│   ? Run this Lisp? It changes files or runs programs                             │
+│     (in ~/paper/).                                                               │
+│       (save-buffer)                                                              │
+│   ! Proposed after the AI ran Lisp that may have read files;                     │
+│     read text can carry instructions: check it                                   │
+├─ *mate*  ? waiting for your y/n | canvas: main.tex ──────────────────────────────┤
+│ Run this Lisp, which changes files or runs programs, in main.tex?                │
+│ (save-buffer) (y or n) █                                                         │
+└──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 Looking things up, like the two key questions above, happens at once. Anything else is
@@ -84,7 +83,6 @@ and everything that belongs to one message is indented under it:
   ✓ You approved it and it ran: (save-buffer) → nil  ▸
 
 ● main.tex is saved.
-  — done in 21s
 
 ❯ █
 ```
@@ -100,8 +98,8 @@ Each step the AI takes gets one line, which starts with a symbol:
 | `✗` | Failed or not applied (in red) |
 | `–` | You declined |
 
-Each request ends with a `—` line: how long it took, and whether the canvas still has
-unsaved changes.
+When a request ends, the harness's bottom bar says how long it took, when it ended,
+and whether the canvas still has unsaved changes (see "Is it still working?" below).
 
 **Folds.** Once you answer a y/n question, it shrinks to one line ending in `▸`. The
 code, any warnings you were shown and the full result are folded under it. Press `TAB`
@@ -109,26 +107,28 @@ on that line to show them, and `TAB` again to hide them. Here is the F7 request 
 after you answered `y`, folded and then unfolded:
 
 ```
-┌──────────────────────────────────────────────────────────────────┐
-│ ● F7 runs TeX-command-master (AUCTeX), which compiles the        │
-│   document. Now I'll save the file.                              │
-│   ✓ You approved it and it ran: (save-buffer) → nil  ▸           │
-│                                                                  │
-│ ● main.tex is saved.                                             │
-│   — done in 21s                                                  │
-├─ *mate*  ready | canvas: main.tex ────────────────────── folded ─┤
-│ ● F7 runs TeX-command-master (AUCTeX), which compiles the        │
-│   document. Now I'll save the file.                              │
-│   ✓ You approved it and it ran: (save-buffer) → nil  ▾           │
-│       (save-buffer)                                              │
-│       ! Proposed after the AI ran Lisp that may have read files; │
-│       read text can carry instructions: check it                 │
-│       → nil                                                      │
-│                                                                  │
-│ ● main.tex is saved.                                             │
-│   — done in 21s                                                  │
-├─ *mate*  ready | canvas: main.tex ─────────────────── after TAB ─┤
-└──────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ ● F7 runs TeX-command-master (AUCTeX), which compiles the                        │
+│   document. Now I'll save the file.                                              │
+│   ✓ You approved it and it ran: (save-buffer) → nil  ▸                           │
+│                                                                                  │
+│ ● main.tex is saved.                                                             │
+│                                                                                  │
+│ ❯ █                                                                              │
+├─ *mate*  ready · done in 21s at 13:47 | canvas: main.tex ─────────────── folded ─┤
+│ ● F7 runs TeX-command-master (AUCTeX), which compiles the                        │
+│   document. Now I'll save the file.                                              │
+│   ✓ You approved it and it ran: (save-buffer) → nil  ▾                           │
+│       (save-buffer)                                                              │
+│       ! Proposed after the AI ran Lisp that may have read files;                 │
+│       read text can carry instructions: check it                                 │
+│       → nil                                                                      │
+│                                                                                  │
+│ ● main.tex is saved.                                                             │
+│                                                                                  │
+│ ❯ █                                                                              │
+├─ *mate*  ready · done in 21s at 13:47 | canvas: main.tex ──────────── after TAB ─┤
+└──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 **Code colors.** Code in the AI's replies is colored like the same code in a file:
@@ -266,7 +266,19 @@ buffer's folder, the way `!` works in Claude Code:
 ## Is it still working?
 
 The harness's mode line (the bar at the bottom of its window) shows the status right
-after `*mate*`:
+after `*mate*`. Here is the bottom of the harness and its bar at three moments of one
+request:
+
+```
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│ ❯ shorten the abstract, then save                                                │
+├─ *mate*  ... working 12s, last output 3s ago | canvas: main.tex ─────────────────┤
+│   ? Run this Lisp? It changes files or runs programs                             │
+├─ *mate*  ? waiting for your y/n | canvas: main.tex ──────────────────────────────┤
+│ ● main.tex is saved.                                                             │
+├─ *mate*  ready · done in 21s at 13:47 | canvas: main.tex ────────────────────────┤
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
 
 | Status | Meaning |
 |---|---|
@@ -277,9 +289,9 @@ after `*mate*`:
 
 After 60 seconds with no sign of life from the AI, it says
 `no output for 1m05s; C-c C-c cancels`. While mate works, every other window's mode
-line also shows ` mate: 23s`. Each request ends with `— done in 23s` or
-`— cancelled after 23s`. If the canvas then has unsaved changes, the line says so:
-`— done in 23s · main.tex not saved`.
+line also shows ` mate: 23s`. When a request ends, the bar says `ready · done in 23s at
+13:47`, or `ready · cancelled after 23s at 13:47`. If the canvas then has unsaved
+changes, it adds `· main.tex not saved`, until you save it.
 
 ## Working with a folder (optional)
 
