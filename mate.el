@@ -427,6 +427,10 @@ Each is (LABEL KIND BLOCK): LABEL names the file (and pages), KIND is
 (defvar mate--agent-prompt-caps nil
   "The agent's promptCapabilities from initialize, or nil when unknown.")
 
+(defvar mate--yes-to-all nil
+  "Non-nil after you answered `!' to a question: the request's other
+questions are not asked (see `mate--ask').  Cleared when it ends.")
+
 (defvar mate--session-lost nil
   "Non-nil when a session existed and was lost (failure, dead agent).
 The next new session then says that the AI has forgotten the conversation.")
@@ -1644,6 +1648,7 @@ stretch goes."
                 (quiet (and mate--last-activity (- now mate--last-activity))))
            (concat (format "... working %s" (mate--duration (- now (or mate--started now))))
                    (if (> mate--round 0) (format " (Lisp round %d)" mate--round) "")
+                   (if mate--yes-to-all " · yes to all" "")
                    (cond ((null quiet) "")
                          ((>= quiet mate--quiet-seconds)
                           (format ", no output for %s; C-c C-c cancels" (mate--duration quiet)))
@@ -1700,7 +1705,7 @@ Only the mode line shows it (`mate--status'), not the conversation."
                                   (format-time-string "%H:%M")))
     ;; Space before the prompt, as in Claude Code.
     (mate--gap))
-  (setq mate--started nil mate--last-activity nil)
+  (setq mate--started nil mate--last-activity nil mate--yes-to-all nil)
   (mate--stop-ticking))
 
 (defun mate--header ()
@@ -1764,7 +1769,7 @@ A session that existed is marked lost (see `mate--session-lost')."
         mate--outcome nil mate--files-result nil mate--user-shell nil
         mate--cancelled nil mate--round 0 mate--read-chars 0
         mate--rules-pending nil mate--prompt-text nil
-        mate--view-approved nil mate--agent-prompt-caps nil
+        mate--view-approved nil mate--agent-prompt-caps nil mate--yes-to-all nil
         mate--started nil mate--last-activity nil
         mate--turn (1+ mate--turn)))
 
@@ -2460,7 +2465,7 @@ non-nil when a form that changes files ran."
                      (error (list 'error (error-message-string err)))))
              (form (cadr read))
              (short (truncate-string-to-width (string-replace "\n" " " src) 70 nil nil "…"))
-             (fn nil) (act nil) (from nil) (to nil) (warns nil)
+             (fn nil) (act nil) (from nil) (to nil) (warns nil) (yes nil)
              (res
               (cond
                ((eq (car read) 'error)
@@ -2504,15 +2509,17 @@ non-nil when a form that changes files ran."
                   (dolist (w warns) (mate--say w 'warning)))
                 (setq to (mate--said-end))
                 (redisplay t)
-                (if (mate--ask (if act
-                                   (format "Run this Lisp, which %s, in %s? %s "
-                                           act (buffer-name canvas)
-                                           (truncate-string-to-width
-                                            (string-replace "\n" " " src) 200 nil nil "..."))
-                                 (format "Run this Lisp in %s? %s "
-                                         (buffer-name canvas)
-                                         (truncate-string-to-width
-                                          (string-replace "\n" " " src) 300 nil nil "..."))))
+                (if (setq yes (mate--ask (if act
+                                             (format "Run this Lisp, which %s, in %s? %s "
+                                                     act (buffer-name canvas)
+                                                     (truncate-string-to-width
+                                                      (string-replace "\n" " " src) 200 nil nil "..."))
+                                           (format "Run this Lisp in %s? %s "
+                                                   (buffer-name canvas)
+                                                   (truncate-string-to-width
+                                                    (string-replace "\n" " " src) 300 nil nil "...")))
+                                         ;; After a read, an action always asks.
+                                         (and act (> round 1))))
                     (let ((r (progn (when act (setq acted t))
                                     (mate--elisp-eval canvas form t))))
                       (push (format "%d. %s  (you approved it)" i short) report)
@@ -2522,8 +2529,10 @@ non-nil when a form that changes files ran."
                         (mate--step-folded
                          (if (eq (car r) 'ok) 'done 'fail)
                          (format "%s: %s → %s"
-                                 (if (eq (car r) 'ok) "You approved it and it ran"
-                                   "You approved it, but it failed")
+                                 (cond ((and (eq yes 'auto) (eq (car r) 'ok)) "Approved by ! and it ran")
+                                       ((eq yes 'auto) "Approved by !, but it failed")
+                                       ((eq (car r) 'ok) "You approved it and it ran")
+                                       (t "You approved it, but it failed"))
                                  short
                                  (truncate-string-to-width (car (split-string out "\n")) 80 nil nil "…"))
                          (mate--fold-details src warns out)))
@@ -2623,7 +2632,8 @@ happened to the edits is noted for the next request."
              ((and mate--attachments (not mate--view-approved)
                    (not (setq mate--view-approved
                               (mate--ask (format "Send %s to the AI? Images and PDFs are sent as they are (no masking) "
-                                                 (truncate-string-to-width (mate--attachment-names) 160 nil nil "...")))))
+                                                 (truncate-string-to-width (mate--attachment-names) 160 nil nil "..."))
+                                         t)))
                    (progn (setq mate--attachments nil) t))
               (mate--step 'declined "You declined; the files were not sent and the request ends"))
              ((or (/= turn mate--turn) (mate--check-agent))
@@ -3234,17 +3244,38 @@ when a reply arrives, whatever you did last, so it never uses one."
   (let ((use-dialog-box nil))
     (y-or-n-p prompt)))
 
-(defun mate--ask (prompt)
+(defun mate--ask (prompt &optional always)
   "Ask PROMPT y/n while the header says so.
 `C-g' counts as no, and so does `C-c C-c' (mate's cancel key, which
-would otherwise be undefined in the minibuffer)."
-  (let ((mate--asking t)
-        (y-or-n-p-map (let ((m (make-sparse-keymap)))
-                        (set-keymap-parent m y-or-n-p-map)
-                        (define-key m (kbd "C-c C-c") #'y-or-n-p-insert-n)
-                        m)))
-    (force-mode-line-update t)
-    (condition-case nil (mate--y-or-n-p prompt) (quit nil))))
+would otherwise be undefined in the minibuffer).  `!' answers yes to
+this question and to the rest of the request (`mate--yes-to-all'):
+later questions are then not asked, and this returns `auto'.  With
+ALWAYS, the question is asked anyway and `!' counts as a plain yes:
+for file moves, the first image or PDF of a session, and actions
+proposed after a read."
+  (if (and mate--yes-to-all (not always))
+      (progn (mate--log "yes to all: %s" prompt) 'auto)
+    (let* ((bang nil)
+           (mate--asking t)
+           (y-or-n-p-map (let ((m (make-sparse-keymap)))
+                           (set-keymap-parent m y-or-n-p-map)
+                           (define-key m (kbd "C-c C-c") #'y-or-n-p-insert-n)
+                           (unless always
+                             (define-key m "!" (lambda () (interactive)
+                                                 (setq bang t)
+                                                 (y-or-n-p-insert-y))))
+                           m))
+           (yes (progn
+                  (force-mode-line-update t)
+                  (condition-case nil
+                      (mate--y-or-n-p (if always prompt
+                                        (concat prompt "(! = yes to the rest of this request) ")))
+                    (quit nil)))))
+      (when (and yes bang)
+        (setq mate--yes-to-all t)
+        (mate--step 'warn "Yes to all until this request ends (file moves, the first image or PDF, and actions after a read still ask)")
+        (force-mode-line-update t))
+      yes)))
 
 (defun mate--files-reply (canvas parsed mixed round)
   "Handle the FILES block PARSED of a reply about CANVAS.
@@ -3296,7 +3327,8 @@ ROUND > 0 means the batch came after the AI read other files."
                      (mate--ask (format "Run %s in %s (%s)%s? "
                                         (if (= n 1) "this file operation" (format "these %d file operations" n))
                                         label counts
-                                        (if fits "" "; the list is longer than the window: C-M-v scrolls it"))))))
+                                        (if fits "" "; the list is longer than the window: C-M-v scrolls it"))
+                                t))))
           (cond
            (mate--cancelled
             (mate--say "-- cancelled; no file was touched" 'shadow)

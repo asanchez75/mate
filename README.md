@@ -262,6 +262,7 @@ In the harness:
 | `Up` / `Down` | Earlier requests, from the top or bottom row of your request; on other rows of a long or several-line request, move the cursor |
 | `M-p` / `M-n` | Earlier requests, from anywhere in your request |
 | `C-c C-c` | Cancel the current request (also answers `n` to a question) |
+| `!` (at a question) | Yes, and yes to the rest of this request (see "Yes to all") |
 | `C-c C-n` | New conversation: the AI forgets the previous one |
 | `C-c C-a` | Switch to another AI (Codex, Antigravity, opencode, pi); it starts fresh |
 | `C-c C-f` | Attach an image or a PDF to your next request (`C-u` first: pages of a PDF) |
@@ -286,6 +287,13 @@ files are only saved when you save them, or when you approve the AI saving them.
   operation, run a shell command. Each action is shown and needs your `y`, one action
   at a time; the AI sees the result and can continue. Files the AI deletes through
   Emacs go to the trash (not files removed by a shell command it runs).
+- **Yes to all, for one request.** Answer `!` instead of `y`, and the rest of that
+  request runs without questions. The mode line says `· yes to all`, and each action
+  approved this way is marked `✓ Approved by ! and it ran`. Three kinds of question
+  still ask: moving, renaming or deleting files (FILES), the first image or PDF of a
+  session, and an action proposed after the AI read something (a file, a page,
+  command output), since what it read could carry instructions. Your next request
+  asks again.
 - **Remember what happened.** With your next request, the AI is told which of its
   changes were applied or skipped.
 - **See images and PDFs.** Ask it to read, describe or convert a picture or a PDF, for

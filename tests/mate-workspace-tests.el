@@ -1552,7 +1552,7 @@ reaches the user's real trash."
         (insert "q") (mate-send)
         (mate-ws-test--reply requests (concat "Next file.\n" (mate-ws-test--open "main.tex")))
         ;; Its own y/n only, no generic one; the request ends.
-        (should (equal asked '("Open main.tex in the canvas window instead of intro.tex? ")))
+        (should (equal asked '("Open main.tex in the canvas window instead of intro.tex? (! = yes to the rest of this request) ")))
         (should (equal (buffer-file-name (window-buffer cwin)) (expand-file-name "main.tex" root)))
         (should (eq (selected-window) sel))
         (should (buffer-live-p canvas))

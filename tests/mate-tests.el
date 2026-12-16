@@ -1867,9 +1867,11 @@ doc.pdf, notes.txt and id_rsa.png; nothing attached yet."
         (write-region mate-test--png nil (concat dir "page.png") nil 'silent))
       (insert "describe page.png")
       (mate-send)
+      ;; Even after `!' (yes to all), the first file of a session asks.
+      (setq mate--yes-to-all t)
       (mate-test--answer requests "Looking.\n<<<ELISP\n(mate-view-file \"page.png\")\nELISP>>>")
       ;; Asked, then sent with the image.
-      (should (string-match-p "\\`Send page.png (.*) to the AI\\? Images and PDFs are sent as they are" (car asked)))
+      (should (string-match-p "\\`Send page.png (.*) to the AI\\? Images and PDFs are sent as they are (no masking) \\'" (car asked)))
       (let ((prompt (map-nested-elt (plist-get (car requests) :request) '(:params prompt))))
         (should (equal (map-elt (elt prompt 1) 'type) "image")))
       (should (string-match-p "Sent to the AI: page.png" (mate-test--harness-text)))
@@ -1921,6 +1923,67 @@ in the minibuffer: `use-dialog-box' is off while they are asked."
     (should (equal seen '(nil nil)))
     ;; Elsewhere in Emacs, dialogs are untouched.
     (should (eq use-dialog-box t))))
+
+(defun mate-test--bang (_prompt)
+  "Answer a y/n question with `!', as typed in its minibuffer."
+  (cl-letf (((symbol-function 'y-or-n-p-insert-y) #'ignore))
+    (funcall (lookup-key y-or-n-p-map "!")))
+  t)
+
+(ert-deftest mate-yes-to-all-skips-the-request-s-other-questions ()
+  (let ((mate--yes-to-all nil) (asked nil) (mate--harness (generate-new-buffer " h")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'y-or-n-p)
+                   (lambda (p) (push p asked) (mate-test--bang p))))
+          ;; `!' answers yes and turns yes-to-all on.
+          (should (eq (mate--ask "Run this? ") t))
+          (should (equal asked '("Run this? (! = yes to the rest of this request) ")))
+          (should mate--yes-to-all)
+          (should (string-match-p "Yes to all until this request ends"
+                                  (with-current-buffer mate--harness (buffer-string))))
+          ;; The next question is not asked.
+          (should (eq (mate--ask "And this? ") 'auto))
+          (should (= 1 (length asked)))
+          ;; An exception still asks, without the `!' hint, and `!' there
+          ;; is not bound.
+          (cl-letf (((symbol-function 'y-or-n-p)
+                     (lambda (p) (push p asked) (should-not (lookup-key y-or-n-p-map "!")) t)))
+            (should (eq (mate--ask "Move files? " t) t)))
+          (should (equal (car asked) "Move files? "))
+          ;; The end of the request turns it off.
+          (setq mate--started (float-time))
+          (mate--end-clock)
+          (should-not mate--yes-to-all))
+      (kill-buffer mate--harness))))
+
+(ert-deftest mate-yes-to-all-in-a-request ()
+  "`!' approves the rest of the request, except an action after a read;
+the next request asks again."
+  (mate-test-with-loop
+    (let ((mate--yes-to-all nil))
+      (insert "do several things")
+      (mate-send)
+      (setq yn #'mate-test--bang)
+      (mate-test--answer requests "One.\n<<<ELISP\n(format \"%s\" 1)\nELISP>>>")
+      (should (= 1 (length asked)))
+      (should (string-match-p "header" (concat "header" (mate--header))))
+      (should (string-match-p "yes to all" (mate--header)))
+      ;; Another form that is not a lookup: approved without a question.
+      (setq yn t)
+      (mate-test--answer requests "Two.\n<<<ELISP\n(format \"%s\" 2)\nELISP>>>")
+      (should (= 1 (length asked)))
+      (should (string-match-p "Approved by ! and it ran: (format \"%s\" 2)" (mate-test--harness-text)))
+      ;; An action after a read always asks.
+      (mate-test--answer requests "Copy.\n<<<ELISP\n(copy-file \"a.txt\" \"c.txt\")\nELISP>>>")
+      (should (= 2 (length asked)))
+      (should-not (string-match-p "rest of this request" (car asked)))
+      (mate-test--answer requests "Done.")
+      (should-not mate--yes-to-all)
+      ;; The next request asks again.
+      (insert "again")
+      (mate-send)
+      (mate-test--answer requests "Three.\n<<<ELISP\n(format \"%s\" 3)\nELISP>>>")
+      (should (= 3 (length asked))))))
 
 (ert-deftest mate-view-rules-teach-mate-view-file ()
   (let ((mate-elisp-enabled t) (mate-view-enabled t))
