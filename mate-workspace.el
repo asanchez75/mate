@@ -1,17 +1,41 @@
 ;;; mate-workspace.el --- Workspace map for mate: tree, outlines, open buffers  -*- lexical-binding: t; -*-
 
+;; Copyright (C) 2026 Adam Sanchez
+
+;; Author: Adam Sanchez
+;; URL: https://github.com/asanchez75/mate
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is not part of GNU Emacs.
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 ;;; Commentary:
 
-;; Helpers that describe a folder the user chose (the workspace) to the
-;; AI, read-only: a file tree with sizes, one-line outlines of LaTeX and
-;; Kubernetes YAML files, the LaTeX include order, and the buffers open
-;; under the folder.  Nothing here edits, moves or sends anything; mate.el
-;; decides what goes into the prompt.  This file does not require mate.
+;; Helpers for mate's optional workspace, a folder the user chose.  They
+;; build its read-only map for the AI (file tree with sizes, outlines of
+;; LaTeX and Kubernetes YAML files, the LaTeX include order, the buffers
+;; open in it), read and search its files for the AI's lookups, mask
+;; secret-looking values, and check FILES batches (mkdir, move, trash) on
+;; a simulated tree before running them, so nothing is overwritten.
+;; mate.el decides what goes into the prompt; this file does not require
+;; mate.
 ;;
 ;; Safety rules kept here: names matching `mate-workspace-deny' are never
-;; listed nor outlined; symlinks that lead out of the folder are dropped;
-;; a Kubernetes Secret is outlined by kind and name only; outlines never
-;; contain values, only kinds, names, headings and labels.
+;; listed, outlined or read; symlinks that lead out of the folder are
+;; dropped; a Kubernetes Secret is outlined by kind and name only;
+;; outlines never contain values, only kinds, names, headings and labels.
 
 ;;; Code:
 

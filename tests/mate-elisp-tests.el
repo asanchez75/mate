@@ -1,12 +1,31 @@
 ;;; mate-elisp-tests.el --- Tests for the Lisp tool (docs/design.md)  -*- lexical-binding: t; -*-
 
+;; Copyright (C) 2026 Adam Sanchez
+
+;; Author: Adam Sanchez
+;; URL: https://github.com/asanchez75/mate
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is not part of GNU Emacs.
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
 ;;; Commentary:
 
-;; Tests for the Lisp tool (docs/design.md, section 5).
-;;
-;; The F7 and large-canvas tests were written first (phase 1) and failed;
-;; phases 2 and 3 made them pass.  Phase 4 replaced the test that pinned
-;; down the cause of the F7 report (no global keys) with one of the lookup.
+;; Tests for the Lisp tool (docs/design.md, section 5): the lookup
+;; check, the tiers, masking and caps of results, the lazy canvas and
+;; the tool loop.
 ;;
 ;; Run:
 ;;

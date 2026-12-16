@@ -252,7 +252,10 @@ is switched off and the buffer is that large), select a smaller part.
   turn.
 - Tested with Emacs 29.3, `claude-agent-acp` 0.117.1 and `acp.el` 0.14.3, mostly on
   small files.
-- No license file yet.
+
+## License
+
+GPL-3.0-or-later, like Emacs: see [LICENSE](LICENSE).
 
 ## How it works
 

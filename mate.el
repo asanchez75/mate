@@ -1,54 +1,52 @@
 ;;; mate.el --- Chat with an AI that edits the buffer in the other window  -*- lexical-binding: t; -*-
 
+;; Copyright (C) 2026 Adam Sanchez
+
+;; Author: Adam Sanchez
+;; URL: https://github.com/asanchez75/mate
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1") (acp "0.14"))
 ;; Keywords: tools, convenience, ai
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
+;; This file is not part of GNU Emacs.
+
+;; This program is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Commentary:
 
-;; Split the frame yourself (C-x 2 or C-x 3), then run M-x mate
-;; in the new window.  It becomes a conversational harness, an Eshell
-;; buffer where every line you type goes to the AI.  The buffer in the
-;; other window is the "canvas": the AI edits it; you keep editing it by
-;; hand.
+;; mate lets an AI edit the buffer you are looking at.  Split the frame
+;; (C-x 2), move to the new window (C-x o) and run M-x mate: that window
+;; becomes the harness, an Eshell buffer where each line you type is a
+;; request.  The buffer in the other window is the canvas: the AI edits
+;; it in place, and you keep editing it by hand.  With more windows,
+;; choose the canvas with M-x mate-select-canvas.
 ;;
-;; How it works:
-;;  - Each request sends the canvas text plus your sentence to an ACP
-;;    agent (default `claude-agent-acp', using your Claude login).
-;;  - The agent's own tools are switched off, so it cannot touch files.
-;;    It answers with SEARCH/REPLACE blocks, which Emacs applies to the
-;;    canvas buffer.  A block is applied only if its SEARCH text occurs
-;;    exactly once, so edits you made by hand in the meantime are never
-;;    overwritten; skipped blocks are reported.
-;;  - One reply is one undo step in the canvas.  Nothing is saved.
-;;  - The AI makes Emacs act (save or rename the file, a mode's
-;;    operation, a shell command with `mate-shell') with Lisp forms in
-;;    an ELISP block.  A form that changes files, buffer text or runs
-;;    programs is shown and runs only after a y/n that says so, one per reply;
-;;    deletes go to the trash.  Its result goes back to the AI at once,
-;;    so it can probe, see and adapt.
+;; The AI (claude-agent-acp, spoken to over the Agent Client Protocol
+;; with acp.el) has no tools of its own.  It answers with blocks that
+;; mate carries out:
+;;  - edit blocks (SEARCH/REPLACE) change the canvas: each applies only
+;;    if its text occurs exactly once, and one reply is one undo step;
+;;  - ELISP blocks are evaluated in your Emacs: lookups (keys, docs,
+;;    canvas lines, workspace files) run at once and their results go
+;;    back to the AI; any other form is shown first and needs your y/n;
+;;  - with a workspace (M-x mate-set-workspace), FILES batches move or
+;;    trash files after one checked y/n, and PLAN keeps a checklist.
+;; A large canvas is sent as an outline and read on demand.  A harness
+;; line starting with ! runs as your own Eshell command instead.
 ;;
-;;  - Optionally, a WORKSPACE: a folder you choose (M-x mate-set-workspace).
-;;    When the canvas lies inside it, each request also carries a
-;;    read-only map of the folder (file tree, one-line outlines of LaTeX
-;;    and Kubernetes YAML files, buffers open in it), built by
-;;    mate-workspace.el.  The AI still edits only the canvas.
-;;  - The AI looks things up with ELISP forms evaluated in the canvas
-;;    buffer (keys, commands, variables, the canvas's own lines, and,
-;;    inside a workspace, other files with `mate-read-file' and
-;;    `mate-search-files').  Lookups run at once; any other form needs
-;;    a y/n.  Emacs checks each path against the map's file list, masks
-;;    secret values, shows every read and asks y/n above
-;;    `mate-read-auto-approve-chars'.  See docs/design.md.
-;;  - Inside a workspace the AI may also propose to reorganize it: a
-;;    FILES batch (mkdir, move, trash), checked whole by Emacs on a
-;;    simulated tree, shown numbered and run after one y/n; a PLAN
-;;    checklist that mate shows and sends back with each request; and
-;;    `mate-open-file', which puts another file in the canvas window
-;;    after a y/n.  Nothing is overwritten or deleted outright.
-;;
-;; Keys in the harness: RET sends, C-c C-c cancels the current turn.
-;; Kill the harness buffer to stop the agent.
+;; User guide: README.md.  Design and reasons: docs/design.md.
 
 ;;; Code:
 
