@@ -89,7 +89,7 @@ sends back:
 changes a file, so mate shows it and asks y/n; on `y` it runs it and sends the result.
 
 **4. The AI answers.** A reply with no ELISP block ends the request: mate shows its
-text, applies any edit blocks, and writes `-- done in 14s`. What was applied or skipped
+text, applies any edit blocks, and writes `— done in 14s`. What was applied or skipped
 is told to the AI at the start of the next request.
 
 Each exchange of an ELISP block and its results is a **round**. A request may take at

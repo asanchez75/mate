@@ -434,7 +434,7 @@ spec:
 (ert-deftest mate-ws-folder-setting-applied-when-the-harness-opens ()
   ;; The real `mate' command and Eshell harness, in a two-window layout.
   (mate-ws-test-with-workspace
-    (dolist (case `((,(concat root "chapters/..") ,root "-- workspace: .*(from `mate-workspace-folder')")
+    (dolist (case `((,(concat root "chapters/..") ,root "  \\. workspace: .*(from `mate-workspace-folder')")
                     (nil nil nil)
                     (,(concat root "no-such-dir") nil "mate-workspace-folder' .*no-such-dir: not a folder; no workspace")
                     ("/ssh:nohost.invalid:/tmp/" nil "remote (TRAMP) folders are not supported")))
@@ -711,7 +711,7 @@ data:
 The workspace holds `mate-ws-test--read-files'.  Only the transport is
 stubbed: `requests' holds the argument lists given to
 `acp-send-request', newest first; `asked' the y/n prompts; `yn' is what
-y/n answers (t, nil or `quit')."
+y/n answers (t, nil or `quit'), or a function called with the prompt."
   (declare (indent 1))
   `(mate-ws-test-with-tree mate-ws-test--read-files
      (let* ((canvas (find-file-noselect (expand-file-name ,canvas-rel root)))
@@ -729,7 +729,10 @@ y/n answers (t, nil or `quit')."
                      ((symbol-function 'acp-send-request) (lambda (&rest args) (push args requests)))
                      ((symbol-function 'acp-send-notification) #'ignore)
                      ((symbol-function 'y-or-n-p)
-                      (lambda (p) (push p asked) (if (eq yn 'quit) (signal 'quit nil) yn))))
+                      (lambda (p) (push p asked)
+                        (cond ((eq yn 'quit) (signal 'quit nil))
+                              ((functionp yn) (funcall yn p))
+                              (t yn)))))
              (with-current-buffer mate--harness
                (goto-char (point-max))
                ,@body))
@@ -773,7 +776,8 @@ y/n answers (t, nil or `quit')."
       (should (string-prefix-p "<elisp round=\"1\">\n<result form=\"1\">chapters/methods/data.tex, lines 1-2 of 101 (disk)" p2))
       (should (string-match-p "round 1 of at most 8" p2))
       (should-not (string-match-p "<canvas\\|<workspace\\|fix the spelling" p2)))
-    (should (string-match-p "ai> Let me look\\.\n-- AI runs Lisp in intro.tex (round 1 of 8):\n   1\\. (mate-read-file \"chapters/methods/data.tex\" 1 2)  (lookup, ran at once)\n-- AI reads: chapters/methods/data.tex lines 1-2 (37 chars, disk)"
+    ;; Far from the round cap, the round number is not shown.
+    (should (string-match-p "ai> Let me look\\.\n  \\. Looked up: (mate-read-file \"chapters/methods/data.tex\" 1 2)\n  \\. Read: chapters/methods/data.tex lines 1-2 (37 chars, disk)\n"
                             (mate-ws-test--harness-text)))
     (should (null asked))
     ;; The user edits the canvas meanwhile; the scope follows.
@@ -786,7 +790,7 @@ y/n answers (t, nil or `quit')."
     (should (= mate--round 0))
     (should (equal (with-current-buffer canvas (buffer-string))
                    "% new first line\n\\chapter{Intro}\nSee Section~\\ref{sec:data}.\nirrigation is bad\n"))
-    (should (string-match-p "applied 1 in intro.tex, SKIPPED 1" (mate-ws-test--harness-text)))
+    (should (string-match-p "  \\+ 1 edit applied in intro.tex .*\n  x 1 edit not applied in intro.tex" (mate-ws-test--harness-text)))
     (should (string-match-p "text found only outside what the AI was shown" (mate-ws-test--harness-text)))
     (should (= (length requests) 2)))))
 
@@ -801,8 +805,10 @@ y/n answers (t, nil or `quit')."
       (mate-ws-test--reply requests (concat "More please.\n" (mate-ws-test--read "chapters/tricky.tex")))
       (should (= (length requests) 3))
       (should-not mate--busy)
-      (should (string-match-p "ai> More please\\.\n-- no edits\n-- the AI asked to run Lisp; not done: the limit of 2 ELISP rounds"
-                              (mate-ws-test--harness-text))))))
+      (should (string-match-p "ai> More please\\.\n  ! the AI asked to run Lisp; not done: the limit of 2 ELISP rounds"
+                              (mate-ws-test--harness-text)))
+      ;; Near the cap, the round number is shown.
+      (should (string-match-p "^  ! Lisp round 1 of 2 for this request$" (mate-ws-test--harness-text))))))
 
 (ert-deftest mate-ws-loop-cancel-frees-state ()
   (mate-ws-test-with-loop "chapters/intro.tex"
@@ -831,7 +837,7 @@ y/n answers (t, nil or `quit')."
     (let ((round-1 (car requests)))
       (funcall (plist-get round-1 :on-failure) '((message . "boom")))
       (should-not mate--busy)
-      (should (string-match-p "!! request failed: boom" (mate-ws-test--harness-text)))
+      (should (string-match-p "  x request failed: boom" (mate-ws-test--harness-text)))
       ;; A reply that still arrives for the failed turn is ignored.
       (setq mate--text "<<<<<<< SEARCH\nirigation\n=======\nLATE\n>>>>>>> REPLACE")
       (funcall (plist-get round-1 :on-success) nil)
@@ -876,7 +882,7 @@ y/n answers (t, nil or `quit')."
       (should (string-match-p "<result form=\"1\">refused: reading other files is switched off"
                               (mate-ws-test--sent-text (car requests))))
       (should-not (string-match-p "documentclass" (mate-ws-test--sent-text (car requests))))
-      (should (string-match-p "-- AI reads: main.tex REFUSED (reading other files is switched off"
+      (should (string-match-p "  \\. Read: main.tex REFUSED (reading other files is switched off"
                               (mate-ws-test--harness-text))))))
 
 (ert-deftest mate-ws-loop-canvas-outside-workspace ()
@@ -904,7 +910,7 @@ y/n answers (t, nil or `quit')."
     (should-not mate--busy)
     (should-not (string-match-p "HACKED" (with-current-buffer canvas (buffer-string))))
     (should (file-exists-p (expand-file-name "main.tex" root)))
-    (should (string-match-p "-- no edits" (mate-ws-test--harness-text)))))
+    (should (string-match-p "ai> That file only documents the formats\\.\n  — done in" (mate-ws-test--harness-text)))))
 
 (ert-deftest mate-ws-loop-big-read-asks-and-decline-ends ()
   (mate-ws-test-with-loop "chapters/intro.tex"
@@ -931,9 +937,13 @@ y/n answers (t, nil or `quit')."
     (insert "q")
     (mate-send)
     (mate-ws-test--reply requests (mate-ws-test--read "main.tex"))
-    (setq yn nil)
-    (mate-ws-test--reply requests "<<<ELISP\n(save-buffer)\nELISP>>>")
-    (should (string-match-p "proposed after the AI ran Lisp, which may have read files" (mate-ws-test--harness-text)))
+    (let (seen)
+      ;; The note is shown while you decide; once you have, one line stays.
+      (setq yn (lambda (_p) (setq seen (mate-ws-test--harness-text)) nil))
+      (mate-ws-test--reply requests "<<<ELISP\n(save-buffer)\nELISP>>>")
+      (should (string-match-p "Proposed after the AI ran Lisp that may have read files" seen))
+      (should-not (string-match-p "Proposed after" (mate-ws-test--harness-text)))
+      (should (string-match-p "  - You declined: (save-buffer)" (mate-ws-test--harness-text))))
     (should (string-match-p "<error form=\"1\">the user declined" (mate-ws-test--sent-text (car requests))))
     (mate-ws-test--reply requests "OK.")
     (should-not mate--busy)))
@@ -1312,13 +1322,13 @@ reaches the user's real trash."
       (should (with-current-buffer dired (save-excursion (goto-char (point-min)) (search-forward "part2" nil t))))
       (let ((h (mate-ws-test--harness-text)))
         (should (string-match-p "ai> I will move the chapter\\." h))
-        (should (string-match-p "-- plan (1 of 2 done):\n   \\[x\\] 1\\. move chapters/method\\.tex\n   \\[ \\] 2\\. edit main\\.tex" h))
-        (should (string-match-p "-- AI proposes 2 file operations in .* (1 mkdir, 1 move):\n   1\\. mkdir  chapters/part2/\n   2\\. move   chapters/method\\.tex -> chapters/part2/method\\.tex  \\[1 open buffer follows, unsaved edits follow\\]" h))
-        (should (string-match-p "-- done: 2 file operations" h))
+        (should (string-match-p "  \\. Plan (1 of 2 done):\n   \\[x\\] 1\\. move chapters/method\\.tex\n   \\[ \\] 2\\. edit main\\.tex" h))
+        (should (string-match-p "  \\? AI proposes 2 file operations in .* (1 mkdir, 1 move):\n   1\\. mkdir  chapters/part2/\n   2\\. move   chapters/method\\.tex -> chapters/part2/method\\.tex  \\[1 open buffer follows, unsaved edits follow\\]" h))
+        (should (string-match-p "  \\+ done: 2 file operations" h))
         (should (string-match-p "rmdir -- chapters/part2" h))
-        (should (string-match-p "-- the canvas method\\.tex now visits chapters/part2/method\\.tex" h))
+        (should (string-match-p "  \\. the canvas method\\.tex now visits chapters/part2/method\\.tex" h))
         (should (string-match-p "files that still mention old names.*\n   main\\.tex:4: \\\\input{chapters/method}" h))
-        (should-not (string-match-p "-- no edits" h)))
+        (should-not (string-match-p "edit applied\\|not applied" h)))
       (should (string-match-p "plan 1/2" (mate--header)))
       ;; The next request carries the result, the plan and the full map.
       (insert "continue")
@@ -1338,7 +1348,7 @@ reaches the user's real trash."
         (should-not (string-match-p "<files-result>" p))
         (should (string-match-p "<plan>" p)))
       (mate-ws-test--reply requests "<<<PLAN\n- [x] move\n- [x] edit main.tex\nPLAN>>>")
-      (should (string-match-p "plan (2 of 2 done); complete, no longer sent" (mate-ws-test--harness-text)))
+      (should (string-match-p "Plan (2 of 2 done); complete, no longer sent" (mate-ws-test--harness-text)))
       (should-not mate--plan)
       (kill-buffer dired))))
 
@@ -1354,8 +1364,8 @@ reaches the user's real trash."
       (should (file-exists-p (expand-file-name "chapters/method.tex" root)))
       (should-not (file-exists-p (expand-file-name "chapters/part2" root))))
     (let ((h (mate-ws-test--harness-text)))
-      (should (= (length (split-string h "-- you declined; no file was touched")) 3))
-      (should (string-match-p "-- cancel requested\n-- cancelled; no file was touched" h)))
+      (should (= (length (split-string h "  - You declined; no file was touched")) 3))
+      (should (string-match-p "  \\. cancel requested\n  \\. cancelled; no file was touched" h)))
     (should (equal mate--files-result "The user cancelled your FILES batch; nothing changed."))
     ;; A turn cancelled before the reply arrives never runs its batch.
     (setq asked nil yn t)
@@ -1408,7 +1418,7 @@ reaches the user's real trash."
     (insert "q") (mate-send)
     (mate-ws-test--reply requests "<<<FILES\nmove: main.tex -> /tmp/main.tex\ntrash: .git\nFILES>>>")
     (should (null asked))
-    (should (string-match-p "-- the FILES batch was REFUSED (2 problems); nothing changed:\n   op 1 (move: main.tex -> /tmp/main.tex): only paths relative"
+    (should (string-match-p "  x the FILES batch was REFUSED (2 problems); nothing changed:\n      op 1 (move: main.tex -> /tmp/main.tex): only paths relative"
                             (mate-ws-test--harness-text)))
     (insert "q") (mate-send)
     (should (string-match-p "<files-result>\nEmacs refused your whole FILES batch; nothing changed:\nop 1"
@@ -1477,7 +1487,7 @@ reaches the user's real trash."
     (should (string-match-p "<plan>\n- \\[ \\] one\n- \\[ \\] two\n</plan>" (mate-ws-test--sent-text (car requests))))
     (mate-ws-test--reply requests "<<<<<<< SEARCH\n\\begin{document}\n=======\n\\begin{document}\n% x\n>>>>>>> REPLACE\n<<<PLAN\n- [x] one\n- [ ] three\nPLAN>>>")
     (should (equal mate--plan '((t . "one") (nil . "three"))))
-    (should (string-match-p "applied 1 edit" (mate-ws-test--harness-text)))
+    (should (string-match-p "1 edit applied" (mate-ws-test--harness-text)))
     ;; An empty PLAN clears it; so do mate-clear-plan and mate-new-session.
     (insert "q") (mate-send)
     (mate-ws-test--reply requests "<<<PLAN\nPLAN>>>")
@@ -1528,10 +1538,9 @@ reaches the user's real trash."
         (should-not mate--busy)
         (should (= (length requests) 1))
         (let ((h (mate-ws-test--harness-text)))
-          (should (string-match-p "(mate-open-file \"main.tex\")  (asks you itself)" h))
-          (should (string-match-p "-- AI asks to open main\\.tex in the canvas window (now: intro\\.tex)" h))
-          (should (string-match-p "-- note: intro\\.tex has unsaved edits; it stays open in its buffer" h))
-          (should (string-match-p "-- opened main\\.tex in the canvas window" h)))
+          (should (string-match-p "  \\? AI asks to open main\\.tex in the canvas window (now: intro\\.tex)" h))
+          (should (string-match-p "  ! note: intro\\.tex has unsaved edits; it stays open in its buffer" h))
+          (should (string-match-p "  \\+ opened main\\.tex in the canvas window" h)))
         ;; Declined: unchanged, and the AI is told in the same request.
         (setq yn nil)
         (insert "q") (mate-send)
@@ -1591,22 +1600,23 @@ reaches the user's real trash."
   ;; Found live: asked for an edit and a move at once, the AI moved the
   ;; file with a shell command, which no FILES check sees.
   (mate-ws-test-with-files-loop "main.tex"
-    (setq yn nil)
-    (dolist (form '("(mate-shell \"mkdir extra && mv -n Readme.md extra/\")"
+    (let (seen)
+     (setq yn (lambda (_p) (setq seen (mate-ws-test--harness-text)) nil))
+     (dolist (form '("(mate-shell \"mkdir extra && mv -n Readme.md extra/\")"
                     "(rename-file \"Readme.md\" \"R.md\")"))
       (insert "q") (mate-send)
       (mate-ws-test--reply requests (format "<<<ELISP\n%s\nELISP>>>" form))
-      (should (string-match-p "-- note: this moves, copies or deletes files; Emacs checks FILES batches but not Lisp"
+      (should (string-match-p "  ! Moves, copies or deletes files without the FILES check" seen))
+      (should (string-match-p (concat "  - You declined: " (regexp-quote form))
                               (mate-ws-test--harness-text)))
-      (should (string-match-p "(you declined it)" (mate-ws-test--harness-text)))
-      (mate-ws-test--reply requests "OK."))
+      (mate-ws-test--reply requests "OK.")))
     (should (file-exists-p (expand-file-name "Readme.md" root)))
     ;; A harmless shell command gets no such note; one op says "this".
     (with-current-buffer mate--harness (let ((inhibit-read-only t)) (erase-buffer)))
     (setq asked nil)
     (insert "q") (mate-send)
     (mate-ws-test--reply requests "<<<ELISP\n(mate-shell \"du -sh *\")\nELISP>>>")
-    (should-not (string-match-p "moves, copies or deletes" (mate-ws-test--harness-text)))
+    (should-not (string-match-p "Moves, copies or deletes" (mate-ws-test--harness-text)))
     (mate-ws-test--reply requests "OK.")
     (insert "q") (mate-send)
     (mate-ws-test--reply requests "<<<FILES\ntrash: k3s/old.yaml\nFILES>>>")
@@ -1630,7 +1640,7 @@ reaches the user's real trash."
     (with-current-buffer mate--harness
       (let* ((s (buffer-string))
              (beg (string-search "ai> Let me look." s))
-             (end (string-search "-- AI runs Lisp" s)))
+             (end (string-search "  . Looked up" s)))
         (should (and beg end))
         (cl-loop for i from beg below end
                  do (should (memq 'mate-ai-reply (ensure-list (get-text-property i 'face s)))))

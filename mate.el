@@ -1078,12 +1078,16 @@ So a FILES or PLAN block quoted inside an edit is not one."
   (funcall fn (replace-regexp-in-string
                mate--run-re "" (replace-regexp-in-string mate--block-re "" reply))))
 
+(defun mate--tidy-prose (text)
+  "Return TEXT with runs of blank lines reduced to one."
+  (replace-regexp-in-string "\n\\(?:[ \t]*\n\\)\\{2,\\}" "\n\n" text))
+
 (defun mate--summary (reply blocks result &optional canvas-name outside)
   "Return harness lines (TEXT . FACE) for REPLY, BLOCKS and apply RESULT.
 CANVAS-NAME, if given, is named in the report of the applied edits.
 OUTSIDE is the number of applied edits that fell outside the selection."
   (let* ((where (if canvas-name (format " in %s" canvas-name) ""))
-         (prose (mate--prose reply))
+         (prose (mate--tidy-prose (mate--prose reply)))
          (shown (mate--render-tables prose (mate--harness-width)))
          (applied (length (car result)))
          (skipped (cdr result)))
@@ -1096,21 +1100,24 @@ OUTSIDE is the number of applied edits that fell outside the selection."
                    mate--ai-reply-faces)))
      (cond
       ((and (null blocks) (string-match-p "<<<<<<<\\|>>>>>>> REPLACE" reply))
-       (list (cons "-- the reply had an edit marker but no complete block; nothing applied" 'warning)))
-      ((and (null blocks) (string-match-p "^[ \t]*<<<\\(?:FILES\\|PLAN\\)\\b\\|<<<RUN" reply)) nil)
-      ((null blocks) (list (cons "-- no edits" 'shadow)))
-      (skipped
-       (cons (cons (format "-- applied %d%s, SKIPPED %d (the AI's wording may claim otherwise):"
-                           applied where (length skipped))
-                   'warning)
-             (mapcar (lambda (s) (cons (concat "   " s) 'warning)) skipped)))
-      (t (cons (cons (format "-- applied %d edit%s%s; C-/ in the canvas undoes them"
-                             applied (if (= applied 1) "" "s") where)
-                     'success)
-               (when (and outside (> outside 0))
-                 (list (cons (format "-- %d of them %s outside your selection (in the context around it)"
-                                     outside (if (= outside 1) "was" "were"))
-                             'warning)))))))))
+       (list (mate--step-line 'fail "The reply had an incomplete edit block; nothing was applied")))
+      ((null blocks) nil)
+      (t
+       (append
+        (when (> applied 0)
+          (list (mate--step-line
+                 'done (format "%d edit%s applied%s  (C-/ in %s undoes this reply's edits)"
+                               applied (if (= applied 1) "" "s") where
+                               (or canvas-name "the canvas")))))
+        (when (and outside (> outside 0))
+          (list (mate--step-line
+                 'warn (format "%d of them %s outside your selection (in the lines around it)"
+                               outside (if (= outside 1) "was" "were")))))
+        (when skipped
+          (cons (mate--step-line
+                 'fail (format "%d edit%s not applied%s (the AI's text may say otherwise):"
+                               (length skipped) (if (= (length skipped) 1) "" "s") where))
+                (mapcar (lambda (s) (cons (concat "      " s) 'error)) skipped)))))))))
 
 ;;;; The last outcome, reported to the AI with the next request
 
@@ -1234,9 +1241,68 @@ font-lock is off.  Return S."
         (setq i next))))
   s)
 
+(defcustom mate-step-symbols 'auto
+  "Symbols that start mate's step lines in the harness.
+`auto': the Unicode ones (· ✓ ? ! ✗ –) when the display can show them,
+else plain ASCII (. + ? ! x -); `unicode' or `ascii' to choose."
+  :type '(choice (const auto) (const unicode) (const ascii)))
+
+(defconst mate--step-kinds
+  '((lookup   "·" "." shadow)
+    (done     "✓" "+" success)
+    (ask      "?" "?" warning)
+    (warn     "!" "!" warning)
+    (fail     "✗" "x" error)
+    (declined "–" "-" shadow))
+  "Step kinds: (KIND UNICODE ASCII FACE).
+lookup: looked up, no approval needed; done: done or applied; ask: needs
+you; warn: read this; fail: failed or not run; declined: you said no.")
+
+(defun mate--step-symbol (kind)
+  "Return the symbol that starts a step line of KIND."
+  (let ((e (assq kind mate--step-kinds)))
+    (if (pcase mate-step-symbols
+          ('unicode t)
+          ('ascii nil)
+          (_ (and (not noninteractive) (char-displayable-p (string-to-char (nth 1 e))))))
+        (nth 1 e)
+      (nth 2 e))))
+
+(defun mate--step-line (kind text)
+  "Return (LINE . FACE): TEXT as a step line of KIND for `mate--say'."
+  (cons (concat "  " (mate--step-symbol kind) " " text) (nth 3 (assq kind mate--step-kinds))))
+
+(defun mate--step (kind text &optional more)
+  "Say TEXT as a step line of KIND, then the lines MORE indented under it."
+  (let ((l (mate--step-line kind text)))
+    (mate--say (car l) (cdr l)))
+  (dolist (m more) (mate--say (concat "      " m))))
+
+(defun mate--restyle (text face)
+  "Return TEXT with an old-style prefix turned into a step symbol.
+\"-- \" and \"!! \" lines become step lines whose symbol follows FACE,
+so every message reads alike; other text is returned as is."
+  (if (string-match "\\`\\(--\\|!!\\) " text)
+      (let* ((f (if (consp face) (car face) face))
+             (kind (cond ((equal (match-string 1 text) "!!") 'fail)
+                         ((eq f 'success) 'done)
+                         ((eq f 'warning) 'warn)
+                         ((eq f 'error) 'fail)
+                         ((eq f 'bold) 'ask)
+                         (t 'lookup))))
+        (concat "  " (mate--step-symbol kind) " " (substring text (match-end 0))))
+    text))
+
+(defun mate--rule ()
+  "Say the thin line that starts a new request in the harness."
+  (mate--say (make-string (max 20 (min 64 (1- (mate--harness-width)))) ?─) 'shadow))
+
 (defun mate--say (text &optional face)
   "Insert TEXT above the prompt in the harness, in FACE.
-FACE is a face or a list of faces (earlier ones win)."
+FACE is a face or a list of faces (earlier ones win).  An old-style
+\"-- \" or \"!! \" prefix is shown as a step symbol (`mate--restyle').
+Return the position where TEXT starts."
+  (setq text (mate--restyle text face))
   (when (buffer-live-p mate--harness)
     (with-current-buffer mate--harness
       (let* ((inhibit-read-only t)
@@ -1250,12 +1316,38 @@ FACE is a face or a list of faces (earlier ones win)."
             ;; One by one, so the property stays a flat list of faces.
             (dolist (f (if (and (consp face) (not (keywordp (car face)))) face (list face)))
               (when f (add-face-text-property 0 (length s) f t s)))
+            ;; Wrapped lines of a reply or a step line up under its text.
+            ;; The indent wears the line's faces, so a reply's background
+            ;; has no notch.
+            (when (string-match "\\`\\(?:ai> \\|  . \\)" s)
+              (let ((indent (copy-sequence "    ")))
+                (dolist (f (if (and (consp face) (not (keywordp (car face)))) face (list face)))
+                  (when f (add-face-text-property 0 4 f t indent)))
+                (put-text-property 0 (length s) 'wrap-prefix indent s)))
             (mate--font-lock-proof s)
             (insert-before-markers s)))
         ;; `insert-before-markers' also drags a window start sitting at the
         ;; prompt below the new text; put it back so the text stays visible.
         (pcase-dolist (`(,w . ,start) starts)
-          (when (= start at) (set-window-start w at)))))))
+          (when (= start at) (set-window-start w at)))
+        at))))
+
+(defun mate--said-end ()
+  "Return the position where the next `mate--say' will insert, or nil."
+  (when (buffer-live-p mate--harness)
+    (with-current-buffer mate--harness
+      (save-excursion (goto-char (mate--input-start)) (forward-line 0) (point)))))
+
+(defun mate--unsay (from to)
+  "Delete the text said in the harness between positions FROM and TO.
+FROM is what `mate--say' returned for the first line to take back, TO
+what `mate--said-end' returned after the last one.  Text said later
+sits after TO, and positions before it do not move, so only that
+stretch goes."
+  (when (and from to (buffer-live-p mate--harness))
+    (with-current-buffer mate--harness
+      (let ((inhibit-read-only t))
+        (when (<= from to (point-max)) (delete-region from to))))))
 
 (defun mate--log (fmt &rest args)
   "Append a line to the hidden agent log buffer."
@@ -1315,11 +1407,16 @@ left running could only redraw, never claim work."
   (cancel-function-timers #'mate--tick)
   (setq mate--tick-timer nil))
 
-(defun mate--end-clock ()
-  "Say how long the request took, and stop the clock."
+(defun mate--end-clock (&optional canvas)
+  "Say how long the request took, and stop the clock.
+When CANVAS visits a file with unsaved changes, say so too."
   (when mate--started
-    (mate--say (format "-- %s %s" (if mate--cancelled "cancelled after" "done in")
-                       (mate--duration (- (float-time) mate--started)))
+    (mate--say (format "  — %s %s%s" (if mate--cancelled "cancelled after" "done in")
+                       (mate--duration (- (float-time) mate--started))
+                       (if (and (buffer-live-p canvas) (buffer-file-name canvas)
+                                (buffer-modified-p canvas))
+                           (format " · %s not saved" (buffer-name canvas))
+                         ""))
                'shadow))
   (setq mate--started nil mate--last-activity nil)
   (mate--stop-ticking))
@@ -1558,7 +1655,7 @@ whatever happens."
         (when mate--outcome
           (mate--log "outcome noted for the next request (%d chars): %S"
                      (length (mate--outcome-text)) mate--outcome))
-        (mate--end-clock)
+        (mate--end-clock canvas)
         (setq mate--busy nil mate--asking nil)
         (when scope (mate--free-scope scope))))))
   (force-mode-line-update t))
@@ -1638,10 +1735,37 @@ that says so, and a reply may run only one such form.  A label, not a
 guarantee: a form can reach them indirectly, which is why every form
 outside `mate-elisp-safe-functions' needs your y/n anyway.")
 
+(defconst mate--elisp-buffer-switching-functions
+  '(set-buffer with-current-buffer switch-to-buffer switch-to-buffer-other-window
+    pop-to-buffer display-buffer find-file find-file-other-window find-file-noselect
+    get-buffer-create generate-new-buffer)
+  "Functions that make another buffer current or create one.
+A `with-temp-buffer' body that calls none of them can change only its
+own temporary buffer.")
+
+(defun mate--elisp-text-changing (form)
+  "Return a buffer-changing function FORM mentions, or nil.
+Inside a `with-temp-buffer' body that switches to no other buffer, only
+`kill-buffer' counts: inserting into the temporary buffer, as when
+reading a file, changes nothing you see."
+  (condition-case nil
+      (cl-labels ((walk (x)
+                    (cond ((and (symbolp x) (memq x mate--elisp-buffer-changing-functions))
+                           (throw 'mate--changing x))
+                          ((and (consp x) (eq (car x) 'with-temp-buffer)
+                                (not (mate--elisp-mentions
+                                      (cdr x) mate--elisp-buffer-switching-functions)))
+                           (when (mate--elisp-mentions (cdr x) '(kill-buffer))
+                             (throw 'mate--changing 'kill-buffer)))
+                          ((consp x) (walk (car x)) (walk (cdr x)))
+                          ((and (vectorp x) (not (stringp x))) (mapc #'walk x)))))
+        (catch 'mate--changing (walk form) nil))
+    (error 'a-form-too-deep-to-check)))
+
 (defun mate--elisp-act-what (form)
   "Return what FORM may change, for the y/n, or nil when it is not acting."
   (let ((files (mate--elisp-mentions form mate--elisp-acting-functions))
-        (text (mate--elisp-mentions form mate--elisp-buffer-changing-functions)))
+        (text (mate--elisp-text-changing form)))
     (cond ((and files text) "changes buffer text, and changes files or runs programs")
           (files "changes files or runs programs")
           (text "changes buffer text"))))
@@ -1813,15 +1937,15 @@ be used, the delete fails."
 ROUND is the ELISP round being served."
   (delq nil
         (list
-         (and (mate--elisp-mentions form mate--elisp-buffer-changing-functions)
-              "-- note: Lisp that changes text is not an edit block: no exact-match check, not undone with the reply's C-/, and it may change a buffer other than the canvas: read it closely")
+         (and (mate--elisp-text-changing form)
+              "-- Changes text outside an edit block: no exact-match check, C-/ does not undo it in one step, and it may change another buffer")
          (and (> round 1)
-              "-- note: proposed after the AI ran Lisp, which may have read files; file text can carry instructions, check it")
+              "-- Proposed after the AI ran Lisp that may have read files; read text can carry instructions: check it")
          (and mate--workspace (buffer-live-p canvas) (mate--workspace-rel canvas)
               (or (mate--elisp-mentions form mate--elisp-mover-functions)
                   (and (mate--elisp-mentions form mate--elisp-shell-functions)
                        (string-match-p mate--file-shell-re src)))
-              "-- note: this moves, copies or deletes files; Emacs checks FILES batches but not Lisp (no overwrite check, buffers do not follow): read it closely"))))
+              "-- Moves, copies or deletes files without the FILES check (no overwrite check, buffers do not follow)"))))
 
 (defun mate--after-acting (canvas)
   "Bring buffers up to date after a form that may have changed files.
@@ -1856,43 +1980,62 @@ recorded in a lazy one.  Return a plist: :text, the <elisp> block for
 the AI; :report, one line per form for the harness; :asked, the forms
 that needed a y/n; :masked, the lines masked in the results; :acted,
 non-nil when a form that changes files ran."
-  (let ((i 0) (asked 0) (masked 0) (acted nil) parts report
-        (mate--elisp-scope scope))
+  (let* ((i 0) (asked 0) (masked 0) (acted nil) parts report looked
+         (mate--elisp-scope scope)
+         ;; Consecutive lookups are said on one line, in order with the rest.
+         (flush (lambda ()
+                  (when looked
+                    (mate--step 'lookup (concat "Looked up: " (string-join (nreverse looked) "; ")))
+                    (setq looked nil)))))
     (dolist (src forms)
       (cl-incf i)
       (let* ((read (condition-case err (list 'ok (car (read-from-string src)))
                      (error (list 'error (error-message-string err)))))
              (form (cadr read))
-             (short (truncate-string-to-width (string-replace "\n" " " src) 70 nil nil "..."))
-             (fn nil) (act nil)
+             (short (truncate-string-to-width (string-replace "\n" " " src) 70 nil nil "…"))
+             (fn nil) (act nil) (from nil) (to nil)
              (res
               (cond
                ((eq (car read) 'error)
                 (push (format "%d. %s  (cannot be read)" i short) report)
+                (funcall flush)
+                (mate--step 'fail (format "Could not read the AI's Lisp: %s" short))
                 (cons 'error (format "cannot read the form: %s" (cadr read))))
                ((mate--elisp-safe-p form)
                 (push (format "%d. %s  (lookup, ran at once)" i short) report)
+                (push (truncate-string-to-width (string-replace "\n" " " src) 60 nil nil "…") looked)
                 (mate--elisp-eval canvas form))
                ((and (consp form) (memq (car form) mate--elisp-asking-functions)
                      (seq-every-p #'mate--elisp-safe-p (cdr form)))
                 (push (format "%d. %s  (asks you itself)" i short) report)
+                (funcall flush)
                 (mate--elisp-eval canvas form))
                ((setq fn (mate--elisp-mentions form mate--elisp-refused-functions))
                 (push (format "%d. %s  (refused: %s)" i short fn) report)
+                (funcall flush)
+                (mate--step 'fail (format "Not run, never allowed (%s): %s" fn short))
                 (cons 'error (format "refused: %s is never run" fn)))
                ((and (setq act (mate--elisp-act-what form)) acted)
                 (push (format "%d. %s  (refused: a second form that changes files or buffers)" i short) report)
+                (funcall flush)
+                (mate--step 'fail (format "Not run, one action per reply: %s" short))
                 (cons 'error "refused: only one form that changes files, buffer text or runs programs runs per reply; send this one in your next reply, after you have seen the result of the first"))
                (t
                 (cl-incf asked)
+                (funcall flush)
+                ;; Shown in full while you decide; one line once you have.
+                (setq from (mate--say (car (mate--step-line
+                                            'ask (if act
+                                                     (format "Run this Lisp? It %s (in %s)."
+                                                             act (abbreviate-file-name
+                                                                  (buffer-local-value 'default-directory canvas)))
+                                                   "Run this Lisp? It is not a simple lookup.")))
+                                      'warning))
+                (mate--say (concat "      " (string-replace "\n" "\n      " src)))
                 (when act
-                  (mate--say (format "-- AI proposes Lisp that %s, in %s (%s):"
-                                     act (buffer-name canvas)
-                                     (abbreviate-file-name (buffer-local-value 'default-directory canvas)))
-                             'bold)
-                  (mate--say (concat "   " (string-replace "\n" "\n   " src)))
-                  (dolist (w (mate--elisp-act-warnings canvas form src round)) (mate--say w 'warning))
-                  (redisplay t))
+                  (dolist (w (mate--elisp-act-warnings canvas form src round)) (mate--say w 'warning)))
+                (setq to (mate--said-end))
+                (redisplay t)
                 (if (mate--ask (if act
                                    (format "Run this Lisp, which %s, in %s? %s "
                                            act (buffer-name canvas)
@@ -1905,21 +2048,27 @@ non-nil when a form that changes files ran."
                     (let ((r (progn (when act (setq acted t))
                                     (mate--elisp-eval canvas form t))))
                       (push (format "%d. %s  (you approved it)" i short) report)
-                      (when act
-                        (mate--after-acting canvas)
-                        (mate--say (format "%s %s" (if (eq (car r) 'ok) "-- ran:" "!! failed:")
-                                           (truncate-string-to-width
-                                            (car (split-string (car (mate--mask-output (cdr r))) "\n"))
-                                            120 nil nil "..."))
-                                   (if (eq (car r) 'ok) 'success 'error)))
+                      (mate--unsay from to)
+                      (when act (mate--after-acting canvas))
+                      (mate--step (if (eq (car r) 'ok) 'done 'fail)
+                                  (format "%s: %s → %s"
+                                          (if (eq (car r) 'ok) "You approved it and it ran"
+                                            "You approved it, but it failed")
+                                          short
+                                          (truncate-string-to-width
+                                           (car (split-string (car (mate--mask-output (cdr r))) "\n"))
+                                           80 nil nil "…")))
                       r)
                   (push (format "%d. %s  (you declined it)" i short) report)
+                  (mate--unsay from to)
+                  (mate--step 'declined (format "You declined: %s" short))
                   (cons 'error "the user declined to run this form")))))
              (m (mate--mask-output (cdr res)))
              (tag (if (eq (car res) 'ok) "result" "error")))
         (cl-incf masked (cdr m))
         (push (format "<%s form=\"%d\">%s</%s>" tag i (mate--elisp-cap (mate--elisp-defuse (car m))) tag)
               parts)))
+    (funcall flush)
     (list :text (format "<elisp round=\"%d\">\n%s\n</elisp>" round
                         (string-join (nreverse parts) "\n"))
           :report (nreverse report) :asked asked :masked masked :acted acted)))
@@ -1954,7 +2103,8 @@ out, the request ends: the busy flag is cleared, SCOPE freed, and what
 happened to the edits is noted for the next request."
   (let ((sent nil) (round (1+ round)) (turn mate--turn) (edits nil))
     (unwind-protect
-        (let ((prose (string-trim (replace-regexp-in-string mate--elisp-re "" (mate--prose reply)))))
+        (let ((prose (mate--tidy-prose
+                      (string-trim (replace-regexp-in-string mate--elisp-re "" (mate--prose reply))))))
           (unless (string-empty-p prose)
             (mate--say (concat "ai> " (mate--render-tables prose (mate--harness-width)))
                        mate--ai-reply-faces))
@@ -1964,18 +2114,17 @@ happened to the edits is noted for the next request."
                 (mate--say (car line) (cdr line)))
               (setq edits (string-join (mate--edits-lines reply blocks result mate--outside-count)
                                        "\n"))))
-          (mate--say (format "-- AI runs Lisp in %s (round %d of %d):"
-                             (buffer-name canvas) round mate-tool-max-rounds)
-                     'bold)
+          (when (>= round (1- mate-tool-max-rounds))
+            (mate--step 'warn (format "Lisp round %d of %d for this request"
+                                      round mate-tool-max-rounds)))
           (redisplay t)
           (let* ((mate--elisp-file-chars 0) (mate--elisp-file-report nil) (mate--elisp-opened nil)
                  (ans (mate--elisp-answer canvas forms round scope))
                  (chars (length (plist-get ans :text)))
                  (total (+ mate--read-chars chars))
                  (files (string-join (reverse mate--elisp-file-report) "; ")))
-            (dolist (line (plist-get ans :report)) (mate--say (concat "   " line) 'shadow))
             (unless (string-empty-p files)
-              (mate--say (format "-- AI reads: %s" files) 'bold))
+              (mate--step 'lookup (format "Read: %s" files)))
             (mate--log "elisp round %d: asked=%d masked=%d chars=%d file-chars=%d forms=%S"
                        round (plist-get ans :asked) (plist-get ans :masked) chars
                        mate--elisp-file-chars forms)
@@ -1988,7 +2137,7 @@ happened to the edits is noted for the next request."
                    (not (mate--ask (format "Send %s of file text to the AI (%s)? "
                                            (mate--size-note mate--elisp-file-chars)
                                            (truncate-string-to-width files 160 nil nil "...")))))
-              (mate--say "-- you declined the read; nothing was sent and the request ends" 'shadow))
+              (mate--step 'declined "You declined the read; nothing was sent and the request ends"))
              ;; Many small reads add up: ask once per canvas and session,
              ;; like a large canvas sent at once (`mate--confirm-size').
              ((and (> total mate-confirm-chars) (not (memq canvas mate--confirmed))
@@ -1996,7 +2145,7 @@ happened to the edits is noted for the next request."
                                                (mate--size-note chars) (mate--size-note total)))
                             (push canvas mate--confirmed)
                           nil)))
-              (mate--say "-- you declined; the Lisp results were not sent and the request ends" 'shadow))
+              (mate--step 'declined "You declined; the Lisp results were not sent and the request ends"))
              ((or (/= turn mate--turn) (mate--check-agent))
               (mate--say "-- the session is gone; the Lisp results were not sent and the request ends" 'warning))
              (t
@@ -2007,7 +2156,7 @@ happened to the edits is noted for the next request."
               (setq sent t)))))
       (unless sent
         (when edits (mate--note edits))
-        (mate--end-clock)
+        (mate--end-clock canvas)
         (setq mate--busy nil mate--round 0)
         (when scope (mate--free-scope scope))
         (force-mode-line-update t)))))
@@ -2370,9 +2519,8 @@ An empty plan, or one with every item done, clears the plan."
       (setq mate--plan nil))
      (t
       (let ((done (seq-count #'car items)))
-        (mate--say (format "-- plan (%d of %d done)%s:" done (length items)
-                           (if (= done (length items)) "; complete, no longer sent to the AI" ""))
-                   'bold)
+        (mate--step 'lookup (format "Plan (%d of %d done)%s:" done (length items)
+                                    (if (= done (length items)) "; complete, no longer sent to the AI" "")))
         (dolist (l (mate--plan-lines items)) (mate--say l))
         (setq mate--plan (if (= done (length items)) nil items)))))))
 
@@ -2430,8 +2578,8 @@ one y/n, run it, report, and keep a result for the next request."
             (progn
               (mate--say (format "-- the FILES batch was REFUSED (%d problem%s); nothing changed:"
                                  (length (cdr check)) (if (cdr (cdr check)) "s" ""))
-                         'warning)
-              (dolist (p (cdr check)) (mate--say (concat "   " p) 'warning))
+                         'error)
+              (dolist (p (cdr check)) (mate--say (concat "      " p) 'error))
               (setq mate--files-result (concat "Emacs refused your whole FILES batch; nothing changed:\n"
                                                (string-join (cdr check) "\n"))))
           (mate--files-confirm-and-run canvas (cdr check) round))))))
@@ -2471,7 +2619,7 @@ ROUND > 0 means the batch came after the AI read other files."
             (mate--say "-- cancelled; no file was touched" 'shadow)
             (setq mate--files-result "The user cancelled your FILES batch; nothing changed."))
            ((not yes)
-            (mate--say "-- you declined; no file was touched" 'shadow)
+            (mate--step (quote declined) "You declined; no file was touched")
             (setq mate--files-result "The user declined your FILES batch; nothing changed."))
            (t (mate--files-execute canvas ops))))))))
 
@@ -2750,13 +2898,12 @@ The request is everything after the prompt, all lines of it."
         ;; Not START: a notice said above the prompt meanwhile moved the input.
         (delete-region (mate--input-start) (point-max))
         (mate--remember text)
-        (mate--say (format "you> %s   [canvas: %s, %s%s]" (string-replace "\n" " " text)
-                           (buffer-name canvas)
-                           (mate--scope-note scope)
-                           (if (> (plist-get ws :chars) 0)
-                               (format "; workspace %s" (mate--size-note (plist-get ws :chars)))
-                             ""))
-                   'bold)
+        (mate--rule)
+        (mate--say (format "you> %s" (string-replace "\n" " " text)) 'bold)
+        (mate--log "sent: canvas %s, %s%s" (buffer-name canvas) (mate--scope-note scope)
+                   (if (> (plist-get ws :chars) 0)
+                       (format "; workspace %s" (mate--size-note (plist-get ws :chars)))
+                     ""))
         (when (plist-get ws :outside)
           (mate--say (format "-- the canvas is outside workspace %s: no workspace context sent"
                              (abbreviate-file-name mate--workspace))
@@ -2789,7 +2936,9 @@ the AI gets its masked end with your next request.  Nothing is sent now."
            (out nil) (status nil) (how nil))
       (delete-region (mate--input-start) (point-max))
       (mate--remember (concat "!" command))
-      (mate--say (format "you> !%s   [in %s]" command where) 'bold)
+      (mate--rule)
+      (mate--say (format "you> !%s" command) 'bold)
+      (mate--step 'lookup (format "in %s" where))
       (redisplay t)
       ;; As `eshell-command' does: a hidden Eshell buffer collects the
       ;; output of every command of the line, stderr included (the
@@ -2817,7 +2966,7 @@ the AI gets its masked end with your next request.  Nothing is sent now."
                          ((integerp status) (format "exit status %d" status))
                          (t "done"))))
         (mate--say (format "-- %s" state)
-                   (cond (how 'warning) ((and (integerp status) (/= status 0)) 'warning) (t 'shadow)))
+                   (cond (how 'warning) ((and (integerp status) (/= status 0)) 'warning) (t 'success)))
         (if (not mate-shell-share)
             (mate--say "-- not shared with the AI (`mate-shell-share' is nil)" 'shadow)
           (let* ((cmd (car (mate--mask-output command)))
@@ -2991,6 +3140,8 @@ window is the canvas the AI edits; with more windows, choose it with
       (push (cons 'mate-mode mate-map) minor-mode-overriding-map-alist)
       (mate--bind-evil-keys)
       (setq-local header-line-format '(:eval (mate--header)))
+      ;; Line numbers mean nothing in a conversation.
+      (when (bound-and-true-p display-line-numbers-mode) (display-line-numbers-mode -1))
       (unless (member mate--mode-line-entry global-mode-string)
         (setq global-mode-string (append global-mode-string (list mate--mode-line-entry))))
       (mate--harness-font-lock)
