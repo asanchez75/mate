@@ -359,6 +359,31 @@ from `replies' (t when empty); `said' collects harness lines."
       (should (seq-some (lambda (s) (string-match-p "\\`-- AI proposes Lisp that changes files or runs programs, in a.txt (" s)) said))
       (should (member "-- ran: nil" said)))))
 
+(ert-deftest mate-elisp-buffer-changing-form-is-acting ()
+  "Lisp that changes another buffer's text says so, warns, and runs once per reply."
+  (mate-elisp-test--in-dir
+    (let ((other (get-buffer-create "mate-test-other.org")))
+      (unwind-protect
+          (let* ((copy "(with-current-buffer \"mate-test-other.org\" (goto-char (point-max)) (insert (with-current-buffer \"a.txt\" (buffer-substring-no-properties 1 5))))")
+                 (text (plist-get (mate--elisp-answer
+                                   canvas (list copy "(with-current-buffer \"mate-test-other.org\" (erase-buffer))")
+                                   1)
+                                  :text)))
+            (should (= 1 (length asked)))
+            (should (string-match-p "\\`Run this Lisp, which changes buffer text, in a.txt\\? (with-current-buffer" (car asked)))
+            (should (seq-some (lambda (s) (string-match-p "\\`-- AI proposes Lisp that changes buffer text, in a.txt (" s)) said))
+            (should (seq-some (lambda (s) (string-match-p "\\`-- note: Lisp that changes text is not an edit block" s)) said))
+            ;; It ran; the second one, which would erase it, did not.
+            (should (string-match-p "\\`.+\\'" (with-current-buffer other (buffer-string))))
+            (should (string-match-p "<error form=\"2\">refused: only one form that changes files, buffer text" text))
+            ;; Changing files and text at once says both.
+            (should (equal (mate--elisp-act-what '(progn (insert "x") (save-buffer)))
+                           "changes buffer text, and changes files or runs programs"))
+            ;; Lookups and plain forms are not acting.
+            (should-not (mate--elisp-act-what '(buffer-substring-no-properties 1 5)))
+            (should-not (mate--elisp-act-what '(+ 1 2))))
+        (kill-buffer other)))))
+
 (ert-deftest mate-elisp-acting-form-declined-runs-nothing ()
   (mate-elisp-test--in-dir
     (setq replies '(nil))

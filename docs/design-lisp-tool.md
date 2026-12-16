@@ -228,7 +228,12 @@ to do the same thing.
    trash (`delete-file`/`delete-directory` advised during the form); Dired, Magit and
    workspace views are refreshed after it. Inside a workspace, a form that moves or
    deletes files (or a shell line with mv, rm, ...) is flagged, as RUN was; so is an
-   acting form after a Lisp round, which may have read files. `mate-shell` replaces the
+   acting form after a Lisp round, which may have read files. Functions that change,
+   discard or kill buffer text (`insert`, `delete-region`, `erase-buffer`, `revert-buffer`,
+   `kill-buffer`, ... in `mate--elisp-buffer-changing-functions`) are acting too (added
+   2026-12-16): the y/n says "changes buffer text", and a note says such Lisp has no
+   exact-match check, is not in the reply's one-step undo and may change a buffer other
+   than the canvas. `mate-shell` replaces the
    probe loop: it returns the exit status and the masked end of the output as the form's
    result, with empty input. Edits may now come before an ELISP block: they are applied
    first and the next message starts with `<edits>`. Results now defuse `</result>`,

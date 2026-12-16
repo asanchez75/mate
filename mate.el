@@ -23,8 +23,8 @@
 ;;  - One reply is one undo step in the canvas.  Nothing is saved.
 ;;  - The AI makes Emacs act (save or rename the file, a mode's
 ;;    operation, a shell command with `mate-shell') with Lisp forms in
-;;    an ELISP block.  A form that changes files or runs programs is
-;;    shown and runs only after a y/n that says so, one per reply;
+;;    an ELISP block.  A form that changes files, buffer text or runs
+;;    programs is shown and runs only after a y/n that says so, one per reply;
 ;;    deletes go to the trash.  Its result goes back to the AI at once,
 ;;    so it can probe, see and adapt.
 ;;
@@ -1536,6 +1536,26 @@ Called with literal arguments, they skip the generic y/n of a form.")
   "Relative path of the file `mate-open-file' opened in this round, or nil.
 The request then ends: the user's next request goes to that file.")
 
+(defconst mate--elisp-buffer-changing-functions
+  '(insert insert-before-markers insert-and-inherit insert-before-markers-and-inherit
+    insert-char insert-buffer-substring insert-buffer-substring-no-properties insert-buffer
+    insert-file-contents insert-file-contents-literally
+    delete-region delete-char delete-backward-char delete-and-extract-region
+    delete-line delete-blank-lines delete-trailing-whitespace erase-buffer
+    kill-region kill-line kill-whole-line kill-word kill-sexp yank yank-pop
+    replace-match replace-string replace-regexp replace-string-in-region
+    replace-regexp-in-region replace-buffer-contents perform-replace
+    subst-char-in-region translate-region transpose-regions
+    upcase-region downcase-region capitalize-region upcase-initials-region
+    indent-region indent-rigidly fill-region fill-paragraph sort-lines
+    revert-buffer kill-buffer)
+  "Functions that change, discard or kill buffer text.
+Like `mate--elisp-acting-functions': a form that mentions one is shown in
+full and asked about with a y/n that says it changes buffer text, and
+counts as the reply's one acting form.  Unlike an edit block, such Lisp
+has no exact-match check and is not part of the reply's one-step undo,
+and it may change a buffer other than the canvas.")
+
 (defconst mate--elisp-acting-functions
   '(delete-file delete-directory rename-file copy-file copy-directory make-directory
     make-symbolic-link add-name-to-file set-file-modes set-file-times write-region
@@ -1550,6 +1570,14 @@ A form that mentions one is shown in full and asked about with a y/n
 that says so, and a reply may run only one such form.  A label, not a
 guarantee: a form can reach them indirectly, which is why every form
 outside `mate-elisp-safe-functions' needs your y/n anyway.")
+
+(defun mate--elisp-act-what (form)
+  "Return what FORM may change, for the y/n, or nil when it is not acting."
+  (let ((files (mate--elisp-mentions form mate--elisp-acting-functions))
+        (text (mate--elisp-mentions form mate--elisp-buffer-changing-functions)))
+    (cond ((and files text) "changes buffer text, and changes files or runs programs")
+          (files "changes files or runs programs")
+          (text "changes buffer text"))))
 
 (defconst mate--elisp-mover-functions
   '(delete-file delete-directory rename-file copy-file copy-directory make-directory
@@ -1714,10 +1742,12 @@ be used, the delete fails."
       (advice-remove 'delete-directory #'mate--trash-directory-args))))
 
 (defun mate--elisp-act-warnings (canvas form src round)
-  "Return warning lines for FORM (text SRC), which changes files, in CANVAS.
+  "Return warning lines for FORM (text SRC), an acting form, in CANVAS.
 ROUND is the ELISP round being served."
   (delq nil
         (list
+         (and (mate--elisp-mentions form mate--elisp-buffer-changing-functions)
+              "-- note: Lisp that changes text is not an edit block: no exact-match check, not undone with the reply's C-/, and it may change a buffer other than the canvas: read it closely")
          (and (> round 1)
               "-- note: proposed after the AI ran Lisp, which may have read files; file text can carry instructions, check it")
          (and mate--workspace (buffer-live-p canvas) (mate--workspace-rel canvas)
@@ -1783,22 +1813,22 @@ non-nil when a form that changes files ran."
                ((setq fn (mate--elisp-mentions form mate--elisp-refused-functions))
                 (push (format "%d. %s  (refused: %s)" i short fn) report)
                 (cons 'error (format "refused: %s is never run" fn)))
-               ((and (setq act (mate--elisp-mentions form mate--elisp-acting-functions)) acted)
-                (push (format "%d. %s  (refused: a second form that changes files)" i short) report)
-                (cons 'error "refused: only one form that changes files or runs programs runs per reply; send this one in your next reply, after you have seen the result of the first"))
+               ((and (setq act (mate--elisp-act-what form)) acted)
+                (push (format "%d. %s  (refused: a second form that changes files or buffers)" i short) report)
+                (cons 'error "refused: only one form that changes files, buffer text or runs programs runs per reply; send this one in your next reply, after you have seen the result of the first"))
                (t
                 (cl-incf asked)
                 (when act
-                  (mate--say (format "-- AI proposes Lisp that changes files or runs programs, in %s (%s):"
-                                     (buffer-name canvas)
+                  (mate--say (format "-- AI proposes Lisp that %s, in %s (%s):"
+                                     act (buffer-name canvas)
                                      (abbreviate-file-name (buffer-local-value 'default-directory canvas)))
                              'bold)
                   (mate--say (concat "   " (string-replace "\n" "\n   " src)))
                   (dolist (w (mate--elisp-act-warnings canvas form src round)) (mate--say w 'warning))
                   (redisplay t))
                 (if (mate--ask (if act
-                                   (format "Run this Lisp, which changes files or runs programs, in %s? %s "
-                                           (buffer-name canvas)
+                                   (format "Run this Lisp, which %s, in %s? %s "
+                                           act (buffer-name canvas)
                                            (truncate-string-to-width
                                             (string-replace "\n" " " src) 200 nil nil "..."))
                                  (format "Run this Lisp in %s? %s "
