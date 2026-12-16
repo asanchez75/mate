@@ -1905,6 +1905,23 @@ size question), must not go with the user's next request."
       (should (string-match-p "You declined; the Lisp results were not sent" (mate-test--harness-text)))
       (should-not mate--attachments))))
 
+(ert-deftest mate-questions-never-use-a-dialog ()
+  "After a mouse event, `y-or-n-p' shows a dialog (in a terminal, a bar at
+the top where clicking Yes counted as No).  mate's questions must stay
+in the minibuffer: `use-dialog-box' is off while they are asked."
+  (let ((use-dialog-box t)
+        (last-nonmenu-event '(mouse-1 (nil)))
+        (seen nil))
+    (cl-letf (((symbol-function 'y-or-n-p)
+               (lambda (_p) (push use-dialog-box seen) t)))
+      (should (mate--ask "Run this? "))
+      (mate-test-with-buffer "big text"
+        (let ((mate-confirm-chars 1) (mate--confirmed nil))
+          (mate--confirm-size (current-buffer) '(:text "more than one character")))))
+    (should (equal seen '(nil nil)))
+    ;; Elsewhere in Emacs, dialogs are untouched.
+    (should (eq use-dialog-box t))))
+
 (ert-deftest mate-view-rules-teach-mate-view-file ()
   (let ((mate-elisp-enabled t) (mate-view-enabled t))
     (should (string-match-p "(mate-view-file \\\\\"path\\\\\")\\|(mate-view-file \"path\")" (mate--system-prompt)))

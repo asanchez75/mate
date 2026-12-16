@@ -3225,6 +3225,15 @@ MIXED is non-nil when the reply holds another kind of action."
                      '((mkdir "mkdir" "mkdirs") (move "move" "moves") (trash "trash" "trashes"))))
    ", "))
 
+(defun mate--y-or-n-p (prompt)
+  "Ask PROMPT with `y-or-n-p', always in the minibuffer.
+After a mouse event (a click, or a mouse move with `xterm-mouse-mode'),
+`y-or-n-p' shows a dialog instead: in a terminal, a bar at the top of
+the frame where a click on Yes counted as a cancel, so as No.  mate asks
+when a reply arrives, whatever you did last, so it never uses one."
+  (let ((use-dialog-box nil))
+    (y-or-n-p prompt)))
+
 (defun mate--ask (prompt)
   "Ask PROMPT y/n while the header says so.
 `C-g' counts as no, and so does `C-c C-c' (mate's cancel key, which
@@ -3235,7 +3244,7 @@ would otherwise be undefined in the minibuffer)."
                         (define-key m (kbd "C-c C-c") #'y-or-n-p-insert-n)
                         m)))
     (force-mode-line-update t)
-    (condition-case nil (y-or-n-p prompt) (quit nil))))
+    (condition-case nil (mate--y-or-n-p prompt) (quit nil))))
 
 (defun mate--files-reply (canvas parsed mixed round)
   "Handle the FILES block PARSED of a reply about CANVAS.
@@ -3581,7 +3590,7 @@ own key runs instead (see `mate--popup-command')."
 Signal a `user-error' when declined; the typed request stays at the prompt."
   (let ((n (length (plist-get scope :text))))
     (when (and (> n mate-confirm-chars) (not (memq canvas mate--confirmed)))
-      (if (y-or-n-p (format "Send %s of %s to the AI? " (mate--size-note n) (buffer-name canvas)))
+      (if (mate--y-or-n-p (format "Send %s of %s to the AI? " (mate--size-note n) (buffer-name canvas)))
           (push canvas mate--confirmed)
         (mate--free-scope scope)
         (user-error "Not sent")))))
