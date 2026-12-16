@@ -248,11 +248,12 @@ is switched off and the buffer is that large), select a smaller part.
 
 mate is closest to the chat and agent side of VS Code with GitHub Copilot (or
 Cursor): you ask in plain language, and the AI edits your file, looks around and acts,
-asking you before risky actions. It has no typing suggestions (autocomplete).
+asking you before risky actions. It does not offer typing suggestions itself: in Emacs
+those come from other packages, and work alongside mate.
 
 | | VS Code + Copilot | mate |
 |---|---|---|
-| Typing suggestions | Yes | No |
+| Typing suggestions | Built in: AI completion as you type | Not part of mate. Emacs has them through other packages: Eglot or lsp-mode for language-server completion, and packages such as `copilot.el` for AI completion |
 | Where you talk to it | A chat panel | A window beside the file, inside Emacs |
 | How the AI acts | A fixed set of tools provided by the editor | Emacs Lisp: anything your Emacs can do, with your `y` |
 | What it knows about the editor | What those tools expose | Your own key bindings, commands and settings, looked up live |
