@@ -3324,13 +3324,9 @@ it to keep the choice."
     (user-error "`%s' is not in mate-agents" agent))
   (setq mate-agent agent)
   (when mate--client (mate--stop))
-  ;; This message says it all: no "forgotten" notice at the next start.
+  ;; No message, and no "forgotten" notice at the next start: the mode
+  ;; line names the AI in use, which says enough.
   (setq mate--session-lost nil)
-  (when (buffer-live-p mate--harness)
-    (with-current-buffer mate--harness
-      (mate--say (format "-- now using %s: it starts with your next request and does not know this conversation"
-                         agent)
-                 'shadow)))
   (force-mode-line-update t))
 
 (defun mate-send ()

@@ -1674,7 +1674,8 @@ only: another agent never runs Claude's program."
         (should (eq mate-agent 'codex))
         (should (= stopped 1))
         (should-not mate--session-lost)
-        (should (string-match-p "now using codex" (htext)))
+        ;; The mode line names the AI: no message in the conversation.
+        (should (equal (htext) ""))
         (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) (current-buffer))))
           (should (string-match-p "\\` codex: agent off | canvas" (mate--header))))
         (should-error (mate-switch-agent 'nobody) :type 'user-error)
