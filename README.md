@@ -264,6 +264,7 @@ In the harness:
 | `C-c C-c` | Cancel the current request (also answers `n` to a question) |
 | `C-c C-n` | New conversation: the AI forgets the previous one |
 | `C-c C-a` | Switch to another AI (Codex, Antigravity, opencode, pi); it starts fresh |
+| `C-c C-f` | Attach an image or a PDF to your next request (`C-u` first: pages of a PDF) |
 | `C-c C-v` | Choose the canvas when there are more than two windows |
 | `!command RET` | Run a command yourself (see below) |
 
@@ -287,10 +288,36 @@ files are only saved when you save them, or when you approve the AI saving them.
   Emacs go to the trash (not files removed by a shell command it runs).
 - **Remember what happened.** With your next request, the AI is told which of its
   changes were applied or skipped.
+- **See images and PDFs.** Ask it to read, describe or convert a picture or a PDF, for
+  example "turn page-01.png into Markdown". It looks at the file itself, not at text
+  pulled out of it (see below).
 
 The AI's own edits go only to the canvas. Changes anywhere else, to another buffer or
 to files, happen only through an action you approve. To work on another file, show it
 in the canvas window, or let the AI open it there (it asks first).
+
+## Images and PDFs
+
+The AI can look at PNG, JPEG, GIF and WebP images, and at PDFs, the way you see them:
+tables, layout and pictures included. Ask in plain words ("convert page-01.png into
+Markdown", "how many tables does report.pdf have?"); the AI asks Emacs for the file,
+by a path relative to the canvas's folder.
+
+- **Claude reads a PDF whole.** Other AIs get its pages as images, made with
+  `pdftoppm` (from poppler-utils). Both work up to 10 images per message, so the AI
+  reads a long PDF a few pages at a time.
+- **To send a file with your own request,** press `C-c C-f` and pick it, then type the
+  request. With `C-u C-c C-f`, you choose pages of a PDF.
+- **You are asked once per session.** mate can't mask passwords or keys inside a
+  picture or a PDF, so the first file the AI asks for in each session needs your `y`:
+
+```
+Send page-01.png (254 kB) to the AI? Images and PDFs are sent as they are (no masking) (y or n)
+```
+
+Later files in that session are only listed, as `· Sent to the AI: page-02.png (251 kB)`.
+Files you attach yourself are not asked about. Names on the deny list (`.env`, keys …)
+are refused, as for every other file.
 
 ## Your own commands: `!`
 
@@ -361,6 +388,8 @@ ends it.
 - The results of the AI's lookups, and of the actions you approved.
 - The output of your `!` commands (unless you switch that off).
 - With a folder set: its map, and the parts of files the AI reads.
+- Images and PDFs the AI asks to see (after your `y`, once per session) and those
+  you attach with `C-c C-f`. They are sent as they are, without masking.
 
 Passwords, tokens and keys are masked where mate can recognise them, but masking can
 miss things: do not use mate on buffers you would not share. Before sending more than
@@ -376,6 +405,7 @@ is switched off and the buffer is that large), select a smaller part.
 | `mate-agents` | Claude, Codex, Antigravity, opencode, pi | How to start each AI and keep its tools off |
 | `mate-agent-command` | `nil` | A full path to `claude-agent-acp`, if Emacs can't find it |
 | `mate-agent-environment` | hides `ANTHROPIC_API_KEY` | `nil` makes Claude use your API key instead of the subscription |
+| `mate-view-enabled` | `t` | `nil` stops the AI from looking at images and PDFs |
 | `mate-shell-share` | `t` | `nil` keeps the output of your `!` commands from the AI |
 | `mate-elisp-enabled` | `t` | `nil` stops the AI from looking things up or acting: it then gets the whole buffer (or your selection) and can only edit |
 | `mate-confirm-chars` | `20000` | Ask before sending more than this |

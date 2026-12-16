@@ -1765,6 +1765,153 @@ only: another agent never runs Claude's program."
         (should-error (mate-switch-agent 'claude) :type 'user-error)
         (should (eq mate-agent 'codex))))))
 
+;;;; Images and PDFs (mate-view-file)
+
+(defconst mate-test--png
+  (base64-decode-string "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+  "A 1x1 PNG.")
+
+(defconst mate-test--pdf
+  (concat "%PDF-1.4\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\n"
+          "2 0 obj <</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>> endobj\n"
+          "3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>> endobj\n"
+          "4 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>> endobj\n"
+          "trailer <</Root 1 0 R>>\n%%EOF\n")
+  "A two-page PDF.")
+
+(defmacro mate-test-with-view-files (&rest body)
+  "Run BODY in a temp folder (`default-directory') holding page.png,
+doc.pdf, notes.txt and id_rsa.png; nothing attached yet."
+  (declare (indent 0))
+  `(let* ((dir (file-name-as-directory (make-temp-file "mate-view" t)))
+          (default-directory dir)
+          (mate--attachments nil) (mate--view-approved nil) (mate--agent-prompt-caps nil)
+          (mate-view-enabled t) (mate-view-max-files 10) (mate-agent 'claude))
+     (unwind-protect
+         (let ((coding-system-for-write 'no-conversion))
+           (write-region mate-test--png nil (concat dir "page.png") nil 'silent)
+           (write-region mate-test--png nil (concat dir "id_rsa.png") nil 'silent)
+           (write-region mate-test--pdf nil (concat dir "doc.pdf") nil 'silent)
+           (write-region "text\n" nil (concat dir "notes.txt") nil 'silent)
+           ,@body)
+       (delete-directory dir t))))
+
+(ert-deftest mate-view-file-attaches-an-image ()
+  (mate-test-with-view-files
+    (should (string-match-p "\\`attached to the next message: page.png ([0-9]+ B)\\. Look at it there"
+                            (mate-view-file "page.png")))
+    (let ((a (car mate--attachments)))
+      (should (eq (nth 1 a) 'image))
+      (should (equal (map-elt (nth 2 a) 'type) "image"))
+      (should (equal (map-elt (nth 2 a) 'mimeType) "image/png"))
+      (should (equal (base64-decode-string (map-elt (nth 2 a) 'data)) mate-test--png)))))
+
+(ert-deftest mate-view-file-refusals ()
+  (mate-test-with-view-files
+    (should (string-match-p "\\`refused: notes.txt is not an image" (mate-view-file "notes.txt")))
+    (should (string-match-p "\\`refused: nope.png does not exist" (mate-view-file "nope.png")))
+    (should (string-match-p "\\`refused: id_rsa.png is a denied name" (mate-view-file "id_rsa.png")))
+    (let ((mate--agent-prompt-caps '((image . :false))))
+      (should (string-match-p "\\`refused: claude takes no images" (mate-view-file "page.png"))))
+    (let ((mate-view-max-files 1))
+      (mate-view-file "page.png")
+      (should (string-match-p "\\`refused: already 1 images" (mate-view-file "page.png"))))
+    (let ((mate-view-enabled nil) (mate--attachments nil))
+      (should (string-match-p "switched off" (mate-view-file "page.png")))
+      (should-not mate--attachments))))
+
+(ert-deftest mate-view-file-sends-a-pdf-whole-or-as-pages ()
+  (skip-unless (and (executable-find "pdfinfo") (executable-find "pdftoppm")))
+  (mate-test-with-view-files
+    ;; Claude reads PDFs: sent whole, as a resource.
+    (should (string-match-p "doc.pdf (PDF, 2 pages" (mate-view-file "doc.pdf")))
+    (let ((block (nth 2 (car mate--attachments))))
+      (should (equal (map-elt block 'type) "resource"))
+      (should (equal (map-nested-elt block '(resource mimeType)) "application/pdf"))
+      (should (equal (base64-decode-string (map-nested-elt block '(resource blob))) mate-test--pdf)))
+    ;; Pages asked for: those pages, as images.
+    (setq mate--attachments nil)
+    (should (string-match-p "doc.pdf page 2\\. " (mate-view-file "doc.pdf" "2")))
+    (should (= 1 (length mate--attachments)))
+    (should (equal (map-elt (nth 2 (car mate--attachments)) 'mimeType) "image/png"))
+    (should (string-match-p "refused: pages 3 are not in a PDF of 2 pages" (mate-view-file "doc.pdf" "3")))
+    ;; An agent that takes no PDF: every page as an image.
+    (setq mate--attachments nil)
+    (let ((mate-agent 'codex))
+      (should (string-match-p "doc.pdf pages 1-2\\." (mate-view-file "doc.pdf"))))
+    ;; More pages than room: ask for a range.
+    (setq mate--attachments nil)
+    (let ((mate-agent 'codex) (mate-view-max-files 1))
+      (should (string-match-p "2 pages are more than the 1 images left" (mate-view-file "doc.pdf"))))))
+
+(ert-deftest mate-view-labels-join-runs-of-pages ()
+  (should (equal (mate--labels-line '("a.pdf page 1" "a.pdf page 2" "a.pdf page 3" "x.png (1 kB)"
+                                      "a.pdf page 5" "b.pdf page 6" "b.pdf page 7"))
+                 "a.pdf pages 1-3, x.png (1 kB), a.pdf page 5, b.pdf pages 6-7")))
+
+(ert-deftest mate-view-prompt-blocks-carry-and-clear-attachments ()
+  (mate-test-with-view-files
+    (should (equal (mate--prompt-blocks "hi") '(((type . "text") (text . "hi")))))
+    (mate-view-file "page.png")
+    (let ((p (mate--prompt-blocks "look")))
+      (should (= 2 (length p)))
+      (should (string-match-p "\\`look\n\n\\[Attached to this message: page.png (" (map-elt (car p) 'text)))
+      (should (equal (map-elt (cadr p) 'type) "image")))
+    (should-not mate--attachments)))
+
+(ert-deftest mate-view-file-asks-once-per-session ()
+  (mate-test-with-loop
+    (let ((mate--attachments nil) (mate--view-approved nil) (mate--agent-prompt-caps nil)
+          (mate-view-enabled t) (mate-agent 'claude))
+      (let ((coding-system-for-write 'no-conversion))
+        (write-region mate-test--png nil (concat dir "page.png") nil 'silent))
+      (insert "describe page.png")
+      (mate-send)
+      (mate-test--answer requests "Looking.\n<<<ELISP\n(mate-view-file \"page.png\")\nELISP>>>")
+      ;; Asked, then sent with the image.
+      (should (string-match-p "\\`Send page.png (.*) to the AI\\? Images and PDFs are sent as they are" (car asked)))
+      (let ((prompt (map-nested-elt (plist-get (car requests) :request) '(:params prompt))))
+        (should (equal (map-elt (elt prompt 1) 'type) "image")))
+      (should (string-match-p "Sent to the AI: page.png" (mate-test--harness-text)))
+      ;; Again in the same session: no question.
+      (setq asked nil)
+      (mate-test--answer requests "Again.\n<<<ELISP\n(mate-view-file \"page.png\")\nELISP>>>")
+      (should-not asked)
+      (mate-test--answer requests "Done.")
+      ;; A new session asks again; declining sends nothing and ends the request.
+      (setq mate--view-approved nil yn nil)
+      (insert "once more")
+      (mate-send)
+      (let ((n (length requests)))
+        (mate-test--answer requests "Looking.\n<<<ELISP\n(mate-view-file \"page.png\")\nELISP>>>")
+        (should (= n (length requests))))
+      (should (string-match-p "You declined; the files were not sent" (mate-test--harness-text)))
+      (should-not mate--attachments)
+      (should-not mate--busy))))
+
+(ert-deftest mate-view-files-never-outlive-their-request ()
+  "Files the AI asked for, in a round that is not sent (here a declined
+size question), must not go with the user's next request."
+  (mate-test-with-loop
+    (let ((mate--attachments nil) (mate--view-approved t) (mate--agent-prompt-caps nil)
+          (mate-view-enabled t) (mate-agent 'claude) (mate-confirm-chars 1))
+      (let ((coding-system-for-write 'no-conversion))
+        (write-region mate-test--png nil (concat dir "page.png") nil 'silent))
+      (insert "describe page.png")
+      (mate-send)
+      ;; The size question of the first send was answered; the round asks again.
+      (setq yn nil mate--confirmed nil)
+      (mate-test--answer requests "Looking.\n<<<ELISP\n(mate-view-file \"page.png\")\nELISP>>>")
+      (should (string-match-p "You declined; the Lisp results were not sent" (mate-test--harness-text)))
+      (should-not mate--attachments))))
+
+(ert-deftest mate-view-rules-teach-mate-view-file ()
+  (let ((mate-elisp-enabled t) (mate-view-enabled t))
+    (should (string-match-p "(mate-view-file \\\\\"path\\\\\")\\|(mate-view-file \"path\")" (mate--system-prompt)))
+    (should (string-match-p "instead of extracting its text, running OCR" (mate--system-prompt))))
+  (let ((mate-elisp-enabled t) (mate-view-enabled nil))
+    (should-not (string-match-p "Images and PDFs: you can see them" (mate--system-prompt)))))
+
 (provide 'mate-tests)
 ;;; mate-tests.el ends here
 

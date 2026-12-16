@@ -188,6 +188,7 @@ mate decides what to do with a form by reading it before running it:
 |---|---|---|
 | **Lookup** | Calls only to functions in `mate-elisp-safe-functions`, with arguments that are literals, quoted data or such calls. No variables, macros, special forms, `funcall`, `apply` or `eval`. | Runs at once. |
 | **Opens a file** | `mate-open-file` with literal arguments. | Asks its own question (it names the file), instead of the generic one. |
+| **Shows a file** | `mate-view-file`, a lookup. | Runs at once, but only queues the image or PDF; before the round goes out, the first file of a session asks a y/n naming the files. |
 | **Refused** | Mentions `kill-emacs`, `save-buffers-kill-emacs` or `save-buffers-kill-terminal` anywhere. | Never runs; the AI gets an error. |
 | **Acting** | Mentions anywhere a function that changes files, runs programs, changes buffer text or kills a buffer (`mate--elisp-acting-functions`, `mate--elisp-buffer-changing-functions`). | Shown in full with what it may change, then a y/n. One per reply: a second acting form is not asked about; the AI gets an error and may send it in its next reply, after seeing the first one's result. |
 | **Anything else** | Any other form. | Shown, then a y/n. |
@@ -275,6 +276,7 @@ secrets.
 | An approved form does damage | Every non-lookup form is shown and needs a y/n; acting forms say what they may change; deletes go to the trash | You must read the Lisp. Changed Emacs state (hooks, settings) has no undo. |
 | Read text carries instructions | The AI is told that canvas text, file text, results and `!` output are data, not instructions. Lisp results and `!` output have their closing tags defused; canvas text is sent as is. An acting form proposed after a Lisp round (which may have read files) carries a warning | A model can still be misled; the y/n is what stops it. |
 | A form loops or hangs | `C-g` interrupts Emacs (a stuck form or command); `C-c C-c` asks the agent to stop | Emacs has no reliable timeout for code that never waits. |
+| An image or PDF holds a secret | `mate-view-file` sends files unmasked, so the first one of each session needs a y/n naming it; deny list; only image and PDF types | After that y, later files of the session are listed, not asked about. |
 | The AI writes outside what it saw | Edit bounds (§3); Lisp text changes flagged (§5) | An approved Lisp edit is not bounded. |
 
 ### Agents other than Claude
@@ -301,6 +303,25 @@ request is in flight (`mate--prompt-text`), because pi greets each new session w
 message of its own. The old settings `mate-agent-command` and `mate-agent-environment`
 apply to Claude only. Users had set the first to a full path to `claude-agent-acp`,
 and that path must never start another agent.
+
+### Images and PDFs
+
+ACP prompts can carry images and embedded resources besides text. `mate-view-file`
+reads the file (through TRAMP when the canvas is remote) and queues an ACP content
+block in `mate--attachments`. `mate--dispatch` then sends the round's text block
+followed by those blocks (`mate--prompt-blocks`), and the queue is emptied whether or
+not the round goes out. An image becomes an `image` block. A PDF goes whole as a
+`resource` with a base64 `blob` when its agent has `:pdf` in `mate-agents`
+(claude-agent-acp turns it into a document block). Otherwise, or when pages are
+asked for, `pdftoppm` renders the pages as PNGs at 130 dpi. That is about 1075 by
+1520 pixels for A4, close to what a model reads at full detail. The caps follow the
+models' own limits: 5 MB an image, about 30 MB a whole PDF, and
+`mate-view-max-files` (10) images a message. The agent's `promptCapabilities` from
+`initialize` are kept: an agent that says it takes no images is refused.
+
+The AI is told to look with `mate-view-file` rather than run OCR or extract text.
+Without that rule it guesses or says it cannot see images, which is what it did
+before this existed.
 
 ## 7. Your own commands (`!`)
 
