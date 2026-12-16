@@ -272,7 +272,7 @@ after `*mate*`:
 |---|---|
 | `... working 23s, last output 12s ago` | The AI is working |
 | `? waiting for your y/n` | mate is waiting for your answer |
-| `ready` | Done; type the next request |
+| `ready · done in 21s at 13:47` | Done; type the next request. It says how long the last request took and when it ended, until the next one starts |
 | `agent off` | Not started yet; your next request starts it |
 
 After 60 seconds with no sign of life from the AI, it says

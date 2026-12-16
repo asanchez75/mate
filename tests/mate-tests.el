@@ -1161,7 +1161,7 @@ was freed.  No agent is started."
             (mate--cancelled nil) (mate--round 0) (mate--read-chars 0) (mate--text "")
             (mate--confirmed nil) (mate--outcome nil) (mate--files-result nil)
             (mate--plan nil) (mate--asking nil) (mate--turn 0) (mate--session-lost nil)
-            (mate--started nil) (mate--last-activity nil) (mate--tick-timer nil)
+            (mate--started nil) (mate--last-activity nil) (mate--tick-timer nil) (mate--last-done nil)
             (mate--harness (let ((eshell-buffer-name " *mate-test-harness*")
                                  (eshell-banner-message ""))
                              (save-window-excursion (eshell t)))))
@@ -1798,6 +1798,13 @@ faces are also put in `font-lock-face', which it shows instead."
     (mate-test--answer requests "Done.")
     (should-not mate--busy)
     (should (string-match-p "^  — done in 1m2[34]s$" (mate-test--harness-text)))
+    ;; The bar says it too, with the time of day, until the next request.
+    (should (string-match-p "\\` ready · done in 1m2[34]s at [0-9][0-9]:[0-9][0-9] | canvas: a.txt" (mate--header)))
+    ;; A new session forgets it: it belonged to the old conversation.
+    (mate-new-session)
+    (should-not mate--last-done)
+    (setq mate--state 'ready)
+    (should (string-match-p "\\` ready | canvas" (mate--header)))
     (should (string-match-p "\\` ready |" (mate--header)))
     (should (equal (mate--mode-line) ""))
     (should-not mate--tick-timer)
@@ -1816,6 +1823,7 @@ faces are also put in `font-lock-face', which it shows instead."
     (mate-cancel)
     (mate-test--answer requests "Stopped.")
     (should (string-match-p "^  — cancelled after 3[01]s$" (mate-test--harness-text)))
+    (should (string-match-p "\\` ready · cancelled after 3[01]s at " (mate--header)))
     (should-not mate--started)))
 
 (ert-deftest mate-status-a-stray-timer-claims-nothing ()

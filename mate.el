@@ -297,6 +297,9 @@ cannot reach into a following block.")
 Its Lisp rounds count as the same request.")
 (defvar mate--last-activity nil
   "When the agent last sent anything, or a round was sent (a `float-time').")
+(defvar mate--last-done nil
+  "How the last request ended, for the status: \"done in 21s at 13:47\".
+nil before the first request and after the session is reset.")
 (defvar mate--tick-timer nil
   "Timer redrawing the header and mode lines once a second while busy.")
 (defconst mate--quiet-seconds 60
@@ -1549,7 +1552,8 @@ stretch goes."
                           (format ", no output for %s; C-c C-c cancels" (mate--duration quiet)))
                          ((>= quiet 10) (format ", last output %s ago" (mate--duration quiet)))
                          (t "")))))
-        ((eq mate--state 'ready) "ready")
+        ((eq mate--state 'ready)
+         (if mate--last-done (concat "ready · " mate--last-done) "ready"))
         ((eq mate--state 'starting) "agent starting")
         (mate--session-lost "agent off (session lost; the next request starts a new one)")
         (t "agent off")))
@@ -1587,6 +1591,9 @@ left running could only redraw, never claim work."
   "Say how long the request took, and stop the clock.
 When CANVAS visits a file with unsaved changes, say so too."
   (when mate--started
+    (setq mate--last-done (format "%s %s at %s" (if mate--cancelled "cancelled after" "done in")
+                                  (mate--duration (- (float-time) mate--started))
+                                  (format-time-string "%H:%M")))
     (mate--say (format "  — %s %s%s" (if mate--cancelled "cancelled after" "done in")
                        (mate--duration (- (float-time) mate--started))
                        (if (and (buffer-live-p canvas) (buffer-file-name canvas)
@@ -1651,7 +1658,7 @@ confirmations, and the outcome and FILES result meant for it are
 dropped; the plan is kept, since it is resent in full with each request.
 A session that existed is marked lost (see `mate--session-lost')."
   (when mate--session (setq mate--session-lost t))
-  (setq mate--state nil mate--busy nil
+  (setq mate--state nil mate--busy nil mate--last-done nil
         mate--client nil mate--session nil
         mate--last-sent nil mate--confirmed nil
         mate--outcome nil mate--files-result nil mate--user-shell nil
