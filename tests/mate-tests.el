@@ -1366,12 +1366,12 @@ faces are also put in `font-lock-face', which it shows instead."
     (mate-send)
     (mate-test--answer requests (concat "Done.\n" (mate-test--block "tiny" "small")))
     ;; Only in the mode line: the conversation has no end line.
-    (should (string-match-p "\\` ready · done in [0-9]+s at [0-9:]+ · a\\.txt not saved | canvas: a\\.txt"
+    (should (string-match-p "\\` claude: ready · done in [0-9]+s at [0-9:]+ · a\\.txt not saved | canvas: a\\.txt"
                             (mate--header)))
     (should-not (string-match-p "done in\\|not saved" (mate-test--harness-text)))
     ;; Saving clears it at once, without a new request.
     (with-current-buffer canvas (save-buffer))
-    (should (string-match-p "\\` ready · done in [0-9]+s at [0-9:]+ | canvas" (mate--header)))
+    (should (string-match-p "\\` claude: ready · done in [0-9]+s at [0-9:]+ | canvas" (mate--header)))
     ;; One blank line before the prompt, and still one before the next request.
     (should (string-match-p "\\* Done\\.\n\\(?:.*\n\\)*\n[^\n]*\\'" (mate-test--harness-text)))
     (insert "again")
@@ -1666,6 +1666,9 @@ only: another agent never runs Claude's program."
   (mate-test-with-session-state
     (let ((mate-agent 'claude) (stopped 0))
       (cl-letf (((symbol-function 'mate--stop) (lambda () (cl-incf stopped) (setq mate--client nil))))
+        ;; Claude is named too: the bar always says which AI is in use.
+        (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) (current-buffer))))
+          (should (string-match-p "\\` claude: agent off | canvas" (mate--header))))
         (setq mate--client 'fake mate--session-lost t)
         (mate-switch-agent 'codex)
         (should (eq mate-agent 'codex))
@@ -1698,7 +1701,7 @@ only: another agent never runs Claude's program."
     (should (string-match-p "changes files or runs programs, in a.txt\\? (mate-shell" (car asked)))
     (should (= (length requests) 2))
     (should mate--busy)
-    (should (string-match-p "\\` \\.\\.\\. working [0-9]+s (Lisp round 1) | canvas: " (mate--header)))
+    (should (string-match-p "\\` claude: \\.\\.\\. working [0-9]+s (Lisp round 1) | canvas: " (mate--header)))
     (let ((p (mate-test--sent-text (car requests))))
       (should (string-match-p "\\`<elisp round=\"1\">\n<result form=\"1\">exit status 3; Output:\nno-javac-here</result>" p))
       ;; No canvas, no request text: only the result and the footer.
@@ -1986,11 +1989,11 @@ only: another agent never runs Claude's program."
     (should mate--busy)
     (should (timerp mate--tick-timer))
     ;; First in the header, so a narrow window still shows it.
-    (should (string-match-p "\\` \\.\\.\\. working [0-9]s | canvas: a.txt" (mate--header)))
+    (should (string-match-p "\\` claude: \\.\\.\\. working [0-9]s | canvas: a.txt" (mate--header)))
     (should (string-match-p "\\` mate: [0-9]s\\'" (mate--mode-line)))
     ;; Time comes from the state, not the timer.
     (setq mate--started (- (float-time) 83) mate--last-activity (- (float-time) 20))
-    (should (string-match-p "\\` \\.\\.\\. working 1m2[34]s, last output 2[01]s ago |" (mate--header)))
+    (should (string-match-p "\\` claude: \\.\\.\\. working 1m2[34]s, last output 2[01]s ago |" (mate--header)))
     (setq mate--last-activity (- (float-time) 75))
     (should (string-match-p "no output for 1m1[56]s; C-c C-c cancels |" (mate--header)))
     ;; Any notification from the agent is a sign of life.
@@ -1998,19 +2001,19 @@ only: another agent never runs Claude's program."
     (should-not (string-match-p "output" (mate--header)))
     ;; Waiting for you is not waiting for the AI.
     (let ((mate--asking t))
-      (should (string-match-p "\\` \\? waiting for your y/n |" (mate--header)))
+      (should (string-match-p "\\` claude: \\? waiting for your y/n |" (mate--header)))
       (should (equal (mate--mode-line) " mate: y/n?")))
     (mate-test--answer requests "Done.")
     (should-not mate--busy)
     (should-not (string-match-p "done in" (mate-test--harness-text)))
     ;; The bar says it too, with the time of day, until the next request.
-    (should (string-match-p "\\` ready · done in 1m2[34]s at [0-9][0-9]:[0-9][0-9] | canvas: a.txt" (mate--header)))
+    (should (string-match-p "\\` claude: ready · done in 1m2[34]s at [0-9][0-9]:[0-9][0-9] | canvas: a.txt" (mate--header)))
     ;; A new session forgets it: it belonged to the old conversation.
     (mate-new-session)
     (should-not mate--last-done)
     (setq mate--state 'ready)
-    (should (string-match-p "\\` ready | canvas" (mate--header)))
-    (should (string-match-p "\\` ready |" (mate--header)))
+    (should (string-match-p "\\` claude: ready | canvas" (mate--header)))
+    (should (string-match-p "\\` claude: ready |" (mate--header)))
     (should (equal (mate--mode-line) ""))
     (should-not mate--tick-timer)
     (should-not (seq-find (lambda (tm) (eq (timer--function tm) #'mate--tick)) timer-list))))
@@ -2028,7 +2031,7 @@ only: another agent never runs Claude's program."
     (mate-cancel)
     (mate-test--answer requests "Stopped.")
     (should-not (string-match-p "cancelled after" (mate-test--harness-text)))
-    (should (string-match-p "\\` ready · cancelled after 3[01]s at " (mate--header)))
+    (should (string-match-p "\\` claude: ready · cancelled after 3[01]s at " (mate--header)))
     (should-not mate--started)))
 
 (ert-deftest mate-status-a-stray-timer-claims-nothing ()
@@ -2037,7 +2040,7 @@ only: another agent never runs Claude's program."
     (let ((tm (run-with-timer 60 1 #'mate--tick)))
       (mate--tick)
       (should-not (memq tm timer-list))
-      (should (string-match-p "\\` ready |" (mate--header))))))
+      (should (string-match-p "\\` claude: ready |" (mate--header))))))
 
 (ert-deftest mate-status-mode-line-entry-removed-with-the-harness ()
   (let ((global-mode-string (list "x" mate--mode-line-entry))

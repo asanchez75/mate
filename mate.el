@@ -1667,9 +1667,9 @@ Only the mode line shows it (`mate--status'), not the conversation."
 
 (defun mate--header ()
   "Header line for the harness: what mate is doing first, so a narrow
-window still shows it.  An AI other than Claude is named first."
-  (format " %s%s | canvas: %s%s"
-          (if (eq mate-agent 'claude) "" (format "%s: " mate-agent))
+window still shows it.  The AI in use (`mate-agent') is named first."
+  (format " %s: %s | canvas: %s%s"
+          mate-agent
           (mate--status)
           (condition-case err
               (let ((c (mate--canvas)))

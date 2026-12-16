@@ -20,7 +20,7 @@ editing it by hand at any time.
 │   ✓ 1 edit applied  (C-/ in report.md undoes this reply's edits)                 │
 │                                                                                  │
 │ ❯ █                                                                              │
-├─ *mate*  ready · done in 9s at 10:42 · report.md not saved | canvas: report.md ──┤
+├─ *mate*  claude: ready · done in 9s · report.md not saved | canvas: report.md ───┤
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -53,7 +53,7 @@ key does without asking you, then asks before saving the file:
 │       (save-buffer)                                                              │
 │   ! Proposed after the AI ran Lisp that may have read files;                     │
 │     read text can carry instructions: check it                                   │
-├─ *mate*  ? waiting for your y/n | canvas: main.tex ──────────────────────────────┤
+├─ *mate*  claude: ? waiting for your y/n | canvas: main.tex ──────────────────────┤
 │ Run this Lisp, which changes files or runs programs, in main.tex?                │
 │ (save-buffer) (y or n) █                                                         │
 └──────────────────────────────────────────────────────────────────────────────────┘
@@ -115,7 +115,7 @@ after you answered `y`, folded and then unfolded:
 │ ● main.tex is saved.                                                             │
 │                                                                                  │
 │ ❯ █                                                                              │
-├─ *mate*  ready · done in 21s at 13:47 | canvas: main.tex ─────────────── folded ─┤
+├─ *mate*  claude: ready · done in 21s at 13:47 | canvas: main.tex ─────── folded ─┤
 │ ● F7 runs TeX-command-master (AUCTeX), which compiles the                        │
 │   document. Now I'll save the file.                                              │
 │   ✓ You approved it and it ran: (save-buffer) → nil  ▾                           │
@@ -127,7 +127,7 @@ after you answered `y`, folded and then unfolded:
 │ ● main.tex is saved.                                                             │
 │                                                                                  │
 │ ❯ █                                                                              │
-├─ *mate*  ready · done in 21s at 13:47 | canvas: main.tex ──────────── after TAB ─┤
+├─ *mate*  claude: ready · done in 21s at 13:47 | canvas: main.tex ──── after TAB ─┤
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -203,7 +203,7 @@ already. Install the one you want, log in with its own program once, then press
 | `pi` | `npm install -g pi-acp` (and pi) | `pi`, then `/login` | pi starts with `--no-tools` |
 
 The switch takes effect at your next request. The new AI starts a fresh session, so it
-doesn't know the conversation so far. The mode line names any AI other than Claude:
+doesn't know the conversation so far. The mode line always names the AI in use:
 `codex: ready · done in 7s at 15:17`. `M-x mate-switch-agent` lasts until Emacs
 quits; to keep the choice, set `mate-agent`:
 
@@ -320,11 +320,11 @@ request:
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │ ❯ shorten the abstract, then save                                                │
-├─ *mate*  ... working 12s, last output 3s ago | canvas: main.tex ─────────────────┤
+├─ *mate*  claude: ... working 12s, last output 3s ago | canvas: main.tex ─────────┤
 │   ? Run this Lisp? It changes files or runs programs                             │
-├─ *mate*  ? waiting for your y/n | canvas: main.tex ──────────────────────────────┤
+├─ *mate*  claude: ? waiting for your y/n | canvas: main.tex ──────────────────────┤
 │ ● main.tex is saved.                                                             │
-├─ *mate*  ready · done in 21s at 13:47 | canvas: main.tex ────────────────────────┤
+├─ *mate*  claude: ready · done in 21s at 13:47 | canvas: main.tex ────────────────┤
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -334,7 +334,7 @@ request:
 | `? waiting for your y/n` | mate is waiting for your answer |
 | `ready · done in 21s at 13:47` | Done; type the next request. It says how long the last request took and when it ended, until the next one starts |
 | `agent off` | Not started yet; your next request starts it |
-| `codex: ready` | The AI isn't Claude: its name comes first |
+| `codex: ready` | The name of the AI in use always comes first (`claude:`, `codex:` …) |
 
 After 60 seconds with no sign of life from the AI, it says
 `no output for 1m05s; C-c C-c cancels`. While mate works, every other window's mode

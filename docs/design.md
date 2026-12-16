@@ -318,8 +318,8 @@ The two sides stay distinct: the AI asks before it acts, you act directly.
 
 mate collects the AI's reply and parses it as a whole for blocks, so its text appears
 only when the reply is complete. To show that work is going on, the harness's own mode
-line shows the state right after the buffer name (`working 23s, last output 12s ago`, `waiting for your y/n`,
-`ready`), every other window's mode line shows ` mate: 23s` while it works, and after a
+line shows, right after the buffer name, the AI in use and then the state (`claude: working 23s, last output 12s ago`,
+`codex: waiting for your y/n`, `claude: ready`), every other window's mode line shows ` mate: 23s` while it works, and after a
 request the status says `done in` or `cancelled after`, when, and whether the canvas is
 unsaved. The conversation itself has no end line: the timing would only repeat the bar.
 
