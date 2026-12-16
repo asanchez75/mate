@@ -45,7 +45,7 @@ flowchart LR
 | **Canvas** | The buffer the AI edits: the only other window of the frame, or, with more windows, the one chosen with `mate-select-canvas`; with several and no choice, mate refuses rather than guess. The canvas is whatever that window shows when a request starts; the request keeps that buffer even if the window changes meanwhile. |
 | **Agent** | `claude-agent-acp`, a subprocess spoken to over the Agent Client Protocol (`acp.el`). One **agent session** (a conversation) lasts across requests, so the AI remembers it; `C-c C-n` starts a new one. Each agent session is opened with the agent's built-in tools off and all MCP tools disallowed (`mate--session-meta`), and mate refuses any request the agent sends back, such as a permission request (`mate--on-request`). The agent honours these options; mate does not sandbox the agent process itself. |
 | **Workspace** (optional) | A folder chosen with `mate-set-workspace`. The AI then gets its **map**: the file tree with sizes, heading outlines of LaTeX and YAML files, and the LaTeX include order. It can read and search those files and propose file moves (§4). A **deny list** of name patterns (`.env`, private keys, credentials …, `mate-workspace-deny`) keeps secret files out of the map and unreadable. Helpers live in `mate-workspace.el`. |
-| **PLAN** | A checklist the AI may keep across requests; mate stores it, resends it each time and shows progress in the header. |
+| **PLAN** | A checklist the AI may keep across requests; mate stores it, resends it each time and shows progress in the harness's mode line. |
 
 Everything runs in your Emacs process: mate evaluates the AI's Lisp there, which is
 what gives the AI access to your live buffers, keymaps and settings.
@@ -292,8 +292,8 @@ The two sides stay distinct: the AI asks before it acts, you act directly.
 ## 8. Status
 
 mate collects the AI's reply and parses it as a whole for blocks, so its text appears
-only when the reply is complete. To show that work is going on, the harness header
-starts with the state (`working 23s, last output 12s ago`, `waiting for your y/n`,
+only when the reply is complete. To show that work is going on, the harness's own mode
+line shows the state right after the buffer name (`working 23s, last output 12s ago`, `waiting for your y/n`,
 `ready`), every window's mode line shows ` mate: 23s` while it works, and each request
 ends with `done in` or `cancelled after`.
 
@@ -301,7 +301,7 @@ The display is computed from mate's state each time it is drawn; a once-a-second
 only triggers redrawing and stops itself when nothing is in flight. So the display can
 never show a request as running after it ended; a hung agent still shows as working,
 which is what the silence warning is for. "Last output" counts any message from the agent;
-after 60 seconds of silence the header says so and points to `C-c C-c`. Nothing is
+after 60 seconds of silence the status says so and points to `C-c C-c`. Nothing is
 cancelled automatically.
 
 ## 9. Alternatives not chosen

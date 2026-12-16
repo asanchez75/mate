@@ -14,8 +14,6 @@ editing it by hand at any time.
 │                                                                  │
 │ ## Discussion                                                    │
 ├─ report.md  ** ────────────────── the canvas: the file you edit ─┤
-│ ready | canvas: report.md                                        │
-│                                                                  │
 │ ❯ make the second sentence shorter and plainer                   │
 │                                                                  │
 │ ● I shortened it and removed the jargon.                         │
@@ -23,7 +21,7 @@ editing it by hand at any time.
 │   — done in 9s · report.md not saved                             │
 │                                                                  │
 │ ❯ █                                                              │
-├─ *mate* ──────────────────────────── the harness: you type here ─┤
+├─ *mate*  ready | canvas: report.md ──────────────── the harness ─┤
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -43,8 +41,6 @@ key does without asking you, then asks before saving the file:
 │ The agent answers 318 questions; one answer is unsafe.           │
 │                                                                  │
 ├─ main.tex  ** ─────────────────────── the canvas, not saved yet ─┤
-│ ? waiting for your y/n | canvas: main.tex                        │
-│                                                                  │
 │ ❯ what does F7 do here? then save the file                       │
 │                                                                  │
 │ ● I'll look the key up in this buffer.                           │
@@ -58,7 +54,7 @@ key does without asking you, then asks before saving the file:
 │       (save-buffer)                                              │
 │   ! Proposed after the AI ran Lisp that may have read files;     │
 │     read text can carry instructions: check it                   │
-├─ *mate* ─────────────────────────────────────────── the harness ─┤
+├─ *mate*  ? waiting for your y/n | canvas: main.tex ──────────────┤
 │ Run this Lisp, which changes files or runs programs, in main.tex?│
 │ (save-buffer) (y or n) █                                         │
 └──────────────────────────────────────────────────────────────────┘
@@ -120,7 +116,7 @@ after you answered `y`, folded and then unfolded:
 │                                                                  │
 │ ● main.tex is saved.                                             │
 │   — done in 21s                                                  │
-├─ *mate* ────────────────────────── folded, as it is shown first ─┤
+├─ *mate*  ready | canvas: main.tex ────────────────────── folded ─┤
 │ ● F7 runs TeX-command-master (AUCTeX), which compiles the        │
 │   document. Now I'll save the file.                              │
 │   ✓ You approved it and it ran: (save-buffer) → nil  ▾           │
@@ -131,7 +127,7 @@ after you answered `y`, folded and then unfolded:
 │                                                                  │
 │ ● main.tex is saved.                                             │
 │   — done in 21s                                                  │
-├─ *mate* ─────────────────────────────── after TAB on the ✓ line ─┤
+├─ *mate*  ready | canvas: main.tex ─────────────────── after TAB ─┤
 └──────────────────────────────────────────────────────────────────┘
 ```
 
@@ -204,7 +200,7 @@ Side by side works too: `C-x 3` instead of `C-x 2`.
 
 With more than two windows, tell mate which one is the canvas: press `C-c C-v` in the
 harness to pick it from a list, or run `M-x mate-select-canvas` in the window you
-want. The harness header always shows the canvas's name.
+want. The harness's mode line always shows the canvas's name.
 
 To work on part of a buffer, select it first: the request is then about the selection
 ("translate this into French").
@@ -269,18 +265,19 @@ buffer's folder, the way `!` works in Claude Code:
 
 ## Is it still working?
 
-The harness header starts with the status:
+The harness's mode line (the bar at the bottom of its window) shows the status right
+after `*mate*`:
 
-| Header | Meaning |
+| Status | Meaning |
 |---|---|
 | `... working 23s, last output 12s ago` | The AI is working |
 | `? waiting for your y/n` | mate is waiting for your answer |
 | `ready` | Done; type the next request |
 | `agent off` | Not started yet; your next request starts it |
 
-After 60 seconds with no sign of life from the AI, the header says
-`no output for 1m05s; C-c C-c cancels`. While mate works, every window's mode line
-also shows ` mate: 23s`. Each request ends with `— done in 23s` or
+After 60 seconds with no sign of life from the AI, it says
+`no output for 1m05s; C-c C-c cancels`. While mate works, every other window's mode
+line also shows ` mate: 23s`. Each request ends with `— done in 23s` or
 `— cancelled after 23s`. If the canvas then has unsaved changes, the line says so:
 `— done in 23s · main.tex not saved`.
 
@@ -289,7 +286,7 @@ also shows ` mate: 23s`. Each request ends with `— done in 23s` or
 `M-x mate-set-workspace` asks for a folder and gives the AI a map of it: its files, and
 the headings of LaTeX and YAML files. The AI can then read and search those files, open
 one in the canvas window (after asking), keep a checklist of steps across requests
-(shown in the header as `plan 1/3`), and propose moving, renaming or trashing files as
+(shown in the mode line as `plan 1/3`), and propose moving, renaming or trashing files as
 one list that you see and approve once. Files that look like secrets (`.env`, keys) are
 left out of the map, and mate refuses to read them for the AI. `M-x mate-clear-workspace`
 ends it.
@@ -319,6 +316,7 @@ is switched off and the buffer is that large), select a smaller part.
 | `mate-elisp-enabled` | `t` | `nil` stops the AI from looking things up or acting: it then gets the whole buffer (or your selection) and can only edit |
 | `mate-confirm-chars` | `20000` | Ask before sending more than this |
 | `mate-code-colors` | `t` | Colors code in the AI's replies and the Lisp mate shows, with the Emacs mode of its language; `nil` shows it plain |
+| `mate-status-in-mode-line` | `t` | `nil` shows the status in a line at the top of the harness instead, for mode-line packages that hide it |
 | `mate-step-symbols` | `auto` | `ascii` shows `> * . + ? ! x -` instead of `❯ ● · ✓ ? ! ✗ –` |
 
 `M-x customize-group RET mate` lists the others.

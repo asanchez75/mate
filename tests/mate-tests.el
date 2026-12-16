@@ -744,7 +744,7 @@
     (should (equal (mate-test--input) ""))
     ;; A thin rule, then the request alone: details go to the log.
     ;; A blank line, then the request after its mark.
-    (should (string-match-p "^\n> fix it\n" (buffer-string)))
+    (should (string-match-p "\\`> fix it\n" (buffer-string)))
     (should (string-match-p "\\$ \\'" (buffer-string)))
     (should (equal mate--history '("fix it")))))
 
@@ -1326,6 +1326,11 @@ faces are also put in `font-lock-face', which it shows instead."
     (should (equal (mate--restyle "-- see" '(warning bold)) "  ! see"))
     (should (equal (mate--restyle "--x" 'shadow) "--x"))
     (should (equal (mate--restyle "ai> -- hi" 'shadow) "ai> -- hi"))))
+
+(ert-deftest mate-status-line-escapes-percent ()
+  ;; A % in a buffer name must not be read as a mode-line construct.
+  (cl-letf (((symbol-function 'mate--header) (lambda () " ready | canvas: 100%done")))
+    (should (equal (mate--mode-line-status) " ready | canvas: 100%%done"))))
 
 (ert-deftest mate-message-marks-and-fallback ()
   ;; As in Claude Code: ❯ for you, ● for the AI; > and * when unshown.

@@ -1508,6 +1508,12 @@ Return the position where TEXT starts."
     (with-current-buffer mate--harness
       (save-excursion (goto-char (mate--input-start)) (forward-line 0) (point)))))
 
+(defun mate--gap ()
+  "Say a blank line, the space before a message, unless nothing is above."
+  (let ((end (mate--said-end)))
+    (when (and end (> end (with-current-buffer mate--harness (point-min))))
+      (mate--say ""))))
+
 (defun mate--unsay (from to)
   "Delete the text said in the harness between positions FROM and TO.
 FROM is what `mate--say' returned for the first line to take back, TO
@@ -1608,6 +1614,33 @@ window still shows it."
           (if mate--plan
               (format "   plan %d/%d" (seq-count #'car mate--plan) (length mate--plan))
             "")))
+
+(defcustom mate-status-in-mode-line t
+  "Non-nil: show the harness status in its mode line, at the bottom.
+The status replaces the line and mode details there, which mean little
+in a conversation.  nil: show it in a header line at the top instead,
+for mode-line packages that would hide it."
+  :type 'boolean)
+
+(defun mate--mode-line-status ()
+  "The status for the harness mode line, `%' escaped."
+  (string-replace "%" "%%" (mate--header)))
+
+(defconst mate--harness-mode-line
+  '("%e" mode-line-front-space
+    (:propertize ("" mode-line-mule-info mode-line-client mode-line-modified mode-line-remote)
+                 display (min-width (5.0)))
+    mode-line-frame-identification mode-line-buffer-identification
+    ;; Evil puts its <N>/<I> tag next to `mode-line-position', which is
+    ;; not here, so it is shown here instead.
+    (:eval (and (bound-and-true-p evil-local-mode) (boundp 'evil-mode-line-tag)
+                (symbol-value 'evil-mode-line-tag)))
+    (:eval (mate--mode-line-status))
+    mode-line-end-spaces)
+  "Mode line of the harness: the buffer name, then the status.
+Without `mode-line-misc-info', so the \" mate: 12s\" shown in other
+windows is not repeated here.  Copy it before use: Evil edits the mode
+line list of a buffer in place.")
 
 ;;;; Agent connection
 
@@ -3074,7 +3107,7 @@ The request is everything after the prompt, all lines of it."
         ;; Not START: a notice said above the prompt meanwhile moved the input.
         (delete-region (mate--input-start) (point-max))
         (mate--remember text)
-        (mate--say "")
+        (mate--gap)
         (mate--say (concat (mate--mark 'you) (string-replace "\n" " " text)) 'bold)
         (mate--log "sent: canvas %s, %s%s" (buffer-name canvas) (mate--scope-note scope)
                    (if (> (plist-get ws :chars) 0)
@@ -3112,7 +3145,7 @@ the AI gets its masked end with your next request.  Nothing is sent now."
            (out nil) (status nil) (how nil))
       (delete-region (mate--input-start) (point-max))
       (mate--remember (concat "!" command))
-      (mate--say "")
+      (mate--gap)
       (mate--say (concat (mate--mark 'you) "!" command) 'bold)
       (mate--step 'lookup (format "in %s" where))
       (redisplay t)
@@ -3336,14 +3369,15 @@ window is the canvas the AI edits; with more windows, choose it with
       ;; buffer-local entry is looked up before that list.
       (push (cons 'mate-mode mate-map) minor-mode-overriding-map-alist)
       (mate--bind-evil-keys)
-      (setq-local header-line-format '(:eval (mate--header)))
+      (if mate-status-in-mode-line
+          (setq-local mode-line-format (copy-tree mate--harness-mode-line))
+        (setq-local header-line-format '(:eval (mate--header))))
       ;; Line numbers mean nothing in a conversation.
       (when (bound-and-true-p display-line-numbers-mode) (display-line-numbers-mode -1))
       (unless (member mate--mode-line-entry global-mode-string)
         (setq global-mode-string (append global-mode-string (list mate--mode-line-entry))))
       (mate--harness-font-lock)
       (add-hook 'kill-buffer-hook #'mate--on-kill nil t)
-      (mate--say "Type a request and press RET. C-c C-c cancels." 'shadow)
       (when (and (cddr (window-list nil 'never))
                  (not (mate--usable-chosen-window (selected-window))))
         (mate--say "-- more than one other window: choose the canvas with C-c C-v (M-x mate-select-canvas)"

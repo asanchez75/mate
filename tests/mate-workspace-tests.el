@@ -453,9 +453,21 @@ spec:
                 (with-current-buffer mate--harness
                   ;; The prompt is the mark of your requests, as in Claude Code,
                   ;; whatever the user's own Eshell prompt is.
-                  (should (string-match-p "\n> \\'" (buffer-string)))
+                  (should (string-match-p "^> \\'" (buffer-string)))
+                  ;; No welcome line: an empty harness is the prompt alone.
+                  (should-not (string-match-p "Type a request" (buffer-string)))
                   (should (equal eshell-prompt-regexp "^> "))
                   (should (equal (funcall eshell-prompt-function) "> "))
+                  ;; The status is in the mode line, at the bottom; no header.
+                  (should-not header-line-format)
+                  ;; (Batch Emacs draws no mode line: check what it holds.)
+                  (should (equal mode-line-format mate--harness-mode-line))
+                  (should-not (eq mode-line-format mate--harness-mode-line))
+                  (should (member '(:eval (mate--mode-line-status)) mode-line-format))
+                  (should (memq 'mode-line-buffer-identification mode-line-format))
+                  (dolist (gone '(mode-line-modes mode-line-misc-info mode-line-position))
+                    (should-not (memq gone mode-line-format)))
+                  (should (string-match-p "\\`[^|]+ | canvas: intro\\.tex" (mate--mode-line-status)))
                   (if (nth 2 case)
                       (should (string-match-p (nth 2 case) (buffer-string)))
                     (should-not (string-match-p "workspace" (buffer-string)))))
