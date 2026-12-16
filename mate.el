@@ -55,6 +55,7 @@
 (require 'seq)
 (require 'subr-x)
 (require 'eshell)
+(require 'em-prompt)
 (require 'esh-mode)
 (require 'em-banner)
 (require 'dired)
@@ -1176,10 +1177,11 @@ OUTSIDE is the number of applied edits that fell outside the selection."
          (skipped (cdr result)))
     (append
      (unless (string-empty-p prose)
-       ;; A table at the very start goes on its own line, below "ai>".
-       (list (cons (concat (if (and (string-prefix-p "|" prose) (not (string-prefix-p "|" shown)))
-                               "ai>\n" "ai> ")
-                           shown)
+       ;; A blank line, then the AI's words.
+       (list (cons "" nil)
+             (cons (if (and (string-prefix-p "|" prose) (not (string-prefix-p "|" shown)))
+                       (concat (string-trim-right (mate--mark 'ai)) "\n" shown)
+                     (concat (mate--mark 'ai) shown))
                    mate--ai-reply-faces)))
      (cond
       ((and (null blocks) (string-match-p "<<<<<<<\\|>>>>>>> REPLACE" reply))
@@ -1443,9 +1445,18 @@ when you were asked, RESULT the masked result or nil."
                   form-warnings)
           (and result (list (concat "→ " (mate--elisp-cap result))))))
 
-(defun mate--rule ()
-  "Say the thin line that starts a new request in the harness."
-  (mate--say (make-string (max 20 (min 64 (1- (mate--harness-width)))) ?─) 'shadow))
+(defun mate--mark (who)
+  "Return the mark that starts a message of WHO, `you' or `ai', and a space.
+As in Claude Code: ❯ for your requests (and the prompt), ● for the AI;
+> and * when the display cannot show them (see `mate-step-symbols')."
+  (let ((u (if (eq who 'you) "❯" "●")))
+    (concat (if (pcase mate-step-symbols
+                  ('unicode t)
+                  ('ascii nil)
+                  (_ (and (not noninteractive) (char-displayable-p (string-to-char u)))))
+                u
+              (if (eq who 'you) ">" "*"))
+            " ")))
 
 (defun mate--say (text &optional face)
   "Insert TEXT above the prompt in the harness, in FACE.
@@ -1470,12 +1481,19 @@ Return the position where TEXT starts."
             ;; The indent wears the line's faces, so a reply's background
             ;; has no notch.
             ;; Indented lines (folded details) wrap under their own text.
-            (when (string-match "\\`\\(?:\\( \\{6,\\}\\)\\|ai> \\|  . \\)" s)
-              (let* ((n (if (match-beginning 1) (- (match-end 1) (match-beginning 1)) 4))
+            (when (string-match "\\`\\(?:\\( \\{6,\\}\\)\\|\\([❯●>*] \\)\\|  . \\)" s)
+              (let* ((n (cond ((match-beginning 1) (- (match-end 1) (match-beginning 1)))
+                              ((match-beginning 2) 2)
+                              (t 4)))
                      (indent (make-string n ?\s)))
                 (dolist (f (if (and (consp face) (not (keywordp (car face)))) face (list face)))
                   (when f (add-face-text-property 0 n f t indent)))
-                (put-text-property 0 (length s) 'wrap-prefix indent s)))
+                (put-text-property 0 (length s) 'wrap-prefix indent s)
+                ;; A message's later lines sit under its text too, as in
+                ;; Claude Code; only on screen, so a copy has no spaces.
+                (let ((nl (string-search "\n" s)))
+                  (when (and (match-beginning 2) nl (< (1+ nl) (length s)))
+                    (put-text-property (1+ nl) (length s) 'line-prefix indent s)))))
             (mate--font-lock-proof s)
             (insert-before-markers s)))
         ;; `insert-before-markers' also drags a window start sitting at the
@@ -2261,8 +2279,10 @@ happened to the edits is noted for the next request."
         (let ((prose (mate--tidy-prose
                       (string-trim (replace-regexp-in-string mate--elisp-re "" (mate--prose reply))))))
           (unless (string-empty-p prose)
-            (mate--say (concat "ai> " (mate--color-code-blocks
-                                       (mate--render-tables prose (mate--harness-width))))
+            (mate--say "")
+            (mate--say (concat (mate--mark 'ai)
+                               (mate--color-code-blocks
+                                (mate--render-tables prose (mate--harness-width))))
                        mate--ai-reply-faces))
           (when blocks
             (let ((result (mate--apply canvas blocks scope)))
@@ -3054,8 +3074,8 @@ The request is everything after the prompt, all lines of it."
         ;; Not START: a notice said above the prompt meanwhile moved the input.
         (delete-region (mate--input-start) (point-max))
         (mate--remember text)
-        (mate--rule)
-        (mate--say (format "you> %s" (string-replace "\n" " " text)) 'bold)
+        (mate--say "")
+        (mate--say (concat (mate--mark 'you) (string-replace "\n" " " text)) 'bold)
         (mate--log "sent: canvas %s, %s%s" (buffer-name canvas) (mate--scope-note scope)
                    (if (> (plist-get ws :chars) 0)
                        (format "; workspace %s" (mate--size-note (plist-get ws :chars)))
@@ -3092,8 +3112,8 @@ the AI gets its masked end with your next request.  Nothing is sent now."
            (out nil) (status nil) (how nil))
       (delete-region (mate--input-start) (point-max))
       (mate--remember (concat "!" command))
-      (mate--rule)
-      (mate--say (format "you> !%s" command) 'bold)
+      (mate--say "")
+      (mate--say (concat (mate--mark 'you) "!" command) 'bold)
       (mate--step 'lookup (format "in %s" where))
       (redisplay t)
       ;; As `eshell-command' does: a hidden Eshell buffer collects the
@@ -3291,9 +3311,15 @@ window is the canvas the AI edits; with more windows, choose it with
     (user-error "Split the window first (C-x 2 or C-x 3), then run M-x mate"))
   (if (buffer-live-p mate--harness)
       (switch-to-buffer mate--harness)
-    (let ((eshell-buffer-name mate-buffer-name)
-          (eshell-banner-message ""))
-      (eshell))
+    (let* ((eshell-buffer-name mate-buffer-name)
+           (eshell-banner-message "")
+           (prompt (mate--mark 'you))
+           ;; As Claude Code: the prompt is the mark alone.
+           (eshell-prompt-function (lambda () prompt))
+           (eshell-prompt-regexp (concat "^" (regexp-quote prompt))))
+      (eshell)
+      (setq-local eshell-prompt-function eshell-prompt-function)
+      (setq-local eshell-prompt-regexp eshell-prompt-regexp))
     (setq mate--harness (current-buffer))
     (let ((ws-note
            ;; Why `mate-workspace-folder' was not used, `ok', or nil.

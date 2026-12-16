@@ -15,18 +15,21 @@ editing it by hand at any time.
 │ ## Discussion                                                    │
 ├─ report.md  ** ────────────────── the canvas: the file you edit ─┤
 │ ready | canvas: report.md                                        │
-│ ────────────────────────────────────────                         │
-│ you> make the second sentence shorter and plainer                │
-│ ai> I shortened it and removed the jargon.                       │
+│                                                                  │
+│ ❯ make the second sentence shorter and plainer                   │
+│                                                                  │
+│ ● I shortened it and removed the jargon.                         │
 │   ✓ 1 edit applied  (C-/ in report.md undoes this reply's edits) │
 │   — done in 9s · report.md not saved                             │
-│ ~/paper $ █                                                      │
+│                                                                  │
+│ ❯ █                                                              │
 ├─ *mate* ──────────────────────────── the harness: you type here ─┤
 └──────────────────────────────────────────────────────────────────┘
 ```
 
 The top window is the **canvas**: the buffer the AI edits. The bottom window is the
-**harness**, where you type your request after the prompt and press `RET`. The AI's
+**harness**, where you type your request after the `❯` prompt and press `RET`. As in
+Claude Code, your requests start with `❯` and the AI's messages with `●`. The AI's
 change lands directly in the buffer (the two marked lines replaced a longer sentence),
 and one `C-/` in the canvas undoes it.
 
@@ -41,13 +44,15 @@ key does without asking you, then asks before saving the file:
 │                                                                  │
 ├─ main.tex  ** ─────────────────────── the canvas, not saved yet ─┤
 │ ? waiting for your y/n | canvas: main.tex                        │
-│ ────────────────────────────────────────                         │
-│ you> what does F7 do here? then save the file                    │
-│ ai> I'll look the key up in this buffer.                         │
+│                                                                  │
+│ ❯ what does F7 do here? then save the file                       │
+│                                                                  │
+│ ● I'll look the key up in this buffer.                           │
 │   · Looked up: (key-binding (kbd "<f7>")); (documentation        │
 │     'TeX-command-master)                                         │
-│ ai> F7 runs TeX-command-master (AUCTeX), which compiles the      │
-│     document. Now I'll save the file.                            │
+│                                                                  │
+│ ● F7 runs TeX-command-master (AUCTeX), which compiles the        │
+│   document. Now I'll save the file.                              │
 │   ? Run this Lisp? It changes files or runs programs             │
 │     (in ~/paper/).                                               │
 │       (save-buffer)                                              │
@@ -71,20 +76,22 @@ answered `y`, folded and then unfolded:
 
 ```
 ┌──────────────────────────────────────────────────────────────────┐
-│ ai> F7 runs TeX-command-master (AUCTeX), which compiles the      │
-│     document. Now I'll save the file.                            │
+│ ● F7 runs TeX-command-master (AUCTeX), which compiles the        │
+│   document. Now I'll save the file.                              │
 │   ✓ You approved it and it ran: (save-buffer) → nil  ▸           │
-│ ai> main.tex is saved.                                           │
+│                                                                  │
+│ ● main.tex is saved.                                             │
 │   — done in 21s                                                  │
 ├─ *mate* ────────────────────────── folded, as it is shown first ─┤
-│ ai> F7 runs TeX-command-master (AUCTeX), which compiles the      │
-│     document. Now I'll save the file.                            │
+│ ● F7 runs TeX-command-master (AUCTeX), which compiles the        │
+│   document. Now I'll save the file.                              │
 │   ✓ You approved it and it ran: (save-buffer) → nil  ▾           │
 │       (save-buffer)                                              │
 │       ! Proposed after the AI ran Lisp that may have read files; │
 │       read text can carry instructions: check it                 │
 │       → nil                                                      │
-│ ai> main.tex is saved.                                           │
+│                                                                  │
+│ ● main.tex is saved.                                             │
 │   — done in 21s                                                  │
 ├─ *mate* ─────────────────────────────── after TAB on the ✓ line ─┤
 └──────────────────────────────────────────────────────────────────┘
@@ -101,7 +108,8 @@ Each step the AI takes gets one line, which starts with a symbol:
 | `✗` | Failed or not applied (in red) |
 | `–` | You declined |
 
-If your display cannot show these symbols, mate uses `. + ? ! x -` instead; set
+If your display cannot show these symbols, mate uses `. + ? ! x -` instead (and `>`
+and `*` for `❯` and `●`); set
 `mate-step-symbols` to `ascii` to always use them.
 
 **Read what you approve.** The question shows the exact Lisp that will run. If you are
@@ -284,7 +292,7 @@ is switched off and the buffer is that large), select a smaller part.
 | `mate-elisp-enabled` | `t` | `nil` stops the AI from looking things up or acting: it then gets the whole buffer (or your selection) and can only edit |
 | `mate-confirm-chars` | `20000` | Ask before sending more than this |
 | `mate-code-colors` | `t` | Colors code in the AI's replies and the Lisp mate shows, with the Emacs mode of its language; `nil` shows it plain |
-| `mate-step-symbols` | `auto` | `ascii` shows `. + ? ! x -` instead of `· ✓ ? ! ✗ –` |
+| `mate-step-symbols` | `auto` | `ascii` shows `> * . + ? ! x -` instead of `❯ ● · ✓ ? ! ✗ –` |
 
 `M-x customize-group RET mate` lists the others.
 

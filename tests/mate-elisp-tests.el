@@ -502,9 +502,10 @@ from `replies' (t when empty); `said' collects harness lines."
       (should (seq-some (lambda (s) (string-match-p "\\`  \\+ 1 edit applied in main_v2.tex" s)) said))
       ;; Prose first, then the edits, then the Lisp.
       (let ((order (reverse said)))
-        (should (string-prefix-p "ai> Fixed" (car order)))
-        (should (string-prefix-p "  + 1 edit applied" (cadr order)))
-        (should (equal "  . Looked up: (list 1 2)" (nth 2 order)))))))
+        (should (equal "" (car order)))
+        (should (string-prefix-p "* Fixed" (cadr order)))
+        (should (string-prefix-p "  + 1 edit applied" (nth 2 order)))
+        (should (equal "  . Looked up: (list 1 2)" (nth 3 order)))))))
 
 (ert-deftest mate-elisp-edits-are-noted-when-the-lisp-is-not-sent ()
   (let ((round 0))
@@ -526,7 +527,7 @@ from `replies' (t when empty); `said' collects harness lines."
       (should-not sent)
       (should-not mate--busy)
       (should (seq-some (lambda (s) (string-match-p "RUN block; mate no longer runs those" s)) said))
-      (should (member "ai> Saving." said)))))
+      (should (member "* Saving." said)))))
 
 (ert-deftest mate-elisp-round-cap-ends-the-loop ()
   (let ((round 8) (mate-tool-max-rounds 8))

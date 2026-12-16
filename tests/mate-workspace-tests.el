@@ -451,6 +451,11 @@ spec:
                 (should (buffer-live-p mate--harness))
                 (should (equal mate--workspace (nth 1 case)))
                 (with-current-buffer mate--harness
+                  ;; The prompt is the mark of your requests, as in Claude Code,
+                  ;; whatever the user's own Eshell prompt is.
+                  (should (string-match-p "\n> \\'" (buffer-string)))
+                  (should (equal eshell-prompt-regexp "^> "))
+                  (should (equal (funcall eshell-prompt-function) "> "))
                   (if (nth 2 case)
                       (should (string-match-p (nth 2 case) (buffer-string)))
                     (should-not (string-match-p "workspace" (buffer-string)))))
@@ -777,7 +782,7 @@ y/n answers (t, nil or `quit'), or a function called with the prompt."
       (should (string-match-p "round 1 of at most 8" p2))
       (should-not (string-match-p "<canvas\\|<workspace\\|fix the spelling" p2)))
     ;; Far from the round cap, the round number is not shown.
-    (should (string-match-p "ai> Let me look\\.\n  \\. Looked up: (mate-read-file \"chapters/methods/data.tex\" 1 2)\n  \\. Read: chapters/methods/data.tex lines 1-2 (37 chars, disk)\n"
+    (should (string-match-p "\\* Let me look\\.\n  \\. Looked up: (mate-read-file \"chapters/methods/data.tex\" 1 2)\n  \\. Read: chapters/methods/data.tex lines 1-2 (37 chars, disk)\n"
                             (mate-ws-test--harness-text)))
     (should (null asked))
     ;; The user edits the canvas meanwhile; the scope follows.
@@ -805,7 +810,7 @@ y/n answers (t, nil or `quit'), or a function called with the prompt."
       (mate-ws-test--reply requests (concat "More please.\n" (mate-ws-test--read "chapters/tricky.tex")))
       (should (= (length requests) 3))
       (should-not mate--busy)
-      (should (string-match-p "ai> More please\\.\n  ! the AI asked to run Lisp; not done: the limit of 2 ELISP rounds"
+      (should (string-match-p "\\* More please\\.\n  ! the AI asked to run Lisp; not done: the limit of 2 ELISP rounds"
                               (mate-ws-test--harness-text)))
       ;; Near the cap, the round number is shown.
       (should (string-match-p "^  ! Lisp round 1 of 2 for this request$" (mate-ws-test--harness-text))))))
@@ -910,7 +915,7 @@ y/n answers (t, nil or `quit'), or a function called with the prompt."
     (should-not mate--busy)
     (should-not (string-match-p "HACKED" (with-current-buffer canvas (buffer-string))))
     (should (file-exists-p (expand-file-name "main.tex" root)))
-    (should (string-match-p "ai> That file only documents the formats\\.\n  — done in" (mate-ws-test--harness-text)))))
+    (should (string-match-p "\\* That file only documents the formats\\.\n  — done in" (mate-ws-test--harness-text)))))
 
 (ert-deftest mate-ws-loop-big-read-asks-and-decline-ends ()
   (mate-ws-test-with-loop "chapters/intro.tex"
@@ -1325,7 +1330,7 @@ reaches the user's real trash."
       ;; The Dired buffer was reverted and lists the new folder.
       (should (with-current-buffer dired (save-excursion (goto-char (point-min)) (search-forward "part2" nil t))))
       (let ((h (mate-ws-test--harness-text)))
-        (should (string-match-p "ai> I will move the chapter\\." h))
+        (should (string-match-p "\\* I will move the chapter\\." h))
         (should (string-match-p "  \\. Plan (1 of 2 done):\n   \\[x\\] 1\\. move chapters/method\\.tex\n   \\[ \\] 2\\. edit main\\.tex" h))
         (should (string-match-p "  \\? AI proposes 2 file operations in .* (1 mkdir, 1 move):\n   1\\. mkdir  chapters/part2/\n   2\\. move   chapters/method\\.tex -> chapters/part2/method\\.tex  \\[1 open buffer follows, unsaved edits follow\\]" h))
         (should (string-match-p "  \\+ done: 2 file operations" h))
@@ -1643,7 +1648,7 @@ reaches the user's real trash."
     (mate-ws-test--reply requests (concat "Let me look.\n" (mate-ws-test--read "chapters/methods/data.tex" 1 2)))
     (with-current-buffer mate--harness
       (let* ((s (buffer-string))
-             (beg (string-search "ai> Let me look." s))
+             (beg (string-search "* Let me look." s))
              (end (string-search "  . Looked up" s)))
         (should (and beg end))
         (cl-loop for i from beg below end

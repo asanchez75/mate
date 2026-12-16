@@ -126,9 +126,11 @@
 
 (ert-deftest mate-summary-reports-skips-and-malformed ()
   (let* ((reply (concat "Done.\n" (mate-test--block "a" "b")))
-         (ok (mate--summary reply (mate--parse reply) '(("a") . nil)))
-         (bad (mate--summary reply (mate--parse reply) '(nil . ("text not found: \"a\""))))
-         (mal (mate--summary "<<<<<<< SEARCH\nx" nil '(nil . nil)))
+         ;; The blank line before the AI's words is checked at the end.
+         (nb (lambda (lines) (seq-remove (lambda (l) (equal l '("" . nil))) lines)))
+         (ok (funcall nb (mate--summary reply (mate--parse reply) '(("a") . nil))))
+         (bad (funcall nb (mate--summary reply (mate--parse reply) '(nil . ("text not found: \"a\"")))))
+         (mal (funcall nb (mate--summary "<<<<<<< SEARCH\nx" nil '(nil . nil))))
          (none (mate--summary "Just talk." nil '(nil . nil))))
     (should (equal (car (nth 1 ok)) "  + 1 edit applied  (C-/ in the canvas undoes this reply's edits)"))
     (should (eq (cdr (nth 1 ok)) 'success))
@@ -137,9 +139,11 @@
     (should (eq (cdr (nth 1 bad)) 'error))
     (should (equal (car (nth 2 bad)) "      text not found: \"a\""))
     (should (string-match-p "incomplete edit block" (car (nth 1 mal))))
-    (should (equal (car (car none)) "ai> Just talk."))
+    ;; A blank line, then the AI's words, as in Claude Code.
+    (should (equal (car none) '("" . nil)))
+    (should (equal (car (cadr none)) "* Just talk."))
     ;; No edits, no line: the reply speaks for itself.
-    (should (= (length none) 1))))
+    (should (= (length none) 2))))
 
 (ert-deftest mate-canvas-is-the-only-other-window ()
   (let ((other (generate-new-buffer "other")))
@@ -164,7 +168,7 @@
 (ert-deftest mate-summary-hides-run-block-and-no-edits-line ()
   (let ((lines (mate--summary
                 (mate-test--run "{\"command\": \"save-buffer\"}") nil '(nil . nil))))
-    (should (equal (mapcar #'car lines) '("ai> Text.")))))
+    (should (equal (mapcar #'car lines) '("" "* Text.")))))
 
 (ert-deftest mate-prompt-names-file-and-modes ()
   (mate-test-with-buffer "hi"
@@ -412,7 +416,7 @@
 (ert-deftest mate-summary-renders-tables-only-for-display ()
   (let* ((reply (concat mate-test--table "\n" (mate-test--block "a" "b")))
          (lines (mate--summary reply (mate--parse reply) '(("a") . nil))))
-    (should (string-prefix-p "ai>\n #  │ Command" (car (car lines))))
+    (should (string-prefix-p "*\n #  │ Command" (car (cadr lines))))
     ;; The edit itself is untouched.
     (should (equal (mate--parse reply) '(("a" . "b"))))))
 
@@ -680,7 +684,7 @@
     (let ((out (mate-test--finish (current-buffer) mate-test--empty-reply)))
       (should (string-prefix-p "\\documentclass{article}\n" (buffer-string)))
       (should (string-match-p "\\\\input{hola}" (buffer-string)))
-      (should (string-match-p "ai> tl;dr" out))
+      (should (string-match-p "\\* tl;dr" out))
       (should (string-match-p "  \\+ 1 edit applied in canvas" out))
       (should-not (string-match-p "SEARCH\\|no complete block" out)))))
 
@@ -739,7 +743,8 @@
     (should (string-suffix-p "\n\nfix it" (car sent)))
     (should (equal (mate-test--input) ""))
     ;; A thin rule, then the request alone: details go to the log.
-    (should (string-match-p "^─+\nyou> fix it\n" (buffer-string)))
+    ;; A blank line, then the request after its mark.
+    (should (string-match-p "^\n> fix it\n" (buffer-string)))
     (should (string-match-p "\\$ \\'" (buffer-string)))
     (should (equal mate--history '("fix it")))))
 
@@ -751,7 +756,7 @@
     (should (= (length sent) 1))
     (should (string-suffix-p "\n\nReply OK" (car sent)))
     (should (equal (mate-test--input) ""))
-    (should (string-match-p "^you> Reply OK$" (buffer-string)))))
+    (should (string-match-p "^> Reply OK$" (buffer-string)))))
 
 (ert-deftest mate-send-multi-line-input-whole ()
   (mate-test-with-harness
@@ -761,7 +766,7 @@
     (should (string-suffix-p "\n\nline one\nline two" (car sent)))
     (should (equal (mate-test--input) ""))
     ;; The echo stays on one line; the history keeps the newlines.
-    (should (string-match-p "^you> line one line two$" (buffer-string)))
+    (should (string-match-p "^> line one line two$" (buffer-string)))
     (should (equal mate--history '("line one\nline two")))))
 
 (ert-deftest mate-send-empty-input-says-so ()
@@ -777,25 +782,25 @@
 
 (ert-deftest mate-send-after-earlier-output ()
   (mate-test-with-harness
-    (mate--say "ai> an earlier answer\nover two lines")
+    (mate--say "* an earlier answer\nover two lines")
     (insert "first")
     (mate-send)
-    (mate--say "ai> done")
+    (mate--say "* done")
     (goto-char (point-max))
     (insert "second\nmore\n")
     (mate-send)
     (should (= (length sent) 2))
     (should (string-suffix-p "\n\nsecond\nmore" (car sent)))
     (should (equal (mate-test--input) ""))
-    (should (string-match-p "you> first\nai> done\n─+\nyou> second more\n"
+    (should (string-match-p "> first\n\\* done\n\n> second more\n"
                             (buffer-string)))))
 
 (ert-deftest mate-say-goes-above-a-multi-line-draft ()
   (mate-test-with-harness
     (insert "draft one\ndraft two")
-    (mate--say "ai> late reply")
+    (mate--say "* late reply")
     (should (equal (mate-test--input) "draft one\ndraft two"))
-    (should (string-match-p "ai> late reply\n[^\n]*\\$ draft one\ndraft two\\'"
+    (should (string-match-p "\\* late reply\n[^\n]*\\$ draft one\ndraft two\\'"
                             (buffer-string)))))
 
 (ert-deftest mate-history-keys-in-a-multi-line-draft ()
@@ -1255,7 +1260,7 @@ faces are also put in `font-lock-face', which it shows instead."
           ;; Found live too: a shown form cut inside a string left a
           ;; quote open, and font-lock painted the rest as a string.
           (mate--say "   1. (mate-shell \"grep -n -E '[-...  (you declined it)" 'shadow)
-          (mate--say (concat "ai> Intro line.\n" (mate--render-tables mate-test--table 80))
+          (mate--say (concat "* Intro line.\n" (mate--render-tables mate-test--table 80))
                      mate--ai-reply-faces)
           (mate--say "-- applied 1 edit" 'success)
           (let ((noninteractive nil)) (font-lock-ensure (point-min) (point-max)))
@@ -1280,7 +1285,7 @@ faces are also put in `font-lock-face', which it shows instead."
     (let* ((reply (concat "Intro line.\n" mate-test--table
                           "\n\nA long last line " (make-string 200 ?x)))
            (s (mate-test--finish (current-buffer) reply))
-           (beg (string-search "ai> Intro" s))
+           (beg (string-search "* Intro" s))
            ;; A reply without edits now ends the output: no status line.
            (end (length s)))
       (should (and beg end))
@@ -1301,7 +1306,7 @@ faces are also put in `font-lock-face', which it shows instead."
     (insert "fix it")
     (mate-send)
     (let* ((s (buffer-string))
-           (span (mate-test--line-span "you> fix it" s)))
+           (span (mate-test--line-span "> fix it" s)))
       (cl-loop for i from (car span) below (cdr span)
                do (should-not (mate-test--has-face 'mate-ai-reply i s))))))
 
@@ -1321,6 +1326,31 @@ faces are also put in `font-lock-face', which it shows instead."
     (should (equal (mate--restyle "-- see" '(warning bold)) "  ! see"))
     (should (equal (mate--restyle "--x" 'shadow) "--x"))
     (should (equal (mate--restyle "ai> -- hi" 'shadow) "ai> -- hi"))))
+
+(ert-deftest mate-message-marks-and-fallback ()
+  ;; As in Claude Code: ❯ for you, ● for the AI; > and * when unshown.
+  (let ((mate-step-symbols 'unicode))
+    (should (equal (mate--mark 'you) "❯ "))
+    (should (equal (mate--mark 'ai) "● ")))
+  (let ((mate-step-symbols 'ascii))
+    (should (equal (mate--mark 'you) "> "))
+    (should (equal (mate--mark 'ai) "* ")))
+  ;; Wrapped lines of a message line up under its text.
+  (mate-test-with-harness
+    (mate--say "* a reply" 'shadow)
+    (mate--say "  + a step")
+    (goto-char (point-min))
+    (search-forward "a reply")
+    (should (equal (get-text-property (point) 'wrap-prefix) "  "))
+    (search-forward "a step")
+    (should (equal (get-text-property (point) 'wrap-prefix) "    "))
+    ;; A message's later lines are indented on screen only.
+    (mate--say "* first line\nsecond line" 'shadow)
+    (search-forward "first")
+    (should-not (get-text-property (point) 'line-prefix))
+    (search-forward "second")
+    (should (equal (get-text-property (point) 'line-prefix) "  "))
+    (should (string-match-p "^second line$" (buffer-substring-no-properties (point-min) (point-max))))))
 
 (ert-deftest mate-prose-blank-lines-collapse ()
   (should (equal (mate--tidy-prose "a\n\n\n  \nb\n\nc") "a\n\nb\n\nc")))
@@ -1464,7 +1494,7 @@ faces are also put in `font-lock-face', which it shows instead."
       ;; No canvas, no request text: only the result and the footer.
       (should-not (string-match-p "<canvas\\|find javac" p)))
     (let ((h (mate-test--harness-text)))
-      (should (string-match-p "ai> Plan: about 3 steps\\." h))
+      (should (string-match-p "\\* Plan: about 3 steps\\." h))
       ;; The question and the form are taken back once answered: one line.
       (should-not (string-match-p "Run this Lisp\\?" h))
       (should (string-match-p "^  \\+ You approved it and it ran: (mate-shell \"echo no-javac-here; exit 3\") → exit status 3; Output:  >$" h)))
@@ -1632,7 +1662,7 @@ faces are also put in `font-lock-face', which it shows instead."
     (should (null asked))
     (should-not mate--busy)
     (let ((h (mate-test--harness-text)))
-      (should (string-match-p (format "you> !pwd; printf 'one\\\\ntwo\\\\n'\n  \\. in %s"
+      (should (string-match-p (format "> !pwd; printf 'one\\\\ntwo\\\\n'\n  \\. in %s"
                                       (regexp-quote (abbreviate-file-name dir)))
                               h))
       ;; It ran in the canvas folder, not the harness's.
