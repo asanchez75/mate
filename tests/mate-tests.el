@@ -2050,6 +2050,42 @@ the next request asks again."
   "Return a reply with PROSE and an ELISP block running the shell CMD."
   (format "%s\n<<<ELISP\n(mate-shell %S)\nELISP>>>" (or prose "Probe.") cmd))
 
+(ert-deftest mate-loop-output-cut-inside-a-character-still-goes-back ()
+  "A shell output cut through a UTF-8 character (cut -c counts bytes)
+holds a raw byte, which `json-serialize' refuses: the result was never
+sent and the request ended without a word."
+  (mate-test-with-loop
+    (insert "list the headings")
+    (mate-send)
+    (mate-test--answer requests (mate-test--shell "printf 'Syst\\303\\250me nerveux\\n'; printf 'Syst\\303\\n'"))
+    (should (= (length requests) 2))
+    (let ((req (plist-get (car requests) :request)))
+      (should (json-serialize req))
+      (should (string-match-p "Système nerveux\nSyst\uFFFD" (mate-test--sent-text (car requests)))))))
+
+(ert-deftest mate-loop-message-that-cannot-be-sent-is-reported ()
+  (mate-test-with-loop
+    (insert "list the headings")
+    (mate-send)
+    (cl-letf (((symbol-function 'acp-send-request)
+               (lambda (&rest _) (signal 'wrong-type-argument '(utf-8-string-p "x")))))
+      (mate-test--answer requests (mate-test--shell "echo hi")))
+    (should-not mate--busy)
+    (should (string-match-p "sending the message failed: Wrong type argument: utf-8-string-p"
+                            (mate-test--harness-text)))
+    (should (mate-test--all-freed scopes))))
+
+(ert-deftest mate-sendable-replaces-what-json-refuses ()
+  (let ((s (concat "é " (string #x3FFFC3) (string #xD800) " ok")))
+    (should (equal (mate--sendable s) "é \uFFFD\uFFFD ok"))
+    (should (json-serialize (car (mate--prompt-blocks s)))))
+  ;; Bytes never decoded: read as UTF-8, a cut character replaced.
+  (should (equal (mate--sendable (encode-coding-string "Système" 'utf-8)) "Système"))
+  (should (equal (mate--sendable (substring (encode-coding-string "Syst\u00e8" 'utf-8) 0 5))
+                 "Syst\uFFFD"))
+  (let ((clean "Système nerveux"))
+    (should (eq (mate--sendable clean) clean))))
+
 (ert-deftest mate-loop-probe-adapt-answer ()
   "The motivating case: probe, see the output (non-zero exit), probe again, answer."
   (mate-test-with-loop

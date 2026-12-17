@@ -3200,9 +3200,26 @@ are sent as images."
     (setq mate--attachments (append (reverse blocks) mate--attachments))
     (mate--step 'lookup (format "attached to your next request: %s" (mate--labels-line (mapcar #'car blocks))))))
 
+(defun mate--sendable (text)
+  "Return TEXT with each character JSON cannot carry replaced by U+FFFD.
+Those are raw bytes, as left by a cut through a UTF-8 character (`cut
+-c', `head -c') or by a binary file, surrogates and characters beyond
+Unicode.  `json-serialize' signals an error on any of them, so one such
+byte in a shell output or a file would keep the whole message from
+being sent.  A unibyte TEXT (bytes never decoded) is read as UTF-8 first."
+  (when (and (not (multibyte-string-p text)) (string-match-p "[\x80-\xff]" text))
+    (setq text (decode-coding-string text 'utf-8-unix)))
+  ;; A regexp cannot find raw bytes, so each character is looked at.
+  (let ((bad (lambda (c) (or (<= #xD800 c #xDFFF) (> c #x10FFFF)))))
+    (if (seq-some bad text)
+        (apply #'string (mapcar (lambda (c) (if (funcall bad c) #xFFFD c)) text))
+      text)))
+
 (defun mate--prompt-blocks (text)
-  "Return the ACP prompt for TEXT with the waiting attachments, and clear them."
-  (let ((files (reverse mate--attachments)))
+  "Return the ACP prompt for TEXT with the waiting attachments, and clear them.
+TEXT goes through `mate--sendable'."
+  (let ((files (reverse mate--attachments))
+        (text (mate--sendable text)))
     (setq mate--attachments nil)
     (cons `((type . "text")
             (text . ,(if files
@@ -3555,21 +3572,29 @@ SCOPE and ROUND (ELISP rounds served so far) are passed on to `mate--finish'."
                 (let ((text (mate--with-rules prompt)))
                   ;; Text from now on is the reply (see `mate--prompt-text').
                   (setq mate--text "" mate--prompt-text text)
-                  (acp-send-request
-                   :client mate--client
-                   :request (acp-make-session-prompt-request
-                             :session-id mate--session
-                             :prompt (mate--prompt-blocks text))
-                   :on-failure (lambda (e)
-                                 (when scope (mate--free-scope scope))
-                                 (when (= turn mate--turn)
-                                   (setq mate--prompt-text nil)
-                                   (mate--fail "request" e)))
-                   :on-success (lambda (_)
-                                 (if (= turn mate--turn)
-                                     (progn (setq mate--prompt-text nil)
-                                            (mate--finish canvas scope round))
-                                   (mate--log "ignored a reply to an older turn"))))))))
+                  ;; An error here (the message cannot be encoded, the
+                  ;; agent is gone) would otherwise end the request
+                  ;; without a word, inside a reply's callback.
+                  (condition-case err
+                      (acp-send-request
+                       :client mate--client
+                       :request (acp-make-session-prompt-request
+                                 :session-id mate--session
+                                 :prompt (mate--prompt-blocks text))
+                       :on-failure (lambda (e)
+                                     (when scope (mate--free-scope scope))
+                                     (when (= turn mate--turn)
+                                       (setq mate--prompt-text nil)
+                                       (mate--fail "request" e)))
+                       :on-success (lambda (_)
+                                     (if (= turn mate--turn)
+                                         (progn (setq mate--prompt-text nil)
+                                                (mate--finish canvas scope round))
+                                       (mate--log "ignored a reply to an older turn"))))
+                    (error
+                     (when scope (mate--free-scope scope))
+                     (setq mate--prompt-text nil)
+                     (mate--fail "sending the message" (error-message-string err))))))))
     (if (and (eq mate--state 'ready)
              mate--client
              (process-live-p (map-elt mate--client :process)))
