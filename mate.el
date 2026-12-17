@@ -87,9 +87,8 @@ comes from this face.  Change it with \\[customize-face]."
 that `org-block' inherits from `shadow' when no theme is loaded.")
 
 (defcustom mate-agents
-  '((claude   :command ("claude-agent-acp") :env ("ANTHROPIC_API_KEY=") :rules claude :pdf t
-              :restore t)
-    (codex    :command ("codex-acp") :rules system-prompt :mode "read-only" :restore t)
+  '((claude   :command ("claude-agent-acp") :env ("ANTHROPIC_API_KEY=") :rules claude :pdf t)
+    (codex    :command ("codex-acp") :rules system-prompt :mode "read-only")
     (agy      :command ("agy" "acp") :rules antigravity)
     (opencode :command ("opencode" "acp") :rules opencode :mode "mate")
     (pi       :command ("pi-acp") :rules pi))
@@ -118,9 +117,11 @@ Each speaks the Agent Client Protocol (ACP).  PLIST keys:
            session/set_config_option, such as ((\"thinking\" . \"high\"));
  :pdf      non-nil when the agent reads a PDF sent whole; without it,
            `mate-view-file' sends a PDF's pages as images;
- :restore  non-nil when `mate-restore-session' may reload its sessions:
-           set it only once a reloaded session was seen to keep mate's
-           rules and the agent's own tools off.
+ :restore  t when `mate-restore-session' may reload its sessions, nil
+           when it may not; without the key, only the agents of
+           `mate--restore-checked' may.  Set it to t only once a
+           reloaded session was seen to keep mate's rules and the
+           agent's own tools off.
 Whatever the agent, mate refuses every request it makes of Emacs
 (files, terminals, permissions), so its own tools cannot act there.
 A new agent needs only an entry here."
@@ -391,6 +392,11 @@ keywords `:workspace' and `:open-buffers' (md5 of those blocks).")
   "The canvas of the request being served, for the session list.")
 (defvar mate--session-cwd nil
   "The cwd the current session was opened with.")
+(defvar mate--replaying nil
+  "Non-nil while a restored session replays its history (session/load).")
+(defvar mate--replay nil
+  "The replayed history of a restored session, newest first: a list of
+\(WHO . TEXT), WHO `you' or `ai'.")
 (defvar mate--restored-pending nil
   "Non-nil when the next request goes to a restored session: it opens
 with `mate--restored-notice'.")
@@ -1804,6 +1810,7 @@ A session that existed is marked lost (see `mate--session-lost')."
         mate--rules-pending nil mate--prompt-text nil
         mate--view-approved nil mate--agent-prompt-caps nil mate--yes-to-all nil
         mate--restored-pending nil mate--session-cwd nil
+        mate--replaying nil mate--replay nil
         mate--started nil mate--last-activity nil
         mate--turn (1+ mate--turn)))
 
@@ -1871,7 +1878,18 @@ only while a request is in flight (see `mate--prompt-text')."
   (setq mate--last-activity (float-time))
   (let* ((upd (map-nested-elt note '(params update)))
          (kind (map-elt upd 'sessionUpdate)))
-    (cond ((and (equal kind "agent_message_chunk") mate--prompt-text)
+    (cond (mate--replaying
+           ;; A restored session sends its history back: kept to be shown,
+           ;; its old tool calls are not news.
+           (let ((who (pcase kind
+                        ("user_message_chunk" 'you)
+                        ("agent_message_chunk" 'ai)))
+                 (text (map-nested-elt upd '(content text))))
+             (when (and who (stringp text))
+               (if (eq (car-safe (car mate--replay)) who)
+                   (setcdr (car mate--replay) (concat (cdar mate--replay) text))
+                 (push (cons who text) mate--replay)))))
+          ((and (equal kind "agent_message_chunk") mate--prompt-text)
            (setq mate--text
                  (concat mate--text (or (map-nested-elt upd '(content text)) ""))))
           ;; Claude's tools are off; another agent may still use its own
@@ -1996,13 +2014,14 @@ CWD defaults to `temporary-file-directory'."
 
 (defun mate--session-reopen-request (id cwd caps)
   "Return the request that reopens session ID, made in CWD, or nil.
-CAPS are the agent's capabilities from initialize: session/resume when
-offered (no replay of the history), else session/load.  The request
+CAPS are the agent's capabilities from initialize: session/load when
+offered, which replays the history so the harness can show it, else
+session/resume, which reopens without it.  The request
 carries what session/new would (rules, tools off), so a reopened
 session is set up as a new one is.  An empty capability object parses
 as nil, hence `assq'."
-  (let ((method (cond ((assq 'resume (map-elt caps 'sessionCapabilities)) "session/resume")
-                      ((map-elt caps 'loadSession) "session/load")))
+  (let ((method (cond ((map-elt caps 'loadSession) "session/load")
+                      ((assq 'resume (map-elt caps 'sessionCapabilities)) "session/resume")))
         (req (mate--session-new-request cwd)))
     (when method
       (setf (alist-get :method req) method)
@@ -3805,11 +3824,25 @@ error here is only logged: the list must never stop a request."
            (seq-take (cons entry (remq old entries)) mate-session-index-max)))
       (error (mate--log "session list not written: %s" (error-message-string err))))))
 
+(defconst mate--restore-checked '(claude codex)
+  "Agents whose reloaded sessions were seen to keep mate's rules and
+their own tools off.  An entry of `mate-agents' without :restore may be
+restored when its name is here; this does not depend on the entry's
+plist, which a customized `mate-agents' replaces whole.")
+
+(defun mate--restore-allowed-p (agent)
+  "Non-nil when `mate-restore-session' may reload sessions of AGENT."
+  (let ((spec (alist-get agent mate-agents)))
+    (and spec
+         (if (plist-member spec :restore)
+             (plist-get spec :restore)
+           (memq agent mate--restore-checked)))))
+
 (defun mate--restorable-p (entry)
   "Non-nil when ENTRY names an agent `mate-restore-session' may reload."
-  (let ((spec (alist-get (plist-get entry :agent) mate-agents)))
-    (and (plist-get spec :restore)
-         (executable-find (car (plist-get spec :command))))))
+  (let ((agent (plist-get entry :agent)))
+    (and (mate--restore-allowed-p agent)
+         (executable-find (car (plist-get (alist-get agent mate-agents) :command))))))
 
 (defun mate--index-choice (entry)
   "Return the line that names ENTRY in `mate-restore-session'."
@@ -3818,6 +3851,63 @@ error here is only logged: the list must never stop a request."
           (plist-get entry :agent)
           (plist-get entry :canvas)
           (plist-get entry :request)))
+
+(defconst mate--compacted-re
+  "\\`\\s-*This session is being continued from a previous conversation"
+  "Start of the summary Claude puts in a session's history when it
+compacts the conversation.")
+
+(defun mate--replay-request (text)
+  "Return what the user typed in TEXT, a replayed user message, or nil.
+mate's message wraps the request: rules, a <restored> notice, workspace,
+plan and canvas blocks, a <selection> and notes come first.  Every
+request of mate holds a canvas block, so a message without one was not
+typed in mate: the result of an ELISP round, or text the agent put in
+the history itself (a compaction summary, notes of its own commands,
+image sources).  Such a message gives nil, except the summary of a
+compaction, which gives `compacted'."
+  (let ((s (string-trim-left text)))
+    (cond
+     ((string-match-p mate--compacted-re s) 'compacted)
+     ((string-match "^</canvas>\n\n" s)
+      (setq s (substring s (match-end 0)))
+      (when (string-match "\\`<selection>\n\\(?:.\\|\n\\)*?\n</selection>\n\n" s)
+        (setq s (substring s (match-end 0))))
+      (when (string-match "\\`(Reading other files is switched off[^)]*)\n\n" s)
+        (setq s (substring s (match-end 0))))
+      (setq s (string-trim s))
+      (unless (string-empty-p s) s)))))
+
+(defun mate--show-replay (turns)
+  "Show TURNS, a restored session's history oldest first, in the harness.
+Each request as typed, each reply as mate shows one (prose; blocks
+left out).  Rounds of Lisp results show only the AI's words."
+  (let ((n 0))
+    (mate--say "-- the earlier conversation:" 'shadow)
+    (dolist (turn turns)
+      (pcase (car turn)
+        ('you
+         (let ((req (mate--replay-request (cdr turn))))
+           (cond
+            ((eq req 'compacted)
+             (mate--say "")
+             (mate--say "-- the AI compacted the conversation here: it keeps a summary of what came before"
+                        'shadow))
+            (req
+             (cl-incf n)
+             (mate--say "")
+             (mate--say (concat (mate--mark 'you) (string-replace "\n" " " req)) 'bold)))))
+        ('ai
+         (let ((prose (mate--tidy-prose (mate--prose (cdr turn)))))
+           (unless (string-empty-p prose)
+             (mate--say "")
+             (mate--say (concat (mate--mark 'ai)
+                                (mate--color-code-blocks
+                                 (mate--render-tables prose (mate--harness-width))))
+                        mate--ai-reply-faces))))))
+    (mate--say "")
+    (mate--say (format "-- end of the earlier conversation (%d request%s)" n (if (= n 1) "" "s"))
+               'shadow)))
 
 (defun mate--restore-canvas (canvas)
   "Show CANVAS, an entry's :canvas, in the canvas window; return a note.
@@ -3851,11 +3941,21 @@ read them again.  Only AIs whose entry in
   (interactive
    (progn
      (when mate--busy (user-error "Still working; C-c C-c cancels"))
-     (let* ((entries (seq-filter #'mate--restorable-p (mate--index-read)))
+     (let* ((all (mate--index-read))
+            (entries (seq-filter #'mate--restorable-p all))
             (choices (mapcar (lambda (e) (cons (mate--index-choice e) e)) entries)))
        (unless choices
-         (user-error "No session to restore yet%s"
-                     (if mate-session-index-file "" " (mate-session-index-file is nil)")))
+         (cond
+          ((null mate-session-index-file)
+           (user-error "No session list: `mate-session-index-file' is nil"))
+          ((null all)
+           (user-error "No session to restore yet: a session is listed once a request to it ends"))
+          (t
+           (user-error "%d saved session%s, none restorable here (AI: %s); see :restore in `mate-agents'"
+                       (length all) (if (cdr all) "s" "")
+                       (mapconcat #'symbol-name
+                                  (seq-uniq (mapcar (lambda (e) (plist-get e :agent)) all))
+                                  ", ")))))
        (list (cdr (assoc (completing-read "Restore session: "
                                           (lambda (str pred action)
                                             (if (eq action 'metadata)
@@ -3874,14 +3974,18 @@ read them again.  Only AIs whose entry in
   (setq mate-agent (plist-get entry :agent)
         mate--plan (plist-get entry :plan)
         mate--files-result nil mate--outcome nil mate--session-lost nil
-        mate--busy t)
+        mate--busy t mate--replaying t mate--replay nil)
   (mate--say (format "-- restoring the %s session of %s…" mate-agent
                      (format-time-string "%d %b %H:%M" (plist-get entry :started)))
              'shadow)
   (force-mode-line-update t)
   (mate--start
    (lambda ()
-     (setq mate--busy nil mate--restored-pending t)
+     (let ((turns (reverse mate--replay)))
+       (setq mate--busy nil mate--restored-pending t mate--replaying nil mate--replay nil)
+       (if turns
+           (mate--show-replay turns)
+         (mate--say "-- this AI reopened the conversation without sending it back: it is not shown" 'shadow)))
      (mate--say (format "-- restored: %s · %s · started %s · \"%s\"" mate-agent
                         (plist-get entry :canvas)
                         (format-time-string "%d %b %H:%M" (plist-get entry :started))
@@ -4230,6 +4334,11 @@ window is the canvas the AI edits; with more windows, choose it with
                    (t (setq mate--workspace (mate-workspace-normalize mate-workspace-folder))
                       'ok)))))
       (visual-line-mode 1)
+      ;; Typing or yanking while point is up in the conversation (after
+      ;; PgUp, or a click) goes to the prompt, not into old output.
+      ;; Eshell adds its hook only when the option is set at start.
+      (setq-local eshell-scroll-to-bottom-on-input 'this)
+      (add-hook 'pre-command-hook #'eshell-preinput-scroll-to-bottom t t)
       (mate-mode 1)
       ;; Eshell's history mode, when loaded after mate, comes first in
       ;; `minor-mode-map-alist' and would take <up> and M-p; this

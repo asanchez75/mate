@@ -291,6 +291,10 @@ that aren't files, such as Magit, you open yourself. It works after Emacs restar
    [ ] 2. Rewrite the introduction
 ```
 
+The earlier conversation is shown in the harness, your requests and the AI's replies
+(their blocks left out), so you can scroll back through it with PgUp and PgDn. Typing
+while you are scrolled up goes to the prompt.
+
 The AI remembers the conversation, but your files may have changed since. So the first
 request you send tells it to read the canvas again before answering or editing. Edits
 based on old text are refused anyway, because an edit only applies when its text is
@@ -298,7 +302,8 @@ found exactly once.
 
 Only Claude and Codex are listed. For both, a reopened conversation was checked to keep
 mate's rules and to refuse the AI's own tools. Another AI joins the list once that's
-checked for it: add `:restore t` to its entry in `mate-agents`.
+checked for it: add `:restore t` to its entry in `mate-agents`. Claude and Codex stay
+restorable even if you rewrite their entries; `:restore nil` turns it off.
 
 The list is in `~/.emacs.d/mate/sessions.eld`, readable by you only. It keeps the last
 50 conversations (`mate-session-index-max`). It holds no canvas text and no replies,

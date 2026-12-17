@@ -943,6 +943,28 @@ browse from anywhere."
         (when (buffer-live-p mate--harness) (kill-buffer mate--harness))
         (kill-buffer canvas)))))
 
+(ert-deftest mate-typing-above-the-prompt-goes-to-the-prompt ()
+  "After PgUp, point is up in the conversation: typing went into old output."
+  (let ((mate--harness nil) (mate--workspace nil) (mate-workspace-folder nil)
+        (mate-buffer-name " *mate-test-scroll*")
+        (canvas (generate-new-buffer "canvas")))
+    (save-window-excursion
+      (delete-other-windows)
+      (switch-to-buffer canvas)
+      (select-window (split-window-right))
+      (unwind-protect
+          (progn
+            (mate)
+            (with-current-buffer mate--harness
+              (mate--say "-- an earlier line")
+              (goto-char (point-min))
+              (let ((this-command 'self-insert-command))
+                (run-hooks 'pre-command-hook))
+              (should (= (point) (point-max)))
+              (should (>= (point) (mate--input-start)))))
+        (when (buffer-live-p mate--harness) (kill-buffer mate--harness))
+        (kill-buffer canvas)))))
+
 (ert-deftest mate-history-keys-single-line-unchanged ()
   (mate-test-with-harness
     (mate--remember "old request")
@@ -1198,25 +1220,27 @@ browse from anywhere."
                                '((sessionId . "fresh"))))))))
        ,@body)))
 
-(ert-deftest mate-session-reopen-request-prefers-resume ()
+(ert-deftest mate-session-reopen-request-prefers-load ()
   (let ((mate-agent 'claude) (mate-agent-environment t))
-    ;; An empty capability object parses as nil: `resume' is still offered.
+    ;; Load replays the history, which the harness shows.
     (let ((req (mate--session-reopen-request "s1" "/tmp/" '((loadSession . t)
                                                            (sessionCapabilities (resume) (list))))))
-      (should (equal (map-elt req :method) "session/resume"))
+      (should (equal (map-elt req :method) "session/load"))
       (should (equal (map-nested-elt req '(:params sessionId)) "s1"))
       (should (equal (map-nested-elt req '(:params cwd)) "/tmp"))
       ;; Rules and tools off, as for session/new.
       (should (equal (map-nested-elt req '(:params _meta systemPrompt append)) (mate--system-prompt)))
       (should (equal (map-nested-elt req '(:params _meta claudeCode options tools)) [])))
-    (should (equal (map-elt (mate--session-reopen-request "s1" "/tmp/" '((loadSession . t))) :method)
-                   "session/load"))
+    ;; No load: resume.  An empty capability object parses as nil: still offered.
+    (should (equal (map-elt (mate--session-reopen-request "s1" "/tmp/" '((sessionCapabilities (resume))))
+                            :method)
+                   "session/resume"))
     (should-not (mate--session-reopen-request "s1" "/tmp/" '((loadSession))))))
 
 (ert-deftest mate-start-restore-reopens-the-session ()
   (mate-test-with-session-state
     (let ((mate-agent 'codex) (ran 0))
-      (mate-test-with-recording-acp '((loadSession . t) (sessionCapabilities (resume)))
+      (mate-test-with-recording-acp '((sessionCapabilities (resume)))
         (mate--start (lambda () (cl-incf ran)) '(:id "old-id" :cwd "/tmp/old/"))
         (should (= ran 1))
         (should (equal mate--session "old-id"))
@@ -1278,6 +1302,8 @@ browse from anywhere."
                    :canvas "~/notes.org" :request "fix the intro" :plan ((t . "read") (nil . "edit")))))
       (mate-restore-session entry)
       (should-not mate--busy)
+      (should-not mate--replaying)
+      (should (string-match-p "without sending it back" (mate-test--harness-text)))
       (should (equal mate--plan '((t . "read") (nil . "edit"))))
       (let ((h (mate-test--harness-text)))
         (should (string-match-p "restored: fake · ~/notes.org · started .* · \"fix the intro\"" h))
@@ -1289,6 +1315,71 @@ browse from anywhere."
       (insert "and then")
       (mate-send)
       (should-not (string-match-p "<restored>" (mate-test--sent-text (car requests)))))))
+
+(ert-deftest mate-replay-request-keeps-what-the-user-typed ()
+  (should (equal (mate--replay-request
+                  "<plan>\n- [ ] x\n</plan>\n\n<canvas name=\"a\" file=\"/a\">\n1: text\n</canvas>\n\nfix the intro\nplease")
+                 "fix the intro\nplease"))
+  (should (equal (mate--replay-request
+                  "<restored>This conversation was restored.</restored>\n\n<canvas name=\"a\">\nx\n</canvas>\n\n<selection>\nsel\n</selection>\n\nshorten this")
+                 "shorten this"))
+  ;; Text the agent put in the history itself is not a request.
+  (should (eq (mate--replay-request
+               "This session is being continued from a previous conversation that ran out of context.\n<canvas>\n</canvas>\n\nquoted")
+              'compacted))
+  (should-not (mate--replay-request "<local-command-stdout>Compacted</local-command-stdout>"))
+  (should-not (mate--replay-request "[Image: source: /tmp/x.png]"))
+  (should-not (mate--replay-request "plain text without a canvas"))
+  ;; Rounds of Lisp results hold no request.
+  (should-not (mate--replay-request "<elisp round=\"1\">\n<result form=\"1\">t</result>\n</elisp>"))
+  (should-not (mate--replay-request "<edits>\napplied\n</edits>\n<elisp round=\"2\">x</elisp>")))
+
+(ert-deftest mate-restore-shows-the-replayed-history ()
+  (mate-test-with-session-state
+    (let ((mate-agent 'codex))
+      ;; Chunks arrive while replaying: one turn per speaker, in order.
+      (setq mate--replaying t mate--replay nil mate--busy t)
+      (dolist (n '((user_message_chunk . "<canvas name=\"a\">\nx\n</canvas>\n\nremember KIWI")
+                   (agent_message_chunk . "O") (agent_message_chunk . "K")
+                   (tool_call . nil)
+                   (user_message_chunk . "<elisp round=\"1\">r</elisp>")
+                   (agent_message_chunk . "Read it.\n<<<ELISP\n(foo)\nELISP>>>")))
+        (mate--on-notification
+         `((params . ((update . ((sessionUpdate . ,(symbol-name (car n)))
+                                 (content . ((text . ,(cdr n))))
+                                 (title . "old tool"))))))))
+      (should (equal (reverse mate--replay)
+                     '((you . "<canvas name=\"a\">\nx\n</canvas>\n\nremember KIWI")
+                       (ai . "OK")
+                       (you . "<elisp round=\"1\">r</elisp>")
+                       (ai . "Read it.\n<<<ELISP\n(foo)\nELISP>>>"))))
+      (mate--show-replay (reverse mate--replay))
+      (let ((h (htext)))
+        (should (string-match-p "the earlier conversation:" h))
+        (should (string-match-p "remember KIWI" h))
+        (should (string-match-p "OK" h))
+        (should (string-match-p "Read it\\." h))
+        (should-not (string-match-p "<canvas\\|<elisp\\|(foo)\\|old tool" h))
+        (should (string-match-p "end of the earlier conversation (1 request)" h)))
+      ;; A compaction: one line, not the summary.
+      (mate--show-replay '((you . "This session is being continued from a previous conversation. Summary: secret plans")
+                           (ai . "Continuing.")))
+      (should (string-match-p "the AI compacted the conversation here" (htext)))
+      (should-not (string-match-p "secret plans" (htext))))))
+
+(ert-deftest mate-restore-session-says-why-nothing-is-listed ()
+  (let* ((dir (make-temp-file "mate-test-index-" t))
+         (mate-session-index-file (expand-file-name "s.eld" dir))
+         (pick (lambda () (cadr (should-error (call-interactively #'mate-restore-session)
+                                              :type 'user-error)))))
+    (unwind-protect
+        (let ((mate--busy nil))
+          (should (string-match-p "No session to restore yet" (funcall pick)))
+          (mate--index-write '((:id "x" :agent agy :used 0 :started 0)))
+          (should (string-match-p "1 saved session, none restorable here (AI: agy)" (funcall pick)))
+          (let ((mate-session-index-file nil))
+            (should (string-match-p "is nil" (funcall pick)))))
+      (delete-directory dir t))))
 
 (ert-deftest mate-restore-canvas-opens-the-file-in-the-canvas-window ()
   (mate-test-with-dir
@@ -1327,11 +1418,23 @@ browse from anywhere."
 (ert-deftest mate-restore-session-lists-only-restorable-agents ()
   (let ((mate-agents '((ok :command ("sh") :restore t)
                        (no :command ("sh"))
-                       (gone :command ("mate-test-no-such-command") :restore t))))
+                       (gone :command ("mate-test-no-such-command") :restore t)
+                       ;; A customized entry that lost :restore: checked agents stay.
+                       (claude :command ("sh"))
+                       (codex :command ("sh") :restore nil))))
     (should (mate--restorable-p '(:id "1" :agent ok)))
     (should-not (mate--restorable-p '(:id "2" :agent no)))
     (should-not (mate--restorable-p '(:id "3" :agent gone)))
     (should-not (mate--restorable-p '(:id "4" :agent unknown)))
+    (should (mate--restorable-p '(:id "5" :agent claude)))
+    (should-not (mate--restorable-p '(:id "6" :agent codex)))
+    ;; The default list: Claude and Codex, nothing else.
+    (let ((mate-agents (eval (car (get 'mate-agents 'standard-value)))))
+      (should (mate--restore-allowed-p 'claude))
+      (should (mate--restore-allowed-p 'codex))
+      (should-not (mate--restore-allowed-p 'agy))
+      (should-not (mate--restore-allowed-p 'opencode))
+      (should-not (mate--restore-allowed-p 'pi)))
     (should (eq (lookup-key mate-map (kbd "C-c C-r")) #'mate-restore-session))))
 
 (ert-deftest mate-start-failure-does-not-stay-busy ()

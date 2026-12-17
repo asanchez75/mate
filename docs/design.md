@@ -297,7 +297,15 @@ session is used.
 | any other | `first-message`: the rules open the session's first request | none; only mate's refusals |
 
 **Restoring a session.** `mate-restore-session` reopens an earlier session with
-`session/resume` when the agent offers it (no replay), else `session/load`. Either
+`session/load` when the agent offers it, else `session/resume`. Load replays the history
+as `user_message_chunk` and `agent_message_chunk` notifications; while
+`mate--replaying`, they are collected (old `tool_call`s are not reported) and shown once
+the session is ready: each request as typed (`mate--replay-request` drops mate's wrapper,
+everything up to `</canvas>`), each reply's prose. A user message without a canvas block
+was not typed in mate (an `<elisp>` round, or text the agent added: Claude's compaction
+summary, notes of its own commands, image sources) and is left out; a compaction shows as
+one line.
+Resume shows nothing, and the harness says so. Either
 carries what `session/new` would (same cwd, `_meta`, `systemPrompt`, environment), so
 the rules and the tool lock are applied again; then the model, options and mode are set
 as usual. An empty capability object (`"resume": {}`) parses as nil, so the check uses
