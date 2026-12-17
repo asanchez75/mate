@@ -2494,20 +2494,37 @@ pass what follows as Emacs's own words."
             (substring text 0 mate-elisp-max-chars)
             (- (length text) mate-elisp-max-chars))))
 
+(defun mate--in-canvas-window (canvas fn)
+  "Call FN with the window showing CANVAS selected, and return its value.
+That window is the canvas window when it shows CANVAS, else any window
+showing it; with none, FN runs with the selection unchanged."
+  (let ((win (or (let ((w (ignore-errors (mate--canvas-window))))
+                   (and w (eq (window-buffer w) canvas) w))
+                 (get-buffer-window canvas))))
+    (if (window-live-p win)
+        (with-selected-window win (funcall fn))
+      (funcall fn))))
+
 (defun mate--elisp-eval (canvas form &optional trash)
   "Evaluate FORM in CANVAS; return (ok . TEXT) or (error . MESSAGE).
 Quitting is allowed while it runs, even from a process filter, so C-g
 stops a form that loops; no timeout can (`with-timeout' cannot stop a
 loop that never waits).  TRASH non-nil: deletes go to the trash, even
 a `delete-file' called without its TRASH argument; if the trash cannot
-be used, the delete fails."
+be used, the delete fails.
+The window showing CANVAS (the canvas window when it does) is selected
+while FORM runs: a form that shows a buffer in the selected window, such
+as `find-file' or `dired-find-file', then shows it in the canvas window,
+not in the harness."
   (when trash
     (advice-add 'delete-file :filter-args #'mate--trash-file-args)
     (advice-add 'delete-directory :filter-args #'mate--trash-directory-args))
   (unwind-protect
       (condition-case err
           (let ((inhibit-quit nil) (delete-by-moving-to-trash (or trash delete-by-moving-to-trash)))
-            (cons 'ok (mate--elisp-print (with-current-buffer canvas (eval form t)))))
+            (cons 'ok (mate--elisp-print (mate--in-canvas-window
+                                          canvas (lambda () (with-current-buffer canvas
+                                                              (eval form t)))))))
         (quit (cons 'error "interrupted with C-g"))
         (error (cons 'error (error-message-string err))))
     (when trash

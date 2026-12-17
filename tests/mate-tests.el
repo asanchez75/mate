@@ -2177,6 +2177,34 @@ sent and the request ended without a word."
                ,@body))
          (dolist (b (list mate--harness b1 b2)) (when (buffer-live-p b) (kill-buffer b)))))))
 
+(ert-deftest mate-elisp-shows-buffers-in-the-canvas-window ()
+  "A form that shows a buffer in the selected window (find-file) shows
+it in the canvas window, not in the harness, which stays selected."
+  (save-window-excursion
+    (let* ((mate--harness (get-buffer-create " *mate-test-ff-harness*"))
+           (mate--chosen-window nil)
+           (canvas (get-buffer-create "ff-canvas.txt"))
+           (other (get-buffer-create "ff-other.txt")))
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (switch-to-buffer mate--harness)
+            (let ((cwin (split-window-below)) (hwin (selected-window)))
+              (set-window-buffer cwin canvas)
+              (should (equal (mate--elisp-eval canvas '(switch-to-buffer "ff-other.txt"))
+                             '(ok . "#<buffer ff-other.txt>")))
+              (should (eq (window-buffer cwin) other))
+              (should (eq (window-buffer hwin) mate--harness))
+              (should (eq (selected-window) hwin))
+              ;; A lookup still runs in the canvas buffer.
+              (set-window-buffer cwin canvas)
+              (should (equal (mate--elisp-eval canvas '(buffer-name)) '(ok . "ff-canvas.txt")))
+              ;; Canvas not shown: the form runs, the windows stay as they are.
+              (set-window-buffer cwin other)
+              (should (eq (car (mate--elisp-eval canvas '(buffer-name))) 'ok))
+              (should (eq (window-buffer hwin) mate--harness))))
+        (dolist (b (list mate--harness canvas other)) (when (buffer-live-p b) (kill-buffer b)))))))
+
 (ert-deftest mate-canvas-three-windows-need-a-choice ()
   (mate-test-with-three-windows
     ;; No guess: refused, and the message says what to do.
