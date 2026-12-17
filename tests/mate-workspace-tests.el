@@ -30,6 +30,9 @@
 
 (require 'ert)
 (require 'mate)
+
+;; Tests never write the user's session list.
+(setq mate-session-index-file nil)
 (require 'mate-workspace)
 
 ;; The tests open and kill Eshell buffers; Eshell would read and rewrite

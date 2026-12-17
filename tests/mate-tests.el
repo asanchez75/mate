@@ -31,6 +31,9 @@
 (require 'ert)
 (require 'mate)
 
+;; Tests never write the user's session list.
+(setq mate-session-index-file nil)
+
 ;; The tests open and kill Eshell buffers; Eshell would read and rewrite
 ;; the user's own history files under `user-emacs-directory'.
 (setq eshell-history-file-name nil eshell-last-dir-ring-file-name nil)
@@ -1178,6 +1181,159 @@ browse from anywhere."
         (should (= 1 (mate-test--count "new session: the AI has forgotten the earlier conversation"
                                        (htext))))))))
 
+;;;; Session list and restore
+
+(defmacro mate-test-with-recording-acp (caps &rest body)
+  "Run BODY with the ACP transport stubbed; initialize answers CAPS.
+`sent' holds the requests, newest first.  Each succeeds at once."
+  (declare (indent 1))
+  `(let ((sent nil))
+     (cl-letf (((symbol-function 'acp-send-request)
+                (lambda (&rest args)
+                  (let ((req (plist-get args :request)))
+                    (push req sent)
+                    (funcall (plist-get args :on-success)
+                             (if (equal (map-elt req :method) "initialize")
+                                 `((agentCapabilities . ,,caps))
+                               '((sessionId . "fresh"))))))))
+       ,@body)))
+
+(ert-deftest mate-session-reopen-request-prefers-resume ()
+  (let ((mate-agent 'claude) (mate-agent-environment t))
+    ;; An empty capability object parses as nil: `resume' is still offered.
+    (let ((req (mate--session-reopen-request "s1" "/tmp/" '((loadSession . t)
+                                                           (sessionCapabilities (resume) (list))))))
+      (should (equal (map-elt req :method) "session/resume"))
+      (should (equal (map-nested-elt req '(:params sessionId)) "s1"))
+      (should (equal (map-nested-elt req '(:params cwd)) "/tmp"))
+      ;; Rules and tools off, as for session/new.
+      (should (equal (map-nested-elt req '(:params _meta systemPrompt append)) (mate--system-prompt)))
+      (should (equal (map-nested-elt req '(:params _meta claudeCode options tools)) [])))
+    (should (equal (map-elt (mate--session-reopen-request "s1" "/tmp/" '((loadSession . t))) :method)
+                   "session/load"))
+    (should-not (mate--session-reopen-request "s1" "/tmp/" '((loadSession))))))
+
+(ert-deftest mate-start-restore-reopens-the-session ()
+  (mate-test-with-session-state
+    (let ((mate-agent 'codex) (ran 0))
+      (mate-test-with-recording-acp '((loadSession . t) (sessionCapabilities (resume)))
+        (mate--start (lambda () (cl-incf ran)) '(:id "old-id" :cwd "/tmp/old/"))
+        (should (= ran 1))
+        (should (equal mate--session "old-id"))
+        (should (equal mate--session-cwd "/tmp/old/"))
+        (should (eq mate--state 'ready))
+        (let ((reopen (seq-find (lambda (r) (equal (map-elt r :method) "session/resume")) sent)))
+          (should reopen)
+          (should (equal (map-nested-elt reopen '(:params sessionId)) "old-id"))
+          ;; Codex gets its rules in the systemPrompt, as for session/new.
+          (should (map-nested-elt reopen '(:params systemPrompt))))
+        (should-not (seq-find (lambda (r) (equal (map-elt r :method) "session/new")) sent))))))
+
+(ert-deftest mate-start-restore-without-support-fails-clearly ()
+  (mate-test-with-session-state
+    (let ((mate-agent 'codex) (ran 0))
+      (mate-test-with-recording-acp '((loadSession))
+        (mate--start (lambda () (cl-incf ran)) '(:id "old-id" :cwd "/tmp/"))
+        (should (= ran 0))
+        (should-not mate--session)
+        (should (string-match-p "restoring the session failed: codex cannot reload a session" (htext)))))))
+
+(ert-deftest mate-session-index-notes-and-prunes ()
+  (let* ((dir (make-temp-file "mate-test-index-" t))
+         (mate-session-index-file (expand-file-name "sub/sessions.eld" dir))
+         (mate-session-index-max 2)
+         (mate-agent 'claude) (mate--session-cwd "/tmp/")
+         (mate--request-canvas nil) (mate--plan nil))
+    (unwind-protect
+        (progn
+          (let ((mate--session "a") (mate--request-line "first request of a\nsecond line"))
+            (mate--index-note))
+          (should (= (file-modes mate-session-index-file) #o600))
+          (let ((e (car (mate--index-read))))
+            (should (equal (plist-get e :id) "a"))
+            (should (equal (plist-get e :request) "first request of a"))
+            (should (equal (plist-get e :cwd) "/tmp/")))
+          ;; A later request of the same session keeps its first line, takes the plan.
+          (let ((mate--session "a") (mate--request-line "later") (mate--plan '((nil . "step"))))
+            (mate--index-note))
+          (should (= (length (mate--index-read)) 1))
+          (should (equal (plist-get (car (mate--index-read)) :request) "first request of a"))
+          (should (equal (plist-get (car (mate--index-read)) :plan) '((nil . "step"))))
+          ;; Newest first, at most `mate-session-index-max'.
+          (dolist (id '("b" "c"))
+            (let ((mate--session id) (mate--request-line (make-string 100 ?x)))
+              (mate--index-note)))
+          (should (equal (mapcar (lambda (e) (plist-get e :id)) (mate--index-read)) '("c" "b")))
+          (should (= (length (plist-get (car (mate--index-read)) :request)) 80))
+          ;; No file: nothing noted, no error.
+          (let ((mate-session-index-file nil) (mate--session "d") (mate--request-line "x"))
+            (mate--index-note)))
+      (delete-directory dir t))))
+
+(ert-deftest mate-restore-session-reopens-and-tells-the-ai-once ()
+  (mate-test-with-loop
+    (let ((mate-agents '((fake :command ("sh") :restore t)))
+          (mate-agent 'fake)
+          (entry '(:id "old" :agent fake :cwd "/tmp/" :started 0 :used 0
+                   :canvas "~/notes.org" :request "fix the intro" :plan ((t . "read") (nil . "edit")))))
+      (mate-restore-session entry)
+      (should-not mate--busy)
+      (should (equal mate--plan '((t . "read") (nil . "edit"))))
+      (let ((h (mate-test--harness-text)))
+        (should (string-match-p "restored: fake · ~/notes.org · started .* · \"fix the intro\"" h))
+        (should (string-match-p "\\[x\\] 1\\. read" h)))
+      (insert "go on")
+      (mate-send)
+      (should (string-prefix-p "<restored>This conversation was restored" (mate-test--sent-text (car requests))))
+      (mate-test--answer requests "Done.")
+      (insert "and then")
+      (mate-send)
+      (should-not (string-match-p "<restored>" (mate-test--sent-text (car requests)))))))
+
+(ert-deftest mate-restore-canvas-opens-the-file-in-the-canvas-window ()
+  (mate-test-with-dir
+    (save-window-excursion
+      (let* ((mate--harness (get-buffer-create " *mate-test-rc-harness*"))
+             (mate--chosen-window nil)
+             (other (get-buffer-create "rc-other.txt"))
+             (file (concat dir "notes.org")))
+        (with-temp-file file (insert "* notes\n"))
+        (unwind-protect
+            (progn
+              (delete-other-windows)
+              (switch-to-buffer mate--harness)
+              (let ((cwin (split-window-below)) (hwin (selected-window)))
+                (set-window-buffer cwin other)
+                (should (string-match-p "opened .*notes.org in the canvas window"
+                                        (mate--restore-canvas (abbreviate-file-name file))))
+                (should (equal (buffer-file-name (window-buffer cwin)) file))
+                (should (eq (window-buffer hwin) mate--harness))
+                ;; Already shown: nothing to say.
+                (should-not (mate--restore-canvas file))
+                ;; A folder opens in Dired.
+                (mate--restore-canvas dir)
+                (should (with-current-buffer (window-buffer cwin) (derived-mode-p 'dired-mode)))
+                ;; Gone, or not a file: the canvas stays.
+                (should (string-match-p "is gone" (mate--restore-canvas (concat dir "missing.org"))))
+                (should (string-match-p "not a file" (mate--restore-canvas "magit: test")))
+                (should (with-current-buffer (window-buffer cwin) (derived-mode-p 'dired-mode)))))
+          (dolist (b (list mate--harness other (get-file-buffer file)))
+            (when (buffer-live-p b) (kill-buffer b)))
+          (dolist (b (buffer-list))
+            (when (with-current-buffer b (and (derived-mode-p 'dired-mode)
+                                             (string-prefix-p dir (expand-file-name default-directory))))
+              (kill-buffer b))))))))
+
+(ert-deftest mate-restore-session-lists-only-restorable-agents ()
+  (let ((mate-agents '((ok :command ("sh") :restore t)
+                       (no :command ("sh"))
+                       (gone :command ("mate-test-no-such-command") :restore t))))
+    (should (mate--restorable-p '(:id "1" :agent ok)))
+    (should-not (mate--restorable-p '(:id "2" :agent no)))
+    (should-not (mate--restorable-p '(:id "3" :agent gone)))
+    (should-not (mate--restorable-p '(:id "4" :agent unknown)))
+    (should (eq (lookup-key mate-map (kbd "C-c C-r")) #'mate-restore-session))))
+
 (ert-deftest mate-start-failure-does-not-stay-busy ()
   "A missing agent command used to leave the harness \"working\" for good."
   (mate-test-with-session-state
@@ -1249,7 +1405,7 @@ was freed.  No agent is started."
                              (save-window-excursion (eshell t)))))
        (unwind-protect
            (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) canvas))
-                     ((symbol-function 'mate--start) (lambda (then) (funcall then)))
+                     ((symbol-function 'mate--start) (lambda (then &rest _) (funcall then)))
                      ((symbol-function 'acp-send-request) (lambda (&rest args) (push args requests)))
                      ((symbol-function 'acp-send-notification) #'ignore)
                      ((symbol-function 'mate--make-scope)

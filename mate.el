@@ -87,8 +87,9 @@ comes from this face.  Change it with \\[customize-face]."
 that `org-block' inherits from `shadow' when no theme is loaded.")
 
 (defcustom mate-agents
-  '((claude   :command ("claude-agent-acp") :env ("ANTHROPIC_API_KEY=") :rules claude :pdf t)
-    (codex    :command ("codex-acp") :rules system-prompt :mode "read-only")
+  '((claude   :command ("claude-agent-acp") :env ("ANTHROPIC_API_KEY=") :rules claude :pdf t
+              :restore t)
+    (codex    :command ("codex-acp") :rules system-prompt :mode "read-only" :restore t)
     (agy      :command ("agy" "acp") :rules antigravity)
     (opencode :command ("opencode" "acp") :rules opencode :mode "mate")
     (pi       :command ("pi-acp") :rules pi))
@@ -116,7 +117,10 @@ Each speaks the Agent Client Protocol (ACP).  PLIST keys:
            as an alist of (ID . VALUE) strings for the ACP
            session/set_config_option, such as ((\"thinking\" . \"high\"));
  :pdf      non-nil when the agent reads a PDF sent whole; without it,
-           `mate-view-file' sends a PDF's pages as images.
+           `mate-view-file' sends a PDF's pages as images;
+ :restore  non-nil when `mate-restore-session' may reload its sessions:
+           set it only once a reloaded session was seen to keep mate's
+           rules and the agent's own tools off.
 Whatever the agent, mate refuses every request it makes of Emacs
 (files, terminals, permissions), so its own tools cannot act there.
 A new agent needs only an entry here."
@@ -150,6 +154,18 @@ your claude.ai connectors (and any MCP server in your Claude settings)
 stay visible to the AI.  Sent as `disallowedTools' [\"mcp__*\"] when a
 session starts."
   :type 'boolean)
+
+(defcustom mate-session-index-file (locate-user-emacs-file "mate/sessions.eld")
+  "File where mate lists its sessions for `mate-restore-session', or nil.
+Each entry holds the session id, the AI, when it started and was last
+used, the canvas file, the first line of the first request (at most 80
+characters) and the plan; never canvas text or replies.  The file is
+readable by you only.  nil keeps no list."
+  :type '(choice (const :tag "No list" nil) file))
+
+(defcustom mate-session-index-max 50
+  "Most sessions kept in `mate-session-index-file'; the oldest go first."
+  :type 'natural)
 
 (defcustom mate-workspace-folder nil
   "Folder used as the workspace when the harness opens, or nil.
@@ -369,6 +385,19 @@ keywords `:workspace' and `:open-buffers' (md5 of those blocks).")
 (defvar mate--cancelled nil "Non-nil once the user cancelled the current request.")
 (defvar mate--round 0 "ELISP round of the request in flight (0: the request itself).")
 (defvar mate--read-chars 0 "Characters of ELISP results sent in the current request.")
+(defvar mate--request-line nil
+  "First line of the request being served, for the session list.")
+(defvar mate--request-canvas nil
+  "The canvas of the request being served, for the session list.")
+(defvar mate--session-cwd nil
+  "The cwd the current session was opened with.")
+(defvar mate--restored-pending nil
+  "Non-nil when the next request goes to a restored session: it opens
+with `mate--restored-notice'.")
+(defconst mate--restored-notice
+  "<restored>This conversation was restored from an earlier Emacs session. The canvas and files may have changed since: read what you need again before you answer about it or edit it.</restored>\n\n"
+  "Text that opens the first request sent to a restored session.")
+
 (defvar mate--plan nil
   "The AI's latest PLAN checklist: a list of (DONE . TEXT), or nil.")
 (defvar mate--files-result nil
@@ -1709,6 +1738,7 @@ Only the mode line shows it (`mate--status'), not the conversation."
     ;; Space before the prompt, as in Claude Code.
     (mate--gap))
   (setq mate--started nil mate--last-activity nil mate--yes-to-all nil)
+  (mate--index-note)
   (mate--stop-ticking))
 
 (defun mate--header ()
@@ -1773,6 +1803,7 @@ A session that existed is marked lost (see `mate--session-lost')."
         mate--cancelled nil mate--round 0 mate--read-chars 0
         mate--rules-pending nil mate--prompt-text nil
         mate--view-approved nil mate--agent-prompt-caps nil mate--yes-to-all nil
+        mate--restored-pending nil mate--session-cwd nil
         mate--started nil mate--last-activity nil
         mate--turn (1+ mate--turn)))
 
@@ -1945,11 +1976,12 @@ Its prompt is mate's rules and every permission is denied."
             ('pi (list (concat "PI_ACP_PI_COMMAND=" (mate--pi-wrapper))
                        (concat "MATE_PI_RULES=" (mate--system-prompt)))))))
 
-(defun mate--session-new-request ()
-  "Return the session/new request for the current agent."
+(defun mate--session-new-request (&optional cwd)
+  "Return the session/new request for the current agent, in CWD.
+CWD defaults to `temporary-file-directory'."
   (let* ((rules (mate--agent-rules))
          (req (acp-make-session-new-request
-               :cwd temporary-file-directory
+               :cwd (or cwd temporary-file-directory)
                :meta (pcase rules
                        ('claude (mate--session-meta))
                        ('antigravity
@@ -1961,6 +1993,21 @@ Its prompt is mate's rules and every permission is denied."
                                        (content . [((type . "text")
                                                     (text . ,(mate--system-prompt)))])))))))
     req))
+
+(defun mate--session-reopen-request (id cwd caps)
+  "Return the request that reopens session ID, made in CWD, or nil.
+CAPS are the agent's capabilities from initialize: session/resume when
+offered (no replay of the history), else session/load.  The request
+carries what session/new would (rules, tools off), so a reopened
+session is set up as a new one is.  An empty capability object parses
+as nil, hence `assq'."
+  (let ((method (cond ((assq 'resume (map-elt caps 'sessionCapabilities)) "session/resume")
+                      ((map-elt caps 'loadSession) "session/load")))
+        (req (mate--session-new-request cwd)))
+    (when method
+      (setf (alist-get :method req) method)
+      (setf (alist-get :params req) (cons (cons 'sessionId id) (alist-get :params req)))
+      req)))
 
 (defun mate--session-setup (session reply)
   "Return the requests that set up SESSION after session/new gave REPLY.
@@ -2017,10 +2064,12 @@ A step that fails is reported as a warning; the session is still used."
                          (mate--log "session: %s set" what)
                          (mate--run-setup client (cdr steps) then))))))))
 
-(defun mate--start (then)
+(defun mate--start (then &optional restore)
   "Start the agent and a session, then call THEN.
 An old client still around is shut down first.  When a session was lost
-before, the new one says that the AI has forgotten the conversation."
+before, the new one says that the AI has forgotten the conversation.
+RESTORE, an entry of the session list, reopens that session instead of
+making a new one."
   (when mate--client
     (mate--log "start: shutting down the old client first")
     (mate--stop-client (prog1 mate--client (setq mate--client nil))))
@@ -2047,29 +2096,40 @@ before, the new one says that the AI has forgotten the conversation."
          :on-success
          (lambda (init)
            (setq mate--agent-prompt-caps (map-nested-elt init '(agentCapabilities promptCapabilities)))
-           (acp-send-request
+           (let* ((cwd (or (plist-get restore :cwd) temporary-file-directory))
+                  (request (if restore
+                               (mate--session-reopen-request
+                                (plist-get restore :id) cwd (map-elt init 'agentCapabilities))
+                             (mate--session-new-request cwd)))
+                  (what (if request (alist-get :method request) "session/new")))
+            (if (null request)
+                (mate--fail "restoring the session"
+                            (format "%s cannot reload a session" mate-agent))
+            (acp-send-request
             :client client
-            :request (mate--session-new-request)
-            :on-failure (lambda (e) (mate--fail "session/new" e))
+            :request request
+            :on-failure (lambda (e) (mate--fail what e))
             :on-success
             (lambda (r)
-              (let ((session (map-elt r 'sessionId)))
+              (let ((session (or (plist-get restore :id) (map-elt r 'sessionId))))
                 (mate--run-setup
                  client (mate--session-setup session r)
                  (lambda ()
                    (setq mate--session session
+                         mate--session-cwd cwd
                          mate--state 'ready
-                         mate--rules-pending (eq (mate--agent-rules) 'first-message))
+                         mate--rules-pending (and (not restore)
+                                                  (eq (mate--agent-rules) 'first-message)))
                    ;; `mate--last-sent' already describes the prompt
                    ;; about to go out: `mate--reset' cleared it before
                    ;; that prompt was built (see `mate-send').
-                   (mate--log "session/new (%s): %s%s" mate-agent mate--session
+                   (mate--log "%s (%s): %s%s" what mate-agent mate--session
                               (if mate--session-lost " (after a lost session)" ""))
                    (when mate--session-lost
                      (setq mate--session-lost nil)
                      (mate--say "-- new session: the AI has forgotten the earlier conversation"
                                 'warning))
-                   (funcall then))))))))
+                   (funcall then))))))))))
       ;; Such as the agent command not being installed.
       (error (mate--fail "starting the agent" (error-message-string err))))
     ;; The process exists once the first request went out.
@@ -3467,7 +3527,11 @@ window other than the harness."
 (defun mate--with-rules (prompt)
   "Return PROMPT, opened with mate's rules when they are still pending.
 For an agent whose :rules is `first-message' (see `mate-agents'): the
-first request of each session carries them, once."
+first request of each session carries them, once.  The first request
+to a restored session opens with `mate--restored-notice'."
+  (when mate--restored-pending
+    (setq mate--restored-pending nil
+          prompt (concat mate--restored-notice prompt)))
   (if (not mate--rules-pending)
       prompt
     (setq mate--rules-pending nil)
@@ -3678,6 +3742,157 @@ Signal a `user-error' when declined; the typed request stays at the prompt."
         (mate--free-scope scope)
         (user-error "Not sent")))))
 
+;;;;; Session list and restore
+
+(defun mate--canvas-label (buffer)
+  "Return how the session list names BUFFER: its file, folder or name."
+  (if (buffer-live-p buffer)
+      (abbreviate-file-name
+       (or (buffer-file-name buffer)
+           (with-current-buffer buffer
+             (and (derived-mode-p 'dired-mode) default-directory))
+           (buffer-name buffer)))
+    "?"))
+
+(defun mate--index-read ()
+  "Return the entries of `mate-session-index-file', newest first.
+A missing or unreadable file gives nil."
+  (when (and mate-session-index-file (file-readable-p mate-session-index-file))
+    (let ((data (ignore-errors
+                  (with-temp-buffer
+                    (insert-file-contents mate-session-index-file)
+                    (read (current-buffer))))))
+      (and (listp data) (seq-filter (lambda (e) (and (listp e) (plist-get e :id))) data)))))
+
+(defun mate--index-write (entries)
+  "Write ENTRIES to `mate-session-index-file', readable by you only."
+  (let ((file mate-session-index-file))
+    (make-directory (file-name-directory file) t)
+    (with-file-modes #o600
+      (with-temp-file file
+        (set-buffer-multibyte t)
+        (setq buffer-file-coding-system 'utf-8-unix)
+        (insert ";; mate's sessions, for M-x mate-restore-session.  -*- lisp-data -*-\n")
+        (let ((print-length nil) (print-level nil) (print-escape-newlines t))
+          (prin1 entries (current-buffer)))
+        (insert "\n")))
+    (set-file-modes file #o600)))
+
+(defun mate--index-note ()
+  "Note the current session in the session list, after a request ended.
+A session seen for the first time gets its first request line and
+start time; any session gets the time, canvas and plan of now.  An
+error here is only logged: the list must never stop a request."
+  (when (and mate-session-index-file mate--session mate--request-line)
+    (condition-case err
+        (let* ((entries (mate--index-read))
+               (old (seq-find (lambda (e) (and (equal (plist-get e :id) mate--session)
+                                               (eq (plist-get e :agent) mate-agent)))
+                              entries))
+               (now (float-time))
+               (entry (list :id mate--session :agent mate-agent
+                            :cwd (or mate--session-cwd temporary-file-directory)
+                            :started (or (plist-get old :started) now)
+                            :used now
+                            :canvas (if mate--request-canvas
+                                        (mate--canvas-label mate--request-canvas)
+                                      (plist-get old :canvas))
+                            :request (or (plist-get old :request)
+                                         (truncate-string-to-width
+                                          (car (split-string mate--request-line "\n")) 80 nil nil "…"))
+                            :plan mate--plan)))
+          (mate--index-write
+           (seq-take (cons entry (remq old entries)) mate-session-index-max)))
+      (error (mate--log "session list not written: %s" (error-message-string err))))))
+
+(defun mate--restorable-p (entry)
+  "Non-nil when ENTRY names an agent `mate-restore-session' may reload."
+  (let ((spec (alist-get (plist-get entry :agent) mate-agents)))
+    (and (plist-get spec :restore)
+         (executable-find (car (plist-get spec :command))))))
+
+(defun mate--index-choice (entry)
+  "Return the line that names ENTRY in `mate-restore-session'."
+  (format "%s · %s · %s · %s"
+          (format-time-string "%d %b %H:%M" (plist-get entry :used))
+          (plist-get entry :agent)
+          (plist-get entry :canvas)
+          (plist-get entry :request)))
+
+(defun mate--restore-canvas (canvas)
+  "Show CANVAS, an entry's :canvas, in the canvas window; return a note.
+CANVAS is a file or folder name (Dired), as `mate--canvas-label' gave
+it, or a buffer name, which cannot be opened again.  The note says what
+happened; nil when the canvas window already shows it."
+  (let ((win (ignore-errors (mate--canvas-window)))
+        (path (and (stringp canvas) (string-match-p "\\`[/~]" canvas)
+                   (expand-file-name canvas))))
+    (cond
+     ((null path) (format "the canvas was %s, which is not a file: open what you need yourself" canvas))
+     ((null win) "no canvas window: open the file yourself")
+     ((not (file-exists-p path)) (format "%s is gone: the canvas is unchanged" canvas))
+     ((let ((shown (window-buffer win)))
+        (or (and (buffer-file-name shown) (file-equal-p (buffer-file-name shown) path))
+            (with-current-buffer shown
+              (and (derived-mode-p 'dired-mode) (file-equal-p default-directory path)))))
+      nil)
+     (t (set-window-buffer win (find-file-noselect path))
+        (format "opened %s in the canvas window" canvas)))))
+
+(defun mate-restore-session (entry)
+  "Reopen an earlier session of mate, picked from the session list.
+The AI is switched to the session's own, which reloads the conversation
+with mate's rules and its own tools off, as a new session would; the
+plan comes back, and the session's canvas file or folder is opened in
+the canvas window (a remote one may ask for a password).  The canvas
+and files may have changed since, so the next request tells the AI to
+read them again.  Only AIs whose entry in
+`mate-agents' has :restore are listed (see `mate-session-index-file')."
+  (interactive
+   (progn
+     (when mate--busy (user-error "Still working; C-c C-c cancels"))
+     (let* ((entries (seq-filter #'mate--restorable-p (mate--index-read)))
+            (choices (mapcar (lambda (e) (cons (mate--index-choice e) e)) entries)))
+       (unless choices
+         (user-error "No session to restore yet%s"
+                     (if mate-session-index-file "" " (mate-session-index-file is nil)")))
+       (list (cdr (assoc (completing-read "Restore session: "
+                                          (lambda (str pred action)
+                                            (if (eq action 'metadata)
+                                                '(metadata (display-sort-function . identity))
+                                              (complete-with-action action choices str pred)))
+                                          nil t)
+                         choices))))))
+  (when mate--busy (user-error "Still working; C-c C-c cancels"))
+  (unless (buffer-live-p mate--harness) (user-error "Open the harness first (M-x mate)"))
+  (unless (and entry (mate--restorable-p entry))
+    (user-error "This session cannot be restored"))
+  (when mate--client (mate--stop))
+  ;; Before the agent starts: opening a remote file may ask for a password.
+  (let ((note (mate--restore-canvas (plist-get entry :canvas))))
+    (when note (mate--say (concat "-- " note) 'shadow)))
+  (setq mate-agent (plist-get entry :agent)
+        mate--plan (plist-get entry :plan)
+        mate--files-result nil mate--outcome nil mate--session-lost nil
+        mate--busy t)
+  (mate--say (format "-- restoring the %s session of %s…" mate-agent
+                     (format-time-string "%d %b %H:%M" (plist-get entry :started)))
+             'shadow)
+  (force-mode-line-update t)
+  (mate--start
+   (lambda ()
+     (setq mate--busy nil mate--restored-pending t)
+     (mate--say (format "-- restored: %s · %s · started %s · \"%s\"" mate-agent
+                        (plist-get entry :canvas)
+                        (format-time-string "%d %b %H:%M" (plist-get entry :started))
+                        (plist-get entry :request))
+                'shadow)
+     (when mate--plan
+       (dolist (line (mate--plan-lines mate--plan)) (mate--say line 'shadow)))
+     (mate--say "-- the AI remembers the conversation; it is told to read the canvas again" 'shadow)
+     (force-mode-line-update t))
+   entry))
+
 (defun mate-new-session ()
   "Make the AI forget this conversation, including old copies of the canvas.
 The harness stays open; the next request starts a fresh session."
@@ -3769,6 +3984,7 @@ The request is everything after the prompt, all lines of it."
                    (length (plist-get scope :text)) (plist-get ws :chars))
         (mate--record-sent canvas (mate--scope-digest scope) (plist-get ws :digests))
         (setq mate--cancelled nil mate--read-chars 0)
+        (setq mate--request-line text mate--request-canvas canvas)
         (mate--dispatch canvas prompt scope)))))
 
 (defun mate--tail (text cap)
@@ -3949,6 +4165,7 @@ not served."
   "M-n" #'mate-history-next
   "C-c C-c" #'mate-cancel
   "C-c C-n" #'mate-new-session
+  "C-c C-r" #'mate-restore-session
   "C-c C-a" #'mate-switch-agent
   "C-c C-f" #'mate-attach-file
   "C-c C-v" #'mate-select-canvas)

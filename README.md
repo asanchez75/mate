@@ -264,6 +264,7 @@ In the harness:
 | `C-c C-c` | Cancel the current request (also answers `n` to a question) |
 | `!` (at a question) | Yes, and yes to the rest of this request (see "Yes to all") |
 | `C-c C-n` | New conversation: the AI forgets the previous one |
+| `C-c C-r` | Restore an earlier conversation (see "Restoring a conversation") |
 | `C-c C-a` | Switch to another AI (Codex, Antigravity, opencode, pi); it starts fresh |
 | `C-c C-f` | Attach an image or a PDF to your next request (`C-u` first: pages of a PDF) |
 | `C-c C-v` | Choose the canvas when there are more than two windows |
@@ -271,8 +272,38 @@ In the harness:
 
 In the canvas, `C-/` undoes the changes of one AI reply in one step.
 
-To stop mate, kill the harness buffer (`C-x k`). The conversation is not kept. Your
-files are only saved when you save them, or when you approve the AI saving them.
+To stop mate, kill the harness buffer (`C-x k`). The AI's side of the conversation is
+kept by the AI itself, and `C-c C-r` can bring it back. Your files are only saved when
+you save them, or when you approve the AI saving them.
+
+### Restoring a conversation
+
+`C-c C-r` (`M-x mate-restore-session`) lists your recent conversations, newest first:
+when, AI, canvas, and the first line of the first request. Pick one, and mate reopens it
+with the same AI, mate's rules, and the AI's own tools still off. The plan comes back too,
+and the conversation's canvas file or folder opens in the canvas window. A remote file
+may ask for your password, and a file that is gone leaves the canvas as it is. Buffers
+that aren't files, such as Magit, you open yourself. It works after Emacs restarts.
+
+```
+  . restored: claude · ~/notes/report_2026.md · started 16 Dec 14:02 · "fix the intro"
+   [x] 1. Read the outline
+   [ ] 2. Rewrite the introduction
+```
+
+The AI remembers the conversation, but your files may have changed since. So the first
+request you send tells it to read the canvas again before answering or editing. Edits
+based on old text are refused anyway, because an edit only applies when its text is
+found exactly once.
+
+Only Claude and Codex are listed. For both, a reopened conversation was checked to keep
+mate's rules and to refuse the AI's own tools. Another AI joins the list once that's
+checked for it: add `:restore t` to its entry in `mate-agents`.
+
+The list is in `~/.emacs.d/mate/sessions.eld`, readable by you only. It keeps the last
+50 conversations (`mate-session-index-max`). It holds no canvas text and no replies,
+only the first line of each conversation's first request (cut to 80 characters), the
+canvas file name and the plan. Set `mate-session-index-file` to `nil` to keep no list.
 
 ## What the AI can do
 

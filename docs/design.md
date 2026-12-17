@@ -296,6 +296,21 @@ session is used.
 | pi | `--append-system-prompt`, through a script named in `PI_ACP_PI_COMMAND` | the same script adds `--no-tools` |
 | any other | `first-message`: the rules open the session's first request | none; only mate's refusals |
 
+**Restoring a session.** `mate-restore-session` reopens an earlier session with
+`session/resume` when the agent offers it (no replay), else `session/load`. Either
+carries what `session/new` would (same cwd, `_meta`, `systemPrompt`, environment), so
+the rules and the tool lock are applied again; then the model, options and mode are set
+as usual. An empty capability object (`"resume": {}`) parses as nil, so the check uses
+`assq`. mate keeps its own list (`mate-session-index-file`), written when a request
+ends, because `session/list` cannot tell mate's sessions from others started in the same
+cwd, and agents title a session from its first message, which for mate is a canvas tag.
+The first request to a restored session opens with a `<restored>` notice: the canvas may
+have changed, read it again. Only agents with `:restore` are listed. Claude and Codex
+passed a live check: after a reload they remembered the conversation and mate's block
+names, and used none of their own tools. Antigravity read a file with its own tool
+without asking, in a new session as well as a reopened one, so it is not listed.
+opencode and pi could not be checked (their model backends did not answer).
+
 Codex may still read files on its own. The harness shows each `tool_call` an agent
 reports while it works (`! the AI uses its own tool: …`), and each refusal, so nothing
 happens out of sight. A mode the agent doesn't offer, or one it fails to set, is a

@@ -37,6 +37,9 @@
 (require 'ert)
 (require 'mate)
 
+;; Tests never write the user's session list.
+(setq mate-session-index-file nil)
+
 (defun mate-elisp-test--f7-command ()
   "Stands in for the user's F7 command, bound in the global map."
   (interactive))
