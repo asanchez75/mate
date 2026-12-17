@@ -1660,7 +1660,9 @@ only: another agent never runs Claude's program."
             (should (equal home mate--vibe-home))
             (should-not (equal home own))
             (should (= (file-modes home) #o700))
-            (should (equal (funcall read home "prompts/mate.md") (mate--system-prompt)))
+            (should (equal (funcall read home "prompts/mate.md")
+                           (concat (mate--system-prompt) (mate--vibe-note))))
+            (should (string-match-p "run_typescript" (mate--vibe-note)))
             (let ((agent (funcall read home "agents/mate.toml")))
               (should (string-match-p "^system_prompt_id = \"mate\"$" agent))
               (dolist (tool '("read_file" "write_file" "edit" "bash" "run_typescript"))
@@ -1678,9 +1680,20 @@ only: another agent never runs Claude's program."
             ;; Made once; the rules are written again.
             (should (equal (mate--vibe-home) home))
             (should (equal (plist-get (mate--agent-spec) :mode) "ask"))
-            (should (equal (plist-get (mate--agent-spec) :model) "mistral-large-4-0"))))
+            (should (equal (plist-get (mate--agent-spec) :model) "mistral-large-4-0"))
+            (should (equal (plist-get (mate--agent-spec) :options) '(("thinking" . "high"))))))
       (delete-directory own t)
       (when mate--vibe-home (delete-directory mate--vibe-home t)))))
+
+(ert-deftest mate-agent-setup-sets-options-after-the-model ()
+  (let ((mate-agents '((a :command ("a") :model "m1" :mode "ask"
+                          :options (("thinking" . "high")))))
+        (mate-agent 'a))
+    (let ((steps (mate--session-setup "s" '((modes (availableModes ((id . "ask"))))))))
+      (should (equal (mapcar #'car steps) '("model m1" "thinking high" "mode ask")))
+      (should (equal (map-elt (nth 1 (nth 1 steps)) :method) "session/set_config_option"))
+      (should (equal (map-nested-elt (nth 1 (nth 1 steps)) '(:params configId)) "thinking"))
+      (should (equal (map-nested-elt (nth 1 (nth 1 steps)) '(:params value)) "high")))))
 
 (ert-deftest mate-agent-setup-asks-for-mode-and-model ()
   (let ((mate-agents '((a :command ("a") :mode "read-only" :model "m1")))

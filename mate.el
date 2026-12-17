@@ -92,7 +92,8 @@ that `org-block' inherits from `shadow' when no theme is loaded.")
     (agy      :command ("agy" "acp") :rules antigravity)
     (opencode :command ("opencode" "acp") :rules opencode :mode "mate")
     (pi       :command ("pi-acp") :rules pi)
-    (vibe     :command ("vibe-acp") :rules vibe :mode "ask" :model "mistral-large-4-0"))
+    (vibe     :command ("vibe-acp") :rules vibe :mode "ask" :model "mistral-large-4-0"
+              :options (("thinking" . "high"))))
   "The AIs mate can use: an alist of (NAME . PLIST), NAME a symbol.
 Each speaks the Agent Client Protocol (ACP).  PLIST keys:
  :command  program and arguments that start it (required);
@@ -117,6 +118,9 @@ Each speaks the Agent Client Protocol (ACP).  PLIST keys:
  :mode     session mode chosen at the start, the most restricted one
            (such as \"read-only\"); nil keeps the agent's default;
  :model    model chosen at the start; nil keeps the agent's default;
+ :options  other session settings chosen at the start, after the model,
+           as an alist of (ID . VALUE) strings for the ACP
+           session/set_config_option, such as ((\"thinking\" . \"high\"));
  :pdf      non-nil when the agent reads a PDF sent whole; without it,
            `mate-view-file' sends a PDF's pages as images.
 Whatever the agent, mate refuses every request it makes of Emacs
@@ -1938,6 +1942,20 @@ Its file and shell tools cannot be taken out of the list the AI sees,
 only refused; the policy \"ask\" sends any other tool to mate, which
 refuses it.")
 
+(defun mate--vibe-note ()
+  "Return the text that follows mate's rules in Vibe's prompt.
+Vibe keeps its file and shell tools in the AI's function list even when
+they are set to never run, and runs TypeScript that calls tools; without
+this note the AI takes mate's helpers for tools of that list, calls them
+through run_typescript, and then tries every tool it has."
+  (concat
+   "\nYOUR FUNCTION LIST IS SWITCHED OFF. The functions you are offered ("
+   (string-join mate--vibe-tools ", ")
+   ", wait, and any other) are turned off in this session: every call is denied, and the user sees each attempt. Never call any of them, not even to explore or to check. "
+   "The mate-* helpers in these rules are Emacs Lisp functions, not tools: there is no tools.client group, run_typescript cannot reach them and search_tool_functions cannot find them. "
+   "You reach Emacs only through the blocks these rules describe: to read the canvas or a file, look something up or run a command, write a <<<ELISP block in your reply and end it; its result arrives in the next message. "
+   "When no block can do what is asked, say so in plain text.\n"))
+
 (defun mate--delete-tree (dir)
   "Delete DIR and all it holds, even read-only folders, quietly.
 Vibe stores its plugins in folders without write permission, which
@@ -1954,7 +1972,8 @@ Vibe stores its plugins in folders without write permission, which
 The folder is mate's own, private, made once per Emacs and deleted when
 Emacs quits; its files are written again at each start, as the rules
 depend on settings.  It holds:
- prompts/mate.md   mate's rules, the whole system prompt of the agent;
+ prompts/mate.md   mate's rules and `mate--vibe-note', the whole system
+                   prompt of the agent;
  agents/mate.toml  the agent: that prompt, every tool set to never run,
                    no skill;
  config.toml       that agent and the policy \"ask\" by default, no
@@ -1978,7 +1997,7 @@ linked, so your Vibe home (VIBE_HOME, else ~/.vibe) is only read."
                       (setq buffer-file-coding-system 'utf-8-unix)
                       (insert text))
                     (set-file-modes path #o600)))))
-    (funcall write "prompts/mate.md" (mate--system-prompt))
+    (funcall write "prompts/mate.md" (concat (mate--system-prompt) (mate--vibe-note)))
     (funcall write "agents/mate.toml"
              (concat "# Made by mate (Emacs): Vibe with mate's rules and no tools.\n"
                      "display_name = \"mate\"\n"
@@ -2046,11 +2065,12 @@ Its prompt is mate's rules and every permission is denied."
 
 (defun mate--session-setup (session reply)
   "Return the requests that set up SESSION after session/new gave REPLY.
-Each is (WHAT REQUEST), for the model and mode of `mate-agents'.  A
+Each is (WHAT REQUEST), for the model, options and mode of `mate-agents'.  A
 mode the agent does not offer gives (WHAT nil MESSAGE) instead."
   (let* ((spec (mate--agent-spec))
          (model (plist-get spec :model))
          (mode (plist-get spec :mode))
+         (options (plist-get spec :options))
          (modes (seq-map (lambda (m) (map-elt m 'id))
                          (map-nested-elt reply '(modes availableModes))))
          steps)
@@ -2060,6 +2080,11 @@ mode the agent does not offer gives (WHAT nil MESSAGE) instead."
                       (acp-make-session-set-model-request :session-id session :model-id model)
                     (acp-make-session-set-config-option-request
                      :session-id session :config-id "model" :value model)))
+            steps))
+    (pcase-dolist (`(,id . ,value) options)
+      (push (list (format "%s %s" id value)
+                  (acp-make-session-set-config-option-request
+                   :session-id session :config-id id :value value))
             steps))
     (when mode
       (push (if (member mode modes)
