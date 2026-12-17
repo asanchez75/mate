@@ -33,8 +33,8 @@
 ;; it in place, and you keep editing it by hand.  With more windows,
 ;; choose the canvas with M-x mate-select-canvas.
 ;;
-;; The AI (claude-agent-acp by default, or Codex, Antigravity, opencode,
-;; pi or Mistral Vibe: see `mate-agents'; spoken to over the Agent Client Protocol
+;; The AI (claude-agent-acp by default, or Codex, Antigravity, opencode
+;; or pi: see `mate-agents'; spoken to over the Agent Client Protocol
 ;; with acp.el) has no tools of its own.  It answers with blocks that
 ;; mate carries out:
 ;;  - edit blocks (SEARCH/REPLACE) change the canvas: each applies only
@@ -91,9 +91,7 @@ that `org-block' inherits from `shadow' when no theme is loaded.")
     (codex    :command ("codex-acp") :rules system-prompt :mode "read-only")
     (agy      :command ("agy" "acp") :rules antigravity)
     (opencode :command ("opencode" "acp") :rules opencode :mode "mate")
-    (pi       :command ("pi-acp") :rules pi)
-    (vibe     :command ("vibe-acp") :rules vibe :mode "ask" :model "mistral-large-4-0"
-              :options (("thinking" . "high"))))
+    (pi       :command ("pi-acp") :rules pi))
   "The AIs mate can use: an alist of (NAME . PLIST), NAME a symbol.
 Each speaks the Agent Client Protocol (ACP).  PLIST keys:
  :command  program and arguments that start it (required);
@@ -109,10 +107,6 @@ Each speaks the Agent Client Protocol (ACP).  PLIST keys:
                   OPENCODE_CONFIG_CONTENT (pair it with :mode \"mate\");
    pi             pi started with --no-tools and the rules appended to
                   its system prompt, through PI_ACP_PI_COMMAND;
-   vibe           a Vibe home of mate's own (VIBE_HOME) whose agent
-                  \"mate\" has the rules as its prompt and every tool
-                  set to never run; your ~/.vibe is only read, for
-                  the login (pair it with :mode \"ask\");
    first-message  the rules open the first request of each session:
                   works with any agent, but turns no tool off;
  :mode     session mode chosen at the start, the most restricted one
@@ -399,8 +393,6 @@ Reply text is collected only while it is set, so a message an agent
 sends on its own (pi greets a new session) is not taken for a reply.")
 (defvar mate--pi-wrapper nil
   "The script that starts pi for pi-acp, made on first use, or nil.")
-(defvar mate--vibe-home nil
-  "The Vibe home folder of mate (VIBE_HOME for vibe-acp), or nil.")
 
 (defcustom mate-view-enabled t
   "Non-nil: the AI may look at images and PDFs with `mate-view-file'.
@@ -1934,98 +1926,6 @@ Made once per Emacs, in a private temporary folder."
                 (lambda () (ignore-errors (delete-directory dir t))))))
   mate--pi-wrapper)
 
-(defconst mate--vibe-tools
-  '("read_file" "write_file" "edit" "bash" "run_typescript"
-    "search_tool_functions" "skill" "web_fetch" "web_search" "todo")
-  "Vibe's own tools, each set to never run in mate's Vibe agent.
-Its file and shell tools cannot be taken out of the list the AI sees,
-only refused; the policy \"ask\" sends any other tool to mate, which
-refuses it.")
-
-(defun mate--vibe-note ()
-  "Return the text that follows mate's rules in Vibe's prompt.
-Vibe keeps its file and shell tools in the AI's function list even when
-they are set to never run, and runs TypeScript that calls tools; without
-this note the AI takes mate's helpers for tools of that list, calls them
-through run_typescript, and then tries every tool it has."
-  (concat
-   "\nYOUR FUNCTION LIST IS SWITCHED OFF. The functions you are offered ("
-   (string-join mate--vibe-tools ", ")
-   ", wait, and any other) are turned off in this session: every call is denied, and the user sees each attempt. Never call any of them, not even to explore or to check. "
-   "The mate-* helpers in these rules are Emacs Lisp functions, not tools: there is no tools.client group, run_typescript cannot reach them and search_tool_functions cannot find them. "
-   "You reach Emacs only through the blocks these rules describe: to read the canvas or a file, look something up or run a command, write a <<<ELISP block in your reply and end it; its result arrives in the next message. "
-   "When no block can do what is asked, say so in plain text.\n"))
-
-(defun mate--delete-tree (dir)
-  "Delete DIR and all it holds, even read-only folders, quietly.
-Vibe stores its plugins in folders without write permission, which
-`delete-directory' alone cannot empty."
-  (ignore-errors
-    (when (file-directory-p dir)
-      (dolist (sub (cons dir (directory-files-recursively dir "" t)))
-        (when (and (file-directory-p sub) (not (file-symlink-p sub)))
-          (set-file-modes sub #o700)))
-      (delete-directory dir t))))
-
-(defun mate--vibe-home ()
-  "Return a Vibe home for vibe-acp: an agent \"mate\" with mate's rules.
-The folder is mate's own, private, made once per Emacs and deleted when
-Emacs quits; its files are written again at each start, as the rules
-depend on settings.  It holds:
- prompts/mate.md   mate's rules and `mate--vibe-note', the whole system
-                   prompt of the agent;
- agents/mate.toml  the agent: that prompt, every tool set to never run,
-                   no skill;
- config.toml       that agent and the policy \"ask\" by default, no
-                   project files (AGENTS.md), background processes,
-                   subagents or connectors.
-Vibe's login is in the system keyring, or in the .env of your Vibe home
-for an API key: auth_mechanism.json is copied from it and .env is
-linked, so your Vibe home (VIBE_HOME, else ~/.vibe) is only read."
-  (unless (and mate--vibe-home (file-directory-p mate--vibe-home))
-    (let ((dir (make-temp-file "mate-vibe-" t)))
-      (set-file-modes dir #o700)
-      (setq mate--vibe-home dir)
-      (add-hook 'kill-emacs-hook (lambda () (mate--delete-tree dir)))))
-  (let* ((dir mate--vibe-home)
-         (own (expand-file-name (or (getenv "VIBE_HOME") "~/.vibe")))
-         (write (lambda (file text)
-                  (let ((path (expand-file-name file dir)))
-                    (make-directory (file-name-directory path) t)
-                    (with-temp-file path
-                      (set-buffer-multibyte t)
-                      (setq buffer-file-coding-system 'utf-8-unix)
-                      (insert text))
-                    (set-file-modes path #o600)))))
-    (funcall write "prompts/mate.md" (concat (mate--system-prompt) (mate--vibe-note)))
-    (funcall write "agents/mate.toml"
-             (concat "# Made by mate (Emacs): Vibe with mate's rules and no tools.\n"
-                     "display_name = \"mate\"\n"
-                     "description = \"mate (Emacs): answers with blocks mate carries out\"\n"
-                     "safety = \"safe\"\n"
-                     "system_prompt_id = \"mate\"\n"
-                     "enabled_tools = [\"mate-no-tool\"]\n"
-                     "enabled_skills = [\"mate-no-skill\"]\n"
-                     (mapconcat (lambda (tool)
-                                  (format "\n[tools.%s]\npermission = \"never\"\n" tool))
-                                mate--vibe-tools "")))
-    (funcall write "config.toml"
-             (concat "# Made by mate (Emacs).\n"
-                     "default_agent = \"mate\"\n"
-                     "default_approval_policy = \"ask\"\n"
-                     "include_project_context = false\n"
-                     "include_commit_signature = false\n"
-                     "enable_background_processes = false\n"
-                     "enable_subagents = false\n"
-                     "enable_connectors = false\n"))
-    (let ((auth (expand-file-name "auth_mechanism.json" own))
-          (env (expand-file-name ".env" own)))
-      (when (file-readable-p auth)
-        (copy-file auth (expand-file-name "auth_mechanism.json" dir) t))
-      (when (file-exists-p env)
-        (make-symbolic-link env (expand-file-name ".env" dir) t)))
-    dir))
-
 (defun mate--opencode-config ()
   "Return OPENCODE_CONFIG_CONTENT for opencode: a \"mate\" agent.
 Its prompt is mate's rules and every permission is denied."
@@ -2043,8 +1943,7 @@ Its prompt is mate's rules and every permission is denied."
           (pcase (mate--agent-rules)
             ('opencode (list (concat "OPENCODE_CONFIG_CONTENT=" (mate--opencode-config))))
             ('pi (list (concat "PI_ACP_PI_COMMAND=" (mate--pi-wrapper))
-                       (concat "MATE_PI_RULES=" (mate--system-prompt))))
-            ('vibe (list (concat "VIBE_HOME=" (mate--vibe-home)))))))
+                       (concat "MATE_PI_RULES=" (mate--system-prompt)))))))
 
 (defun mate--session-new-request ()
   "Return the session/new request for the current agent."
