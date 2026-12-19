@@ -699,3 +699,19 @@ from `replies' (t when empty); `said' collects harness lines."
               (should (string-match-p "^THIRTY$" (buffer-string))))
           (mate--free-scope scope))))))
 
+
+(ert-deftest mate-elisp-approved-form-that-opens-a-file-is-noted ()
+  "Lisp you approve that shows a file in the canvas window is noted, for
+`mate-auto-continue'; a lookup never is."
+  (let* ((file (make-temp-file "mate-test-" nil ".el" ";; init\n"))
+         (mate--opened-canvas nil))
+    (unwind-protect
+        (mate-elisp-test--with-canvas "old\n"
+          (let ((old (current-buffer)))
+            (cl-letf (((symbol-function 'mate--canvas)
+                       (lambda (&rest _) (or (get-file-buffer file) old)))
+                      ((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+              (mate--elisp-answer old (list (format "(find-file-noselect %S)" file)) 1)
+              (should (eq mate--opened-canvas (get-file-buffer file))))))
+      (when (get-file-buffer file) (kill-buffer (get-file-buffer file)))
+      (delete-file file))))

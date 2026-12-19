@@ -336,7 +336,10 @@ canvas file name. Set `mate-session-index-file` to `nil` to keep no list.
 
 The AI's own edits go only to the canvas. Changes anywhere else, to another buffer or
 to files, happen only through an action you approve. To work on another file, show it
-in the canvas window.
+in the canvas window, or ask the AI to open it: once you approve its `(find-file ...)`,
+mate sends a new request on that file by itself, repeating yours, so you do not have to
+type "go" (at most `mate-auto-continue-max` in a row, 3 by default; `C-c C-c` stops
+it; `mate-auto-continue` set to nil turns it off).
 
 ## Working with projects
 

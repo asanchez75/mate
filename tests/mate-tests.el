@@ -2252,6 +2252,110 @@ the next request asks again."
   (let ((mate-elisp-enabled t) (mate-view-enabled nil))
     (should-not (string-match-p "Images and PDFs: you can see them" (mate--system-prompt)))))
 
+;;;; Auto-continue: a file the AI opens becomes the canvas of a new request
+
+(defmacro mate-test-with-file-buffer (var &rest body)
+  "Run BODY with VAR bound to a buffer visiting a temporary file."
+  (declare (indent 1))
+  `(let* ((file (make-temp-file "mate-test-" nil ".el" ";; init\n"))
+          (,var (find-file-noselect file)))
+     (unwind-protect (progn ,@body)
+       (with-current-buffer ,var (set-buffer-modified-p nil))
+       (kill-buffer ,var)
+       (delete-file file))))
+
+(ert-deftest mate-note-opened-takes-only-file-or-dired-buffers ()
+  (mate-test-with-file-buffer new
+    (mate-test-with-buffer "old"
+      (let* ((old (current-buffer)) (shown new) (mate--opened-canvas nil)
+             (help (get-buffer-create " *mate-test-help*")))
+        (unwind-protect
+            (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) shown)))
+              ;; A file now shown where OLD was: noted.
+              (mate--note-opened old)
+              (should (eq mate--opened-canvas new))
+              ;; Nothing changed: nothing noted.
+              (setq mate--opened-canvas nil)
+              (mate--note-opened new)
+              (should-not mate--opened-canvas)
+              ;; A help buffer popping up is not a canvas to carry on with.
+              (setq shown help)
+              (mate--note-opened old)
+              (should-not mate--opened-canvas)
+              ;; Dired counts.
+              (setq shown (dired-noselect temporary-file-directory))
+              (mate--note-opened old)
+              (should (eq mate--opened-canvas shown))
+              (kill-buffer shown))
+          (kill-buffer help))))))
+
+(ert-deftest mate-continue-sends-the-request-on-the-new-canvas ()
+  (mate-test-with-file-buffer new
+    (mate-test-with-harness
+      (let ((mate--request-line "add the 4 settings")
+            (mate--history '("add the 4 settings"))
+            (mate--opened-canvas new) (mate--continue-hops 0)
+            (mate--cancelled nil) (mate-auto-continue t))
+        (insert "half typed")
+        (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) new)))
+          (mate--continue canvas mate--turn))
+        (should (= 1 (length sent)))
+        (should (string-match-p "now the canvas" (car sent)))
+        (should (string-suffix-p "Carry on with the user's request on it: add the 4 settings"
+                                 (car sent)))
+        ;; The new canvas is what was sent.
+        (should (string-match-p ";; init" (car sent)))
+        ;; Your draft, the history and the request line are untouched.
+        (should (equal (mate-test--input) "half typed"))
+        (should (equal mate--history '("add the 4 settings")))
+        (should (equal mate--request-line "add the 4 settings"))
+        (should (= mate--continue-hops 1))
+        (should-not mate--opened-canvas)
+        (should (string-match-p "continuing on mate-test-.*\\.el by itself (1 of at most 3"
+                                (buffer-string)))))))
+
+(ert-deftest mate-continue-holds-back ()
+  (mate-test-with-file-buffer new
+    (mate-test-with-harness
+      (let ((mate--request-line "go on") (mate-auto-continue t) (mate--cancelled nil))
+        (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) new)))
+          ;; At the limit: said, not sent.
+          (let ((mate--opened-canvas new) (mate--continue-hops mate-auto-continue-max))
+            (mate--continue canvas mate--turn)
+            (should-not sent)
+            (should (string-match-p "not continuing by itself again" (buffer-string))))
+          ;; Cancelled with C-c C-c.
+          (let ((mate--opened-canvas new) (mate--continue-hops 0) (mate--cancelled t))
+            (mate--continue canvas mate--turn))
+          ;; Switched off.
+          (let ((mate--opened-canvas new) (mate--continue-hops 0) (mate-auto-continue nil))
+            (mate--continue canvas mate--turn))
+          ;; Another session since.
+          (let ((mate--opened-canvas new) (mate--continue-hops 0))
+            (mate--continue canvas (1- mate--turn)))
+          ;; The opened buffer is the request's own canvas.
+          (let ((mate--opened-canvas new) (mate--continue-hops 0))
+            (mate--continue new mate--turn)))
+        ;; The canvas window no longer shows it.
+        (let ((mate--opened-canvas new) (mate--continue-hops 0))
+          (mate--continue (get-buffer-create " *mate-test-other*") mate--turn)
+          (kill-buffer " *mate-test-other*"))
+        (should-not sent)))))
+
+(ert-deftest mate-typed-request-resets-continue-count ()
+  (mate-test-with-harness
+    (let ((mate--continue-hops 3) (mate--opened-canvas (current-buffer)))
+      (insert "fix it")
+      (mate-send)
+      (should (= mate--continue-hops 0))
+      (should-not mate--opened-canvas))))
+
+(ert-deftest mate-rules-teach-auto-continue ()
+  (let ((mate-auto-continue t))
+    (should (string-match-p "never ask the user to send a message to continue" (mate--elisp-rules))))
+  (let ((mate-auto-continue nil))
+    (should-not (string-match-p "never ask the user to send a message" (mate--elisp-rules)))))
+
 (provide 'mate-tests)
 ;;; mate-tests.el ends here
 
