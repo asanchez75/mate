@@ -44,6 +44,34 @@ flowchart LR
 Everything runs in your Emacs process: mate evaluates the AI's Lisp there, which is
 what gives the AI access to your live buffers, keymaps and settings.
 
+### Why mate edits buffers, not files
+
+mate is an Emacs package: `mate.el` is Lisp loaded into your Emacs, so it calls Emacs's
+own buffer functions directly, as any command does. The AI is not in Emacs. It is a
+separate process, with its own tools off, that only sends text over ACP
+(`mate--dispatch` → `acp-send-request`). mate reads that text and does the work itself:
+
+- an edit block is applied by `mate--apply`, which finds the SEARCH text in the canvas
+  buffer and replaces it there;
+- an ELISP form is run by `mate--elisp-eval` with `(eval form t)` inside
+  `with-current-buffer canvas`, as if you had typed it with `M-:`. That is why
+  `(find-file …)` or `(save-buffer)` work.
+
+Eshell plays no part in this. It gives the harness a prompt, input history and `!`
+commands; a plain buffer could replace it and the editing would be the same.
+
+So an edit changes the buffer in memory, not the file. The file on disk changes only
+when the buffer is saved, by you or by an approved `(save-buffer)`. Until then other
+programs (compilers, git, tests) do not see the change, `C-/` undoes a whole reply, and
+your own unsaved edits in the same buffer stay alongside the AI's. Coding agents such
+as Claude Code work the other way: they run outside the editor, cannot reach its
+memory, and write their edits straight to files on disk.
+
+The exception is Lisp the AI sends: `write-region`, `rename-file` or `mate-shell` change
+files directly, but each is an acting form, shown with its own y/n (§5). Keeping the
+AI to text and mate to the doing is also what lets mate check an edit before applying
+it, ask before an action, and refuse forms such as `kill-emacs`.
+
 mate works on one buffer, the canvas, of any kind: a file, Dired, Magit. There is no
 workspace layer. Anything beyond the canvas (another file, the project of the canvas
 through `project.el`) the AI reaches with Lisp, under the tiers of §5. The earlier
