@@ -18,6 +18,34 @@ default, every other form needs your y/n; in yolo mode most run at once, and onl
 deletes, programs, the network, unsaved changes, paths outside the project and code
 mate cannot follow ask (§5).
 
+### Learning and configuring Emacs
+
+The same design makes mate a tutor for Emacs and Emacs Lisp, and a help with setups
+that take many settings across several packages (Eglot and language servers,
+completion, an IDE-like configuration). The AI answers from the Emacs you run, not from
+what it remembers of Emacs in general:
+
+| The user asks | The AI finds it with |
+|---|---|
+| What a key does in this buffer | `key-binding`, `mate-canvas-keys` (the buffer's mode maps, and the global map) |
+| Which command a menu entry runs | `mate-transient-menu` |
+| What a function does, and how | `documentation`, `mate-function-source` (where it is defined and its first lines) |
+| How a setting is set now | `mate-elisp-variable` (masked; secret-looking names refused) |
+| Which modes are on | the `<canvas>` tag, which names the major and minor modes |
+
+These are lookups (§5), so they run at once in both modes. The rules tell the AI to look
+things up instead of answering from memory, to say plainly which parts it is unsure
+of, and to send the user to `C-h k` or `C-h f` to check (`mate--rules`).
+
+Configuring takes two kinds of change. A setting **tried live** (`setq`, enabling a
+mode, `eglot-ensure` in a buffer) is a form that is not a lookup: it asks in safe mode
+and runs at once in yolo mode, except a hook, a timer or mate's own settings, which ask
+in both (§5), and a program it starts, such as the language server Eglot runs, which
+asks when it starts. It changes the running Emacs only, has no undo (§6) and is gone on
+restart. The **lasting** version is an edit block on the init file, opened as the
+canvas, then saved: the same exact-match check and one-step undo as any edit (§4).
+Auto-continue (§1, Canvas) lets the AI open the init file itself when asked to.
+
 ## 1. Parts
 
 ```mermaid

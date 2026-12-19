@@ -25,9 +25,12 @@ when that file is the canvas. For example:
 - `set up Eglot for Python with pyright, and add it to my init.el`
 - `why does completion not show up in this buffer?`
 
-A setting tried live is gone when Emacs restarts: only what is written to your init
-file, and saved, stays. The AI can be wrong; check what it says with `C-h k` (a key),
-`C-h f` (a function) or `C-h v` (a variable).
+When the AI changes a setting in your running Emacs, the change lasts only until you
+quit Emacs. To keep it, ask the AI to add the setting to your init file (for example
+`~/.emacs.d/init.el`), then save that file.
+
+The AI can be wrong. To check what it tells you, use Emacs's own help: `C-h k` for a
+key, `C-h f` for a function, `C-h v` for a variable.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
