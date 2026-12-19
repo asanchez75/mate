@@ -1,8 +1,15 @@
 # mate
 
-Ask an AI to edit the Emacs buffer you are looking at. You type requests in one
-window; the AI changes the buffer in the other window, in place, and you can keep
-editing it by hand at any time.
+An Eshell where an AI writes the commands. You type requests in one window; the AI
+edits the buffer in the other window (the canvas) in place, and you can keep editing
+it by hand at any time. Its edits change the buffer, not the file: the file changes
+when the buffer is saved.
+
+Beyond editing, the AI runs Emacs Lisp in your live Emacs: it looks up keys, commands
+and settings, reads other files of the project, opens and saves files, and runs Dired,
+Magit and shell commands. Lookups run at once. In safe mode, the default, everything
+else asks you first; in yolo mode only deleting, running programs, the network and a
+few other risky actions do.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐

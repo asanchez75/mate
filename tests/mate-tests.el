@@ -2861,3 +2861,9 @@ the project ask before the form runs, with the reason shown."
 (ert-deftest mate-rules-teach-reading-other-files-with-lisp ()
   (should (string-match-p "do not open them in the canvas: read them with Lisp" (mate--elisp-rules)))
   (should (string-match-p "To edit another file" (mate--elisp-rules))))
+
+(ert-deftest mate-toggle-yolo-needs-the-harness ()
+  (let ((mate--harness nil) (mate-yolo nil))
+    (should (equal (cadr (should-error (mate-toggle-yolo) :type 'user-error))
+                   "Open the harness first (M-x mate)"))
+    (should-not mate-yolo)))

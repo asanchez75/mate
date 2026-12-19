@@ -41,7 +41,9 @@
 ;;    if its text occurs exactly once, and one reply is one undo step;
 ;;  - ELISP blocks are evaluated in your Emacs: lookups (keys, docs,
 ;;    canvas lines) run at once and their results go back to the AI;
-;;    any other form is shown first and needs your y/n.
+;;    in safe mode, the default, any other form is shown first and
+;;    needs your y/n; in yolo mode (C-c C-y) most run at once, and
+;;    deletes, programs, the network and other risky actions still ask.
 ;; A large canvas is sent as an outline and read on demand.  A harness
 ;; line starting with ! runs as your own Eshell command instead.
 ;;
@@ -2342,6 +2344,7 @@ showing it; with none, FN runs with the selection unchanged."
   "Switch between safe mode and yolo mode (see `mate-yolo').
 The new mode applies from the next form the AI sends."
   (interactive)
+  (unless (buffer-live-p mate--harness) (user-error "Open the harness first (M-x mate)"))
   (setq mate-yolo (not mate-yolo))
   (mate--say (if mate-yolo
                  "-- yolo mode: the AI's Lisp runs without asking, except deletes, overwrites, programs, network, unsaved changes, files outside the project or secret ones, and code that runs later; C-c C-y switches back"
