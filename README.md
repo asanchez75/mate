@@ -29,8 +29,7 @@ When the AI changes a setting in your running Emacs, the change lasts only until
 quit Emacs. To keep it, ask the AI to add the setting to your init file (for example
 `~/.emacs.d/init.el`), then save that file.
 
-The AI can be wrong. To check what it tells you, use Emacs's own help: `C-h k` for a
-key, `C-h f` for a function, `C-h v` for a variable.
+## The screen: canvas and harness
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
