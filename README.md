@@ -338,6 +338,37 @@ The AI's own edits go only to the canvas. Changes anywhere else, to another buff
 to files, happen only through an action you approve. To work on another file, show it
 in the canvas window.
 
+## Working with projects
+
+mate works on one buffer at a time and has no project layer of its own. For projects,
+use `project.el`, which comes with Emacs: it knows which files and buffers belong to
+each project (a Git repository, for example). Then use mate on the buffers of the
+project you are in.
+
+| Keys | What `project.el` does |
+|---|---|
+| `C-x p p` | Switch to another project |
+| `C-x p f` | Open a file of the current project |
+| `C-x p b` | Switch to a buffer of the current project |
+| `C-x p C-b` | List the buffers of the current project |
+| `C-x p D` | Open Dired at the project's root |
+| `C-x p g` | Search the project's files for a regular expression |
+| `C-x p k` | Kill all buffers of the current project |
+
+A typical session:
+
+1. `C-x p p` to go to the project, then `C-x p f` to open the file you want to work on.
+2. Split the window and start mate (`M-x mate`) in the other window: that file is the
+   canvas.
+3. To move to another file of the same project, open it with `C-x p f` or `C-x p b` in
+   the canvas window. The next request goes to it. Any buffer works as a canvas: a
+   file, the Dired view of the project's root, or a Magit status.
+
+The AI can also ask Emacs about the project with Lisp, for example
+`(project-root (project-current))` or `(project-files (project-current))`. Those
+functions are not on mate's list of lookups that run without asking, so each such
+form is shown to you first and runs only after your `y`.
+
 ## Images and PDFs
 
 The AI can look at PNG, JPEG, GIF and WebP images, and at PDFs, the way you see them:
