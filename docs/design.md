@@ -37,7 +37,7 @@ flowchart LR
 
 | Part | Role |
 |---|---|
-| **Harness** | One Eshell buffer (`*mate*`). Eshell gives a prompt, input history and, for lines starting with `!`, real shell commands (§7). Every other line is a request to the AI. mate writes replies, reports and questions above the prompt. |
+| **Harness** | One Eshell buffer (`*mate*`). Eshell gives the prompt and, for lines starting with `!`, real shell commands (§7); `RET`, the input history and the output are mate's own (see "The harness and Eshell" below). Every other line is a request to the AI. mate writes replies, reports and questions above the prompt. |
 | **Canvas** | The buffer the AI edits: the only other window of the frame, or, with more windows, the one chosen with `mate-select-canvas`; with several and no choice, mate refuses rather than guess. The canvas is whatever that window shows when a request starts; the request keeps that buffer even if the window changes meanwhile. When Lisp you approved leaves that window on another file or Dired buffer (the AI ran `find-file`), mate sends a new request on it by itself once the request ends, repeating yours (`mate-auto-continue`, at most `mate-auto-continue-max` in a row). It starts a request rather than switching mid-request, so the size check, the lazy read ranges, the unchanged markers, one-step undo and the session list all keep one canvas per request. A help or compilation buffer popping up does not count. |
 | **Agent** | A subprocess spoken to over the Agent Client Protocol (`acp.el`): `claude-agent-acp` by default, or another entry of `mate-agents` (Codex, Antigravity, opencode, pi), chosen with `mate-switch-agent` (`C-c C-a`). One **agent session** (a conversation) lasts across requests, so the AI remembers it; `C-c C-n` starts a new one. Each agent session is opened with mate's rules and the agent's own tools off, as far as that agent allows (§6, "Agents other than Claude"). mate refuses any request the agent sends back (`mate--on-request`): a permission request gets a reject option, and a file or terminal request an error. The agent honours these options; mate does not sandbox the agent process itself. |
 
@@ -71,6 +71,45 @@ The exception is Lisp the AI sends: `write-region`, `rename-file` or `mate-shell
 files directly, but each is an acting form, shown with its own y/n (§5). Keeping the
 AI to text and mate to the doing is also what lets mate check an edit before applying
 it, ask before an action, and refuse forms such as `kill-emacs`.
+
+### The harness and Eshell
+
+`M-x mate` opens the harness with `(eshell)`, named `*mate*`, with an empty banner and
+mate's mark as the prompt. The buffer is in `eshell-mode`, but mate takes over its keys:
+`mate-mode`'s keymap goes in `minor-mode-overriding-map-alist`, so it wins over Eshell's
+own (`eshell-hist-mode` binds `<up>` and `M-p`).
+
+| Key | In plain Eshell | In the harness |
+|---|---|---|
+| `RET` | `eshell-send-input`: runs the line as a command | `mate-send`: sends the line to the AI |
+| `<up>`, `M-p` | Eshell's history | `mate-previous-input`, `mate-history-previous`: mate's own history (`mate--history`) |
+| `C-c C-c` | interrupts the running process | `mate-cancel`: asks the AI to stop |
+
+What mate takes from Eshell:
+
+- the prompt and where the input starts: `mate--input-start` reads
+  `eshell-last-output-end`, the end of the prompt;
+- a read-only prompt and conversation, so you type only after the prompt;
+- typing while scrolled up goes to the prompt (`eshell-preinput-scroll-to-bottom`).
+
+What it does not take: Eshell never runs a line typed at the harness prompt; replies,
+steps and y/n questions are inserted above the prompt by `mate--say`, not printed as
+Eshell output; the history is mate's.
+
+Eshell runs commands in one place: your `!` lines (§7). `mate--user-shell-run` evaluates
+them in a hidden temporary buffer in `eshell-mode`, in the canvas's folder, so they take
+Eshell's syntax (`!ls | grep el`, `!(buffer-name)`, built-ins such as `cd`) and their
+output never interleaves with the conversation. The AI's commands do not use Eshell:
+`mate-shell` runs them with `process-file` and your shell (`shell-file-name`), also
+through TRAMP for a remote canvas.
+
+| | Typed by | Runs in | Syntax |
+|---|---|---|---|
+| `!command` | you | Eshell, in a hidden buffer | Eshell: pipes, Lisp forms, built-ins |
+| `(mate-shell "command")` | the AI, after your y/n | your shell, through `process-file` | your shell's (zsh, bash) |
+
+The editing does not depend on Eshell. It gives a prompt buffer and `!` commands for
+little code; without it, mate would need another way to run `!` lines, or none.
 
 mate works on one buffer, the canvas, of any kind: a file, Dired, Magit. There is no
 workspace layer. Anything beyond the canvas (another file, the project of the canvas
