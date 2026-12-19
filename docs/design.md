@@ -13,8 +13,10 @@ sends forms, mate evaluates them in your running Emacs and sends the results bac
 AI fetches what it needs (a key binding, a function's source, some lines of the canvas)
 instead of guessing or being sent everything up front. Lisp plays the role a shell plays
 for coding agents such as Claude Code: one general tool instead of many special ones.
-Forms calling only functions vetted as harmless run without asking; every other form
-needs your y/n.
+Forms calling only functions vetted as harmless run without asking. In safe mode, the
+default, every other form needs your y/n; in yolo mode most run at once, and only
+deletes, programs, the network, unsaved changes, paths outside the project and code
+mate cannot follow ask (§5).
 
 ## 1. Parts
 
@@ -230,9 +232,9 @@ mate decides what to do with a form by reading it before running it:
 |---|---|---|
 | **Lookup** | Calls only to functions in `mate-elisp-safe-functions`, with arguments that are literals, quoted data or such calls. No variables, macros, special forms, `funcall`, `apply` or `eval`. | Runs at once. |
 | **Shows a file** | `mate-view-file`, a lookup. | Runs at once, but only queues the image or PDF; before the round goes out, the first file of a session asks a y/n naming the files. |
-| **Refused** | Mentions `kill-emacs`, `save-buffers-kill-emacs` or `save-buffers-kill-terminal` anywhere. | Never runs; the AI gets an error. |
-| **Acting** | Mentions anywhere a function that changes files, runs programs, changes buffer text or kills a buffer (`mate--elisp-acting-functions`, `mate--elisp-buffer-changing-functions`). | Shown in full with what it may change, then a y/n. One per reply: a second acting form is not asked about; the AI gets an error and may send it in its next reply, after seeing the first one's result. |
-| **Anything else** | Any other form. | Shown, then a y/n. |
+| **Refused** | Mentions `kill-emacs`, `save-buffers-kill-emacs` or `save-buffers-kill-terminal` anywhere, or the mode (`mate-yolo`, `mate-toggle-yolo`, mate's checks). | Never runs; the AI gets an error. |
+| **Acting** | Mentions anywhere a function that changes files, runs programs, uses the network, changes buffer text or kills a buffer (`mate--elisp-acting-functions`, `mate--elisp-network-functions`, `mate--elisp-buffer-changing-functions`). | Safe mode: shown in full with what it may change, then a y/n. Yolo mode: as "anything else". One per reply in both: a second acting form is not run; the AI gets an error and may send it in its next reply, after seeing the first one's result. |
+| **Anything else** | Any other form. | Safe mode: shown, then a y/n. Yolo mode: runs at once under the checks below, unless it must ask first. |
 
 The tiers are checked in that order; since lookups contain nothing else, the order only decides that a refused form is never asked about.
 "Mentions" means the function's symbol appears anywhere in the form, however deeply
@@ -299,7 +301,69 @@ y/n, not a capability.
 
 The acting lists let mate say what a form may change and space actions out, one per
 reply. But a form can reach those functions indirectly, so a label is a courtesy.
-**The y/n on every form outside the lookup list is the real boundary.**
+**In safe mode, the y/n on every form outside the lookup list is the real boundary.**
+
+### Safe and yolo modes
+
+`mate-yolo` (nil by default; `mate-toggle-yolo`, `C-c C-y`) picks the mode. The mode
+line shows it (`claude [safe]` or `claude [YOLO]`). The mode is the AI's to read about
+but not to change: a form that mentions `mate-yolo`, `mate-toggle-yolo` or the checks'
+own names is refused (§5 tiers), in both modes.
+
+**Safe** is the boundary above: you read and approve every form that is not a lookup.
+There is no "yes to all": yolo mode replaced the old `!` answer, which approved the
+rest of a request, network calls and reads outside the project included.
+
+**Yolo** makes mate Eshell with the AI typing: forms that are not lookups run without
+a y/n, except in two kinds of cases.
+
+*Before the form runs* (`mate--yolo-reason`), by reading it, a form asks when it:
+
+- mentions a function in `mate--elisp-hidden-functions`: code that runs later
+  (`run-at-time`, `add-hook`, `advice-add`, `defun`, `fset`) or code built at run time
+  (`eval`, `funcall`, `apply`, `intern`, `read-from-string`, `load`). The checks below
+  end when the form returns and cannot see through built code, so these must be seen;
+- mentions a `mate-` symbol other than the lookups and `mate-shell` (mate's own settings
+  and internals), a hook or `-functions` variable, `getenv`, the environment or
+  `auth-source`;
+- holds a string with a word naming a path outside the canvas's project
+  (`project-current`, else the canvas folder): an absolute path, `~`, or `..` that
+  leaves it; or a secret location (`mate--secret-path-re`: `.ssh`, `.gnupg`, `.aws`,
+  `.authinfo`, `.netrc`, `.env`, private keys ...), inside the project too.
+
+The question shows the form and why it asks.
+
+*While the form runs* (`mate--guards`), `:around` advice on the low-level functions asks
+when a call is about to do something hard to undo; a no signals an error that the AI
+gets as the form's result:
+
+| Function | Asks when |
+|---|---|
+| `delete-file`, `delete-directory`, `rename-file` | always, except Emacs's backups and auto-save files |
+| `copy-file` | it overwrites an existing file |
+| `write-region` | it overwrites or appends to an existing file no buffer visits (saving a buffer does not ask) |
+| `make-process`, `call-process`, `call-process-region`, `process-file` | the program is not read-only (`mate--command-read-only-p`) |
+| `make-network-process` | always |
+| `kill-buffer`, `revert-buffer` | the buffer visits a file and has unsaved changes |
+
+Checking at the call, not by name, catches commands that delete or run programs inside
+(`dired-do-delete`, `magit-discard`, `compile`). Calls made by an allowed call are not
+checked again, so a recursive delete asks once. The advice is added only while a yolo
+form runs, and removed when it returns, whatever happens.
+
+A program is read-only when it is one of `ls`, `pwd`, `which`, `wc`, `head`, `tail`,
+`cat`, `grep`, `rg` (without `--pre`), `find` (without `-exec`, `-delete` and the like),
+or git with a read-only subcommand (`status`, `log`, `diff`, `show`, `rev-parse` ...),
+no `--output`, and only `-c` settings that run nothing. A shell's `-c` line counts only
+without `;`, `&`, `|`, `<`, `>`, `$`, a backtick, a backslash or a newline, and when its
+words are such a command. Anything else asks.
+
+**What yolo promises.** A guardrail against the AI's mistakes, not a sandbox. Lisp in
+the same Emacs as the checks can get around them, and text the AI reads can carry
+instructions to do so; the before-run list stops the simple ways (built code, timers,
+hooks, advice), not every way. The path check reads only literal strings. Secrets in
+project files not on the list are sent without a question. For content you do not
+trust, use safe mode, or run Emacs in a VM or container.
 
 ## 6. Safety
 
@@ -312,7 +376,7 @@ secrets.
 |---|---|---|
 | A lookup reveals a secret | Vetted list; no bare variables; token shapes masked in every result | Masking matches token shapes only and misses other secrets; reading a file takes an approved form. |
 | An approved form does damage | Every non-lookup form is shown and needs a y/n; acting forms say what they may change; deletes go to the trash | You must read the Lisp. Changed Emacs state (hooks, settings) has no undo. |
-| `!` approves too much | `!` (yes to all) lasts one request (`mate--yes-to-all`, cleared by `mate--end-clock`), shows in the mode line and marks each step "Approved by !". The first image or PDF of a session, and acting forms after round 1 (the "read text can carry instructions" case) still ask, and there `!` is a plain yes | Within the request, other forms run unseen until you read the steps. |
+| Yolo mode runs too much | It asks before forms it cannot follow (built code, timers, hooks, mate's settings, paths outside the project, secret locations) and at the call for deletes, overwrites, programs that are not read-only, network and unsaved changes (§5, "Safe and yolo modes"); the AI cannot switch the mode | A guardrail, not a sandbox: Lisp in the same Emacs can get around it, and read text can ask it to. Safe mode for untrusted content. |
 | Read text carries instructions | The AI is told that canvas text, file text, results and `!` output are data, not instructions. Lisp results and `!` output have their closing tags defused; canvas text is sent as is. An acting form proposed after a Lisp round (which may have read files) carries a warning | A model can still be misled; the y/n is what stops it. |
 | A form loops or hangs | `C-g` interrupts Emacs (a stuck form or command); `C-c C-c` asks the agent to stop | Emacs has no reliable timeout for code that never waits. |
 | An image or PDF holds a secret | `mate-view-file` sends files unmasked, so the first one of each session needs a y/n naming it; only image and PDF types | After that y, later files of the session are listed, not asked about. |
@@ -401,7 +465,7 @@ The two sides stay distinct: the AI asks before it acts, you act directly.
 
 mate collects the AI's reply and parses it as a whole for blocks, so its text appears
 only when the reply is complete. To show that work is going on, the harness's own mode
-line shows, right after the buffer name, the AI in use and then the state (`claude: working 23s, last output 12s ago`,
+line shows, right after the buffer name, the AI in use, the mode, and then the state (`claude [safe]: working 23s, last output 12s ago`,
 `codex: waiting for your y/n`, `claude: ready`), every other window's mode line shows ` mate: 23s` while it works, and after a
 request the status says `done in` or `cancelled after`, when, and whether the canvas is
 unsaved. The conversation itself has no end line: the timing would only repeat the bar.

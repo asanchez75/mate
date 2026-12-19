@@ -1699,12 +1699,12 @@ faces are also put in `font-lock-face', which it shows instead."
     (mate-send)
     (mate-test--answer requests (concat "Done.\n" (mate-test--block "tiny" "small")))
     ;; Only in the mode line: the conversation has no end line.
-    (should (string-match-p "\\` claude: ready · done in [0-9]+s at [0-9:]+ · a\\.txt not saved | canvas: a\\.txt"
+    (should (string-match-p "\\` claude \\[safe\\]: ready · done in [0-9]+s at [0-9:]+ · a\\.txt not saved | canvas: a\\.txt"
                             (mate--header)))
     (should-not (string-match-p "done in\\|not saved" (mate-test--harness-text)))
     ;; Saving clears it at once, without a new request.
     (with-current-buffer canvas (save-buffer))
-    (should (string-match-p "\\` claude: ready · done in [0-9]+s at [0-9:]+ | canvas" (mate--header)))
+    (should (string-match-p "\\` claude \\[safe\\]: ready · done in [0-9]+s at [0-9:]+ | canvas" (mate--header)))
     ;; One blank line before the prompt, and still one before the next request.
     (should (string-match-p "\\* Done\\.\n\\(?:.*\n\\)*\n[^\n]*\\'" (mate-test--harness-text)))
     (insert "again")
@@ -2011,7 +2011,7 @@ only: another agent never runs Claude's program."
       (cl-letf (((symbol-function 'mate--stop) (lambda () (cl-incf stopped) (setq mate--client nil))))
         ;; Claude is named too: the bar always says which AI is in use.
         (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) (current-buffer))))
-          (should (string-match-p "\\` claude: agent off | canvas" (mate--header))))
+          (should (string-match-p "\\` claude \\[safe\\]: agent off | canvas" (mate--header))))
         (setq mate--client 'fake mate--session-lost t)
         (mate-switch-agent 'codex)
         (should (eq mate-agent 'codex))
@@ -2020,7 +2020,7 @@ only: another agent never runs Claude's program."
         ;; The mode line names the AI: no message in the conversation.
         (should (equal (htext) ""))
         (cl-letf (((symbol-function 'mate--canvas) (lambda (&rest _) (current-buffer))))
-          (should (string-match-p "\\` codex: agent off | canvas" (mate--header))))
+          (should (string-match-p "\\` codex \\[safe\\]: agent off | canvas" (mate--header))))
         (should-error (mate-switch-agent 'nobody) :type 'user-error)
         (setq mate--busy t)
         (should-error (mate-switch-agent 'claude) :type 'user-error)
@@ -2127,8 +2127,7 @@ doc.pdf, notes.txt and id_rsa.png; nothing attached yet."
         (write-region mate-test--png nil (concat dir "page.png") nil 'silent))
       (insert "describe page.png")
       (mate-send)
-      ;; Even after `!' (yes to all), the first file of a session asks.
-      (setq mate--yes-to-all t)
+      ;; The first file of a session asks.
       (mate-test--answer requests "Looking.\n<<<ELISP\n(mate-view-file \"page.png\")\nELISP>>>")
       ;; Asked, then sent with the image.
       (should (string-match-p "\\`Send page.png (.*) to the AI\\? Images and PDFs are sent as they are (no masking) \\'" (car asked)))
@@ -2183,67 +2182,6 @@ in the minibuffer: `use-dialog-box' is off while they are asked."
     (should (equal seen '(nil nil)))
     ;; Elsewhere in Emacs, dialogs are untouched.
     (should (eq use-dialog-box t))))
-
-(defun mate-test--bang (_prompt)
-  "Answer a y/n question with `!', as typed in its minibuffer."
-  (cl-letf (((symbol-function 'y-or-n-p-insert-y) #'ignore))
-    (funcall (lookup-key y-or-n-p-map "!")))
-  t)
-
-(ert-deftest mate-yes-to-all-skips-the-request-s-other-questions ()
-  (let ((mate--yes-to-all nil) (asked nil) (mate--harness (generate-new-buffer " h")))
-    (unwind-protect
-        (cl-letf (((symbol-function 'y-or-n-p)
-                   (lambda (p) (push p asked) (mate-test--bang p))))
-          ;; `!' answers yes and turns yes-to-all on.
-          (should (eq (mate--ask "Run this? ") t))
-          (should (equal asked '("Run this? (! = yes to the rest of this request) ")))
-          (should mate--yes-to-all)
-          (should (string-match-p "Yes to all until this request ends"
-                                  (with-current-buffer mate--harness (buffer-string))))
-          ;; The next question is not asked.
-          (should (eq (mate--ask "And this? ") 'auto))
-          (should (= 1 (length asked)))
-          ;; An exception still asks, without the `!' hint, and `!' there
-          ;; is not bound.
-          (cl-letf (((symbol-function 'y-or-n-p)
-                     (lambda (p) (push p asked) (should-not (lookup-key y-or-n-p-map "!")) t)))
-            (should (eq (mate--ask "Move files? " t) t)))
-          (should (equal (car asked) "Move files? "))
-          ;; The end of the request turns it off.
-          (setq mate--started (float-time))
-          (mate--end-clock)
-          (should-not mate--yes-to-all))
-      (kill-buffer mate--harness))))
-
-(ert-deftest mate-yes-to-all-in-a-request ()
-  "`!' approves the rest of the request, except an action after a read;
-the next request asks again."
-  (mate-test-with-loop
-    (let ((mate--yes-to-all nil))
-      (insert "do several things")
-      (mate-send)
-      (setq yn #'mate-test--bang)
-      (mate-test--answer requests "One.\n<<<ELISP\n(format \"%s\" 1)\nELISP>>>")
-      (should (= 1 (length asked)))
-      (should (string-match-p "header" (concat "header" (mate--header))))
-      (should (string-match-p "yes to all" (mate--header)))
-      ;; Another form that is not a lookup: approved without a question.
-      (setq yn t)
-      (mate-test--answer requests "Two.\n<<<ELISP\n(format \"%s\" 2)\nELISP>>>")
-      (should (= 1 (length asked)))
-      (should (string-match-p "Approved by ! and it ran: (format \"%s\" 2)" (mate-test--harness-text)))
-      ;; An action after a read always asks.
-      (mate-test--answer requests "Copy.\n<<<ELISP\n(copy-file \"a.txt\" \"c.txt\")\nELISP>>>")
-      (should (= 2 (length asked)))
-      (should-not (string-match-p "rest of this request" (car asked)))
-      (mate-test--answer requests "Done.")
-      (should-not mate--yes-to-all)
-      ;; The next request asks again.
-      (insert "again")
-      (mate-send)
-      (mate-test--answer requests "Three.\n<<<ELISP\n(format \"%s\" 3)\nELISP>>>")
-      (should (= 3 (length asked))))))
 
 (ert-deftest mate-view-rules-teach-mate-view-file ()
   (let ((mate-elisp-enabled t) (mate-view-enabled t))
@@ -2411,7 +2349,7 @@ sent and the request ended without a word."
     (should (string-match-p "changes files or runs programs, in a.txt\\? (mate-shell" (car asked)))
     (should (= (length requests) 2))
     (should mate--busy)
-    (should (string-match-p "\\` claude: \\.\\.\\. working [0-9]+s (Lisp round 1) | canvas: " (mate--header)))
+    (should (string-match-p "\\` claude \\[safe\\]: \\.\\.\\. working [0-9]+s (Lisp round 1) | canvas: " (mate--header)))
     (let ((p (mate-test--sent-text (car requests))))
       (should (string-match-p "\\`<elisp round=\"1\">\n<result form=\"1\">exit status 3; Output:\nno-javac-here</result>" p))
       ;; No canvas, no request text: only the result and the footer.
@@ -2721,11 +2659,11 @@ it in the canvas window, not in the harness, which stays selected."
     (should mate--busy)
     (should (timerp mate--tick-timer))
     ;; First in the header, so a narrow window still shows it.
-    (should (string-match-p "\\` claude: \\.\\.\\. working [0-9]s | canvas: a.txt" (mate--header)))
+    (should (string-match-p "\\` claude \\[safe\\]: \\.\\.\\. working [0-9]s | canvas: a.txt" (mate--header)))
     (should (string-match-p "\\` mate: [0-9]s\\'" (mate--mode-line)))
     ;; Time comes from the state, not the timer.
     (setq mate--started (- (float-time) 83) mate--last-activity (- (float-time) 20))
-    (should (string-match-p "\\` claude: \\.\\.\\. working 1m2[34]s, last output 2[01]s ago |" (mate--header)))
+    (should (string-match-p "\\` claude \\[safe\\]: \\.\\.\\. working 1m2[34]s, last output 2[01]s ago |" (mate--header)))
     (setq mate--last-activity (- (float-time) 75))
     (should (string-match-p "no output for 1m1[56]s; C-c C-c cancels |" (mate--header)))
     ;; Any notification from the agent is a sign of life.
@@ -2733,19 +2671,19 @@ it in the canvas window, not in the harness, which stays selected."
     (should-not (string-match-p "output" (mate--header)))
     ;; Waiting for you is not waiting for the AI.
     (let ((mate--asking t))
-      (should (string-match-p "\\` claude: \\? waiting for your y/n |" (mate--header)))
+      (should (string-match-p "\\` claude \\[safe\\]: \\? waiting for your y/n |" (mate--header)))
       (should (equal (mate--mode-line) " mate: y/n?")))
     (mate-test--answer requests "Done.")
     (should-not mate--busy)
     (should-not (string-match-p "done in" (mate-test--harness-text)))
     ;; The bar says it too, with the time of day, until the next request.
-    (should (string-match-p "\\` claude: ready · done in 1m2[34]s at [0-9][0-9]:[0-9][0-9] | canvas: a.txt" (mate--header)))
+    (should (string-match-p "\\` claude \\[safe\\]: ready · done in 1m2[34]s at [0-9][0-9]:[0-9][0-9] | canvas: a.txt" (mate--header)))
     ;; A new session forgets it: it belonged to the old conversation.
     (mate-new-session)
     (should-not mate--last-done)
     (setq mate--state 'ready)
-    (should (string-match-p "\\` claude: ready | canvas" (mate--header)))
-    (should (string-match-p "\\` claude: ready |" (mate--header)))
+    (should (string-match-p "\\` claude \\[safe\\]: ready | canvas" (mate--header)))
+    (should (string-match-p "\\` claude \\[safe\\]: ready |" (mate--header)))
     (should (equal (mate--mode-line) ""))
     (should-not mate--tick-timer)
     (should-not (seq-find (lambda (tm) (eq (timer--function tm) #'mate--tick)) timer-list))))
@@ -2763,7 +2701,7 @@ it in the canvas window, not in the harness, which stays selected."
     (mate-cancel)
     (mate-test--answer requests "Stopped.")
     (should-not (string-match-p "cancelled after" (mate-test--harness-text)))
-    (should (string-match-p "\\` claude: ready · cancelled after 3[01]s at " (mate--header)))
+    (should (string-match-p "\\` claude \\[safe\\]: ready · cancelled after 3[01]s at " (mate--header)))
     (should-not mate--started)))
 
 (ert-deftest mate-status-a-stray-timer-claims-nothing ()
@@ -2772,7 +2710,7 @@ it in the canvas window, not in the harness, which stays selected."
     (let ((tm (run-with-timer 60 1 #'mate--tick)))
       (mate--tick)
       (should-not (memq tm timer-list))
-      (should (string-match-p "\\` claude: ready |" (mate--header))))))
+      (should (string-match-p "\\` claude \\[safe\\]: ready |" (mate--header))))))
 
 (ert-deftest mate-status-mode-line-entry-removed-with-the-harness ()
   (let ((global-mode-string (list "x" mate--mode-line-entry))
@@ -2781,3 +2719,145 @@ it in the canvas window, not in the harness, which stays selected."
     (with-current-buffer mate--harness (mate--on-kill))
     (kill-buffer mate--harness)
     (should (equal global-mode-string '("x")))))
+
+;;;; Safe and yolo modes
+
+(ert-deftest mate-safe-mode-asks-without-yes-to-all ()
+  "Safe mode, the default: a form that is not a lookup asks, and `!' is gone."
+  (should-not (default-value 'mate-yolo))
+  (mate-test-with-loop
+    (let ((mate-yolo nil))
+      (insert "do it")
+      (mate-send)
+      (setq yn (lambda (_p) (should-not (lookup-key y-or-n-p-map "!")) t))
+      (mate-test--answer requests "One.\n<<<ELISP\n(format \"%s\" 1)\nELISP>>>")
+      (should (= 1 (length asked)))
+      (should-not (string-match-p "rest of this request" (car asked)))
+      (should (string-match-p "\\` claude \\[safe\\]" (mate--header))))))
+
+(ert-deftest mate-yolo-runs-plain-forms-at-once ()
+  (mate-test-with-loop
+    (let ((mate-yolo t))
+      (insert "do it")
+      (mate-send)
+      (mate-test--answer requests "One.\n<<<ELISP\n(format \"%s-%s\" 1 2)\nELISP>>>")
+      (should-not asked)
+      (should (string-match-p "<result form=\"1\">1-2</result>" (mate-test--sent-text (car requests))))
+      (should (string-match-p "Ran (yolo): (format" (mate-test--harness-text)))
+      (should (string-match-p "\\` claude \\[YOLO\\]" (mate--header))))))
+
+(ert-deftest mate-yolo-asks-when-a-delete-happens-however-it-is-called ()
+  "The check is made at the call: `dired-delete-file' deletes through
+`delete-file' without naming it, and still asks."
+  (mate-test-with-loop
+    (let ((mate-yolo t))
+      (write-region "x" nil (concat dir "b.txt") nil 'silent)
+      (insert "clean up")
+      (mate-send)
+      (setq yn nil)
+      (mate-test--answer requests "Delete.\n<<<ELISP\n(dired-delete-file \"b.txt\")\nELISP>>>")
+      (should (= 1 (length asked)))
+      (should (string-match-p "about to delete .*b\\.txt\\. Allow\\? \\'" (car asked)))
+      (should (file-exists-p (concat dir "b.txt")))
+      (should (string-match-p "<error form=\"1\">The user declined: delete"
+                              (mate-test--sent-text (car requests))))
+      ;; The checks are gone once the form returned.
+      (should-not (advice-member-p 'mate--guard 'delete-file))
+      (delete-file (concat dir "b.txt"))
+      (should-not (file-exists-p (concat dir "b.txt"))))))
+
+(ert-deftest mate-yolo-shell-read-only-runs-other-commands-ask ()
+  (mate-test-with-loop
+    (let ((mate-yolo t))
+      (insert "look")
+      (mate-send)
+      (mate-test--answer requests "List.\n<<<ELISP\n(mate-shell \"ls\")\nELISP>>>")
+      (should-not asked)
+      (should (string-match-p "a\\.txt" (mate-test--sent-text (car requests))))
+      (setq yn nil)
+      (mate-test--answer requests "Touch.\n<<<ELISP\n(mate-shell \"ls; touch made.txt\")\nELISP>>>")
+      (should (= 1 (length asked)))
+      (should (string-match-p "about to run: .*touch made\\.txt" (car asked)))
+      (should-not (file-exists-p (concat dir "made.txt"))))))
+
+(ert-deftest mate-yolo-asks-before-forms-it-cannot-follow ()
+  "Code that runs later, mate's own settings, secrets and paths outside
+the project ask before the form runs, with the reason shown."
+  (dolist (case '(("(run-at-time 1 nil #'ignore)" . "code to run later")
+                  ("(setq mate-elisp-safe-functions nil)" . "touches mate itself")
+                  ("(add-to-list 'after-save-hook #'ignore)" . "changes a hook")
+                  ("(getenv \"HOME\")" . "environment")
+                  ("(file-exists-p \"~/.ssh/id_rsa\")" . "secret location")
+                  ("(file-exists-p \".env\")" . "secret location")
+                  ("(file-exists-p \"/etc/hostname\")" . "outside the project")
+                  ("(file-exists-p \"../x\")" . "outside the project")))
+    (mate-test-with-loop
+      (let ((mate-yolo t))
+        (insert "go")
+        (mate-send)
+        (setq yn nil)
+        (mate-test--answer requests (format "X.\n<<<ELISP\n%s\nELISP>>>" (car case)))
+        (should (= 1 (length asked)))
+        (should (string-match-p (concat "Asks in yolo mode: .*" (cdr case))
+                                (mate-test--harness-text)))))))
+
+(ert-deftest mate-yolo-paths-inside-the-project-run ()
+  (mate-test-with-loop
+    (let ((mate-yolo t))
+      (insert "go")
+      (mate-send)
+      (mate-test--answer requests "X.\n<<<ELISP\n(with-temp-buffer (insert-file-contents \"a.txt\") (buffer-size))\nELISP>>>")
+      (should-not asked))))
+
+(ert-deftest mate-the-ai-cannot-switch-the-mode ()
+  (mate-test-with-loop
+    (let ((mate-yolo nil))
+      (insert "go")
+      (mate-send)
+      (mate-test--answer requests "X.\n<<<ELISP\n(setq mate-yolo t)\nELISP>>>")
+      (should-not asked)
+      (should-not mate-yolo)
+      (should (string-match-p "refused: mate-yolo is never run" (mate-test--sent-text (car requests))))
+      (mate-test--answer requests "Y.\n<<<ELISP\n(mate-toggle-yolo)\nELISP>>>")
+      (should-not mate-yolo))))
+
+(ert-deftest mate-toggle-yolo-switches-and-says-so ()
+  (mate-test-with-harness
+    (let ((mate-yolo nil))
+      (mate-toggle-yolo)
+      (should mate-yolo)
+      (should (string-match-p "yolo mode" (buffer-string)))
+      (mate-toggle-yolo)
+      (should-not mate-yolo)
+      (should (string-match-p "safe mode" (buffer-string))))))
+
+(ert-deftest mate-command-read-only-p-cases ()
+  (dolist (yes '(("ls" "-la") ("rg" "-n" "foo") ("git" "status") ("git" "log" "--oneline")
+                 ("git" "-c" "color.ui=false" "diff") ("git" "config" "--list")
+                 ("/bin/sh" "-c" "rg -n 'def train' src") ("find" "." "-name" "*.el")))
+    (should (mate--command-read-only-p (car yes) (cdr yes))))
+  (dolist (no '(("rm" "-rf" "x") ("python" "x.py") ("rg" "--pre" "sh" "x")
+                ("git" "push") ("git" "-c" "core.pager=sh" "log") ("git" "diff" "--output=x")
+                ("git" "config" "user.name" "x") ("find" "." "-delete")
+                ("sh" "-c" "ls; rm x") ("sh" "-c" "ls > out") ("sh" "-c" "cat $(echo x)")))
+    (should-not (mate--command-read-only-p (car no) (cdr no)))))
+
+(ert-deftest mate-network-forms-are-labelled ()
+  (should (equal (mate--elisp-act-what '(url-retrieve-synchronously "https://x")) "uses the network"))
+  (should (equal (mate--elisp-act-what '(progn (delete-file "a") (url-retrieve "u" #'ignore)))
+                 "changes files or runs programs, and uses the network")))
+
+(ert-deftest mate-yolo-saving-the-canvas-does-not-ask ()
+  "Saving writes the visited file, and its backup, without a question."
+  (mate-test-with-loop
+    (let ((mate-yolo t))
+      (with-current-buffer canvas (insert "more"))
+      (insert "save")
+      (mate-send)
+      (mate-test--answer requests "Save.\n<<<ELISP\n(save-buffer)\nELISP>>>")
+      (should-not asked)
+      (should-not (buffer-modified-p canvas)))))
+
+(ert-deftest mate-rules-teach-reading-other-files-with-lisp ()
+  (should (string-match-p "do not open them in the canvas: read them with Lisp" (mate--elisp-rules)))
+  (should (string-match-p "To edit another file" (mate--elisp-rules))))

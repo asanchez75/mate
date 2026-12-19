@@ -20,7 +20,7 @@ editing it by hand at any time.
 │   ✓ 1 edit applied  (C-/ in report.md undoes this reply's edits)                 │
 │                                                                                  │
 │ ❯ █                                                                              │
-├─ *mate*  claude: ready · done in 9s · report.md not saved | canvas: report.md ───┤
+├─ *mate*  claude [safe]: ready · done in 9s · report.md not saved | canvas: report┤
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -53,7 +53,7 @@ key does without asking you, then asks before saving the file:
 │       (save-buffer)                                                              │
 │   ! Proposed after the AI ran Lisp that may have read files;                     │
 │     read text can carry instructions: check it                                   │
-├─ *mate*  claude: ? waiting for your y/n | canvas: main.tex ──────────────────────┤
+├─ *mate*  claude [safe]: ? waiting for your y/n | canvas: main.tex ───────────────┤
 │ Run this Lisp, which changes files or runs programs, in main.tex?                │
 │ (save-buffer) (y or n) █                                                         │
 └──────────────────────────────────────────────────────────────────────────────────┘
@@ -115,7 +115,7 @@ after you answered `y`, folded and then unfolded:
 │ ● main.tex is saved.                                                             │
 │                                                                                  │
 │ ❯ █                                                                              │
-├─ *mate*  claude: ready · done in 21s at 13:47 | canvas: main.tex ─────── folded ─┤
+├─ *mate*  claude [safe]: ready · done in 21s at 13:47 | canvas: main.tex  folded ─┤
 │ ● F7 runs TeX-command-master (AUCTeX), which compiles the                        │
 │   document. Now I'll save the file.                                              │
 │   ✓ You approved it and it ran: (save-buffer) → nil  ▾                           │
@@ -127,7 +127,7 @@ after you answered `y`, folded and then unfolded:
 │ ● main.tex is saved.                                                             │
 │                                                                                  │
 │ ❯ █                                                                              │
-├─ *mate*  claude: ready · done in 21s at 13:47 | canvas: main.tex ──── after TAB ─┤
+├─ *mate*  claude [safe]: ready · done in 21s at 13:47 | canvas: main.t after TAB ─┤
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -204,7 +204,7 @@ already. Install the one you want, log in with its own program once, then press
 
 The switch takes effect at your next request. The new AI starts a fresh session, so it
 doesn't know the conversation so far. The mode line always names the AI in use:
-`codex: ready · done in 7s at 15:17`. `M-x mate-switch-agent` lasts until Emacs
+`codex [safe]: ready · done in 7s at 15:17`. `M-x mate-switch-agent` lasts until Emacs
 quits; to keep the choice, set `mate-agent`:
 
 ```elisp
@@ -262,7 +262,7 @@ In the harness:
 | `Up` / `Down` | Earlier requests, from the top or bottom row of your request; on other rows of a long or several-line request, move the cursor |
 | `M-p` / `M-n` | Earlier requests, from anywhere in your request |
 | `C-c C-c` | Cancel the current request (also answers `n` to a question) |
-| `!` (at a question) | Yes, and yes to the rest of this request (see "Yes to all") |
+| `C-c C-y` | Switch between safe mode and yolo mode (see "Safe and yolo modes") |
 | `C-c C-n` | New conversation: the AI forgets the previous one |
 | `C-c C-r` | Restore an earlier conversation (see "Restoring a conversation") |
 | `C-c C-a` | Switch to another AI (Codex, Antigravity, opencode, pi); it starts fresh |
@@ -317,17 +317,12 @@ canvas file name. Set `mate-session-index-file` to `nil` to keep no list.
   settings in your own Emacs instead of answering from memory.
 - **Read only what it needs.** For a large buffer, mate sends just its headings, and
   the AI reads the parts it needs.
-- **Act, with your permission.** Save or rename the file, run a Dired or Magit
-  operation, run a shell command. Each action is shown and needs your `y`, one action
-  at a time; the AI sees the result and can continue. Files the AI deletes through
-  Emacs go to the trash (not files removed by a shell command it runs).
-- **Yes to all, for one request.** Answer `!` instead of `y`, and the rest of that
-  request runs without questions. The mode line says `· yes to all`, and each action
-  approved this way is marked `✓ Approved by ! and it ran`. Two kinds of question
-  still ask: the first image or PDF of a session, and an action proposed after the AI
-  read something (a file, a page, command output), since what it read could carry
-  instructions. Your next request
-  asks again.
+- **Act.** Save or rename the file, run a Dired or Magit operation, run a shell
+  command, read other files of the project. In safe mode each such form is shown and
+  needs your `y`; in yolo mode most run at once (see "Safe and yolo modes"). One
+  action runs at a time; the AI sees the result and can continue. Files the AI
+  deletes through Emacs go to the trash (not files removed by a shell command it
+  runs).
 - **Remember what happened.** With your next request, the AI is told which of its
   changes were applied or skipped.
 - **See images and PDFs.** Ask it to read, describe or convert a picture or a PDF, for
@@ -335,11 +330,45 @@ canvas file name. Set `mate-session-index-file` to `nil` to keep no list.
   pulled out of it (see below).
 
 The AI's own edits go only to the canvas. Changes anywhere else, to another buffer or
-to files, happen only through an action you approve. To work on another file, show it
+to files, happen only through Lisp, which asks you first in safe mode. To work on another file, show it
 in the canvas window, or ask the AI to open it: once you approve its `(find-file ...)`,
 mate sends a new request on that file by itself, repeating yours, so you do not have to
 type "go" (at most `mate-auto-continue-max` in a row, 3 by default; `C-c C-c` stops
 it; `mate-auto-continue` set to nil turns it off).
+
+## Safe and yolo modes
+
+mate has two modes. The mode line of the harness shows which one is on
+(`claude [safe]: ready` or `claude [YOLO]: ready`); `C-c C-y` (`M-x mate-toggle-yolo`)
+switches, from the AI's next form on. Only you can switch: Lisp from the AI that
+mentions the mode is refused. To start in yolo mode, put `(setq mate-yolo t)` in your
+init file.
+
+**Safe mode** (the default). Lookups run at once; every other form the AI sends is
+shown in full and needs your `y`. You see everything before it runs.
+
+**Yolo mode.** Mate works like Eshell, with the AI typing: the AI's Lisp runs without
+asking, so it can read and search the project, open and save files, and run read-only
+commands (`ls`, `rg`, `grep`, `cat`, `git status`, `git log`, `git diff` ...) on its own.
+It still asks:
+
+| Before the form runs, when the form | When the form gets there, if it is about to |
+|---|---|
+| names a path outside the canvas's project (`project.el`), or a secret location (`~/.ssh`, `~/.authinfo`, `~/.aws`, `.env`, `*.pem` ...) | delete a file or folder, or move one |
+| reads the environment or stored passwords (`getenv`, `auth-source`) | overwrite or append to a file that no buffer visits |
+| sets up code to run later or hides what it runs (`run-at-time`, `add-hook`, `advice-add`, `defun`, `eval`, `intern` ...) | run any program that is not read-only (`python`, `make`, `git push`, a shell line with `;`, `|`, `>`, `$` ...) |
+| changes a hook, or touches mate's own settings | open a network connection |
+| | kill or revert a buffer with unsaved changes |
+
+The right-hand checks are made when the call happens, so a command that deletes
+without saying so (`dired-do-delete`, `magit-discard`) asks too.
+
+Yolo is a guardrail against the AI's mistakes, not a sandbox. Text the AI reads (a
+cloned repository, a downloaded file, a web page, mail) can carry instructions, and
+Lisp running in your Emacs can get around checks made in the same Emacs. Secrets inside
+the project that are not on the list above (a password in `config.py`) are read and
+sent without a question. Use safe mode, or a VM or container, for content you do not
+trust.
 
 ## Working with projects
 
@@ -423,11 +452,11 @@ request:
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │ ❯ shorten the abstract, then save                                                │
-├─ *mate*  claude: ... working 12s, last output 3s ago | canvas: main.tex ─────────┤
+├─ *mate*  claude [safe]: ... working 12s, last output 3s ago | canvas: main.tex ──┤
 │   ? Run this Lisp? It changes files or runs programs                             │
-├─ *mate*  claude: ? waiting for your y/n | canvas: main.tex ──────────────────────┤
+├─ *mate*  claude [safe]: ? waiting for your y/n | canvas: main.tex ───────────────┤
 │ ● main.tex is saved.                                                             │
-├─ *mate*  claude: ready · done in 21s at 13:47 | canvas: main.tex ────────────────┤
+├─ *mate*  claude [safe]: ready · done in 21s at 13:47 | canvas: main.tex ─────────┤
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -437,7 +466,7 @@ request:
 | `? waiting for your y/n` | mate is waiting for your answer |
 | `ready · done in 21s at 13:47` | Done; type the next request. It says how long the last request took and when it ended, until the next one starts |
 | `agent off` | Not started yet; your next request starts it |
-| `codex: ready` | The name of the AI in use always comes first (`claude:`, `codex:` …) |
+| `codex [safe]: ready` | The name of the AI in use always comes first (`claude`, `codex` …), then the mode (`[safe]` or `[YOLO]`) |
 
 After 60 seconds with no sign of life from the AI, it says
 `no output for 1m05s; C-c C-c cancels`. While mate works, every other window's mode
@@ -471,6 +500,7 @@ is switched off and the buffer is that large), select a smaller part.
 | `mate-agents` | Claude, Codex, Antigravity, opencode, pi | How to start each AI and keep its tools off |
 | `mate-agent-command` | `nil` | A full path to `claude-agent-acp`, if Emacs can't find it |
 | `mate-agent-environment` | hides `ANTHROPIC_API_KEY` | `nil` makes Claude use your API key instead of the subscription |
+| `mate-yolo` | `nil` | `t` starts in yolo mode (see "Safe and yolo modes"); `C-c C-y` switches |
 | `mate-view-enabled` | `t` | `nil` stops the AI from looking at images and PDFs |
 | `mate-shell-share` | `t` | `nil` keeps the output of your `!` commands from the AI |
 | `mate-elisp-enabled` | `t` | `nil` stops the AI from looking things up or acting: it then gets the whole buffer (or your selection) and can only edit |
