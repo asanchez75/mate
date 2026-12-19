@@ -170,8 +170,8 @@ shows you is colored too. A block without a language name stays plain.
 ## Install
 
 You need Emacs 29 or newer, [acp.el](https://github.com/xenodium/acp.el) 0.14 or newer,
-and an AI program that speaks ACP: `claude-agent-acp` by default (below), or one of the
-[other AIs](#other-ais-codex-antigravity-opencode-pi).
+and an AI program that speaks ACP: `claude-agent-acp` by default, or another one (see
+[The AI](#the-ai-claude-codex-antigravity-opencode-pi)).
 
 With [straight.el](https://github.com/radian-software/straight.el):
 
@@ -193,43 +193,40 @@ Or with `use-package`, when straight.el is set up to work with it:
   :commands mate)
 ```
 
-### The agent: claude-agent-acp
+### The AI: Claude, Codex, Antigravity, opencode, pi
 
-mate talks to Claude through [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp). You need a Claude subscription or an Anthropic API key. Install it once:
-
-1. Install Node.js 22 or newer (for example with [nvm](https://github.com/nvm-sh/nvm): `nvm install 22`).
-2. Install the program:
-   ```sh
-   npm install -g @agentclientprotocol/claude-agent-acp
-   claude-agent-acp --version   # tested with 0.117.1
-   ```
-   Without Node.js, download a standalone build from its [releases page](https://github.com/agentclientprotocol/claude-agent-acp/releases) instead. The download also contains a program named `claude`; keep both files in one folder on your `PATH`.
-3. Log in once. With a subscription, it uses the same login as Claude Code: if you have not logged in on this machine, install [Claude Code](https://docs.claude.com/en/docs/claude-code), run `claude`, type `/login`, then quit it. mate does not need Claude Code otherwise.
-
-If Emacs says the command is not found (common when Emacs is started from a desktop
-menu, or with nvm), give its full path; `which claude-agent-acp` in a terminal prints it:
-
-```elisp
-(setq mate-agent-command '("/home/you/.nvm/versions/node/v22.x.y/bin/claude-agent-acp"))
-```
-
-mate uses your subscription login even if your shell sets `ANTHROPIC_API_KEY`. To use
-that API key instead, set `mate-agent-environment` to `nil`.
-
-### Other AIs: Codex, Antigravity, opencode, pi
-
-mate can use any AI program that speaks the Agent Client Protocol. Four are set up
-already. Install the one you want, log in with its own program once, then press
-`C-c C-a` in the harness (`M-x mate-switch-agent`) and pick its name.
+mate can use any AI program that speaks the Agent Client Protocol (ACP). Five are set
+up already; Claude is the default. Install the one you want and log in with its own
+program once. To use another than Claude, press `C-c C-a` in the harness
+(`M-x mate-switch-agent`) and pick its name.
 
 | Name | Install | Log in once with | How mate keeps its own tools off |
 |---|---|---|---|
+| `claude` (default) | `npm install -g @agentclientprotocol/claude-agent-acp` ([claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp); tested with 0.117.1) | [Claude Code](https://docs.claude.com/en/docs/claude-code): `claude`, then `/login` (subscription or API key) | its built-in tools are turned off for the session |
 | `codex` | `npm install -g @agentclientprotocol/codex-acp` | `codex` (ChatGPT or API key) | read-only mode; mate refuses anything else it asks for |
 | `agy` | Antigravity's `agy` | `agy` | mate refuses every tool it asks to use |
 | `opencode` | [opencode](https://opencode.ai) | `opencode auth login` | an agent named `mate` with every permission denied |
 | `pi` | `npm install -g pi-acp` (and pi) | `pi`, then `/login` | pi starts with `--no-tools` |
 
-The switch takes effect at your next request. The new AI starts a fresh session, so it
+Claude's program needs Node.js 22 or newer (for example with
+[nvm](https://github.com/nvm-sh/nvm): `nvm install 22`). Without Node.js, it
+also comes as a standalone build on its
+[releases page](https://github.com/agentclientprotocol/claude-agent-acp/releases); it
+contains a program named `claude` too: keep both files in one folder on your `PATH`.
+mate does not need Claude Code itself, only its login.
+
+If Emacs says Claude's command is not found (common when Emacs is started from a
+desktop menu, or with nvm), give its full path; `which claude-agent-acp` in a terminal
+prints it:
+
+```elisp
+(setq mate-agent-command '("/home/you/.nvm/versions/node/v22.x.y/bin/claude-agent-acp"))
+```
+
+mate uses your Claude subscription login even if your shell sets `ANTHROPIC_API_KEY`.
+To use that API key instead, set `mate-agent-environment` to `nil`.
+
+A switch with `C-c C-a` takes effect at your next request. The new AI starts a fresh session, so it
 doesn't know the conversation so far. The mode line always names the AI in use:
 `codex [safe]: ready · done in 7s at 15:17`. `M-x mate-switch-agent` lasts until Emacs
 quits; to keep the choice, set `mate-agent`:
