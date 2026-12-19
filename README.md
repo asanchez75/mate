@@ -280,15 +280,13 @@ you save them, or when you approve the AI saving them.
 
 `C-c C-r` (`M-x mate-restore-session`) lists your recent conversations, newest first:
 when, AI, canvas, and the first line of the first request. Pick one, and mate reopens it
-with the same AI, mate's rules, and the AI's own tools still off. The plan comes back too,
-and the conversation's canvas file or folder opens in the canvas window. A remote file
+with the same AI, mate's rules, and the AI's own tools still off, and the
+conversation's canvas file or folder opens in the canvas window. A remote file
 may ask for your password, and a file that is gone leaves the canvas as it is. Buffers
 that aren't files, such as Magit, you open yourself. It works after Emacs restarts.
 
 ```
   . restored: claude · ~/notes/report_2026.md · started 16 Dec 14:02 · "fix the intro"
-   [x] 1. Read the outline
-   [ ] 2. Rewrite the introduction
 ```
 
 The earlier conversation is shown in the harness, your requests and the AI's replies
@@ -308,7 +306,7 @@ restorable even if you rewrite their entries; `:restore nil` turns it off.
 The list is in `~/.emacs.d/mate/sessions.eld`, readable by you only. It keeps the last
 50 conversations (`mate-session-index-max`). It holds no canvas text and no replies,
 only the first line of each conversation's first request (cut to 80 characters), the
-canvas file name and the plan. Set `mate-session-index-file` to `nil` to keep no list.
+canvas file name. Set `mate-session-index-file` to `nil` to keep no list.
 
 ## What the AI can do
 
@@ -325,10 +323,10 @@ canvas file name and the plan. Set `mate-session-index-file` to `nil` to keep no
   Emacs go to the trash (not files removed by a shell command it runs).
 - **Yes to all, for one request.** Answer `!` instead of `y`, and the rest of that
   request runs without questions. The mode line says `· yes to all`, and each action
-  approved this way is marked `✓ Approved by ! and it ran`. Three kinds of question
-  still ask: moving, renaming or deleting files (FILES), the first image or PDF of a
-  session, and an action proposed after the AI read something (a file, a page,
-  command output), since what it read could carry instructions. Your next request
+  approved this way is marked `✓ Approved by ! and it ran`. Two kinds of question
+  still ask: the first image or PDF of a session, and an action proposed after the AI
+  read something (a file, a page, command output), since what it read could carry
+  instructions. Your next request
   asks again.
 - **Remember what happened.** With your next request, the AI is told which of its
   changes were applied or skipped.
@@ -338,7 +336,7 @@ canvas file name and the plan. Set `mate-session-index-file` to `nil` to keep no
 
 The AI's own edits go only to the canvas. Changes anywhere else, to another buffer or
 to files, happen only through an action you approve. To work on another file, show it
-in the canvas window, or let the AI open it there (it asks first).
+in the canvas window.
 
 ## Images and PDFs
 
@@ -360,8 +358,7 @@ Send page-01.png (254 kB) to the AI? Images and PDFs are sent as they are (no ma
 ```
 
 Later files in that session are only listed, as `· Sent to the AI: page-02.png (251 kB)`.
-Files you attach yourself are not asked about. Names on the deny list (`.env`, keys …)
-are refused, as for every other file.
+Files you attach yourself are not asked about.
 
 ## Your own commands: `!`
 
@@ -376,7 +373,7 @@ buffer's folder, the way `!` works in Claude Code:
 
 - It runs at once, with no question: you typed it.
 - You see the output, then a line with its exit status.
-- The AI gets the end of the output with your next request, with passwords and keys
+- The AI gets the end of the output with your next request, with well-known token shapes
   masked; a line in the harness says so. To keep the output to yourself, set
   `mate-shell-share` to `nil`.
 - It is refused while the AI is working. Emacs waits for the command; `C-g` stops it.
@@ -414,16 +411,6 @@ line also shows ` mate: 23s`. When a request ends, the bar says `ready · done i
 13:47`, or `ready · cancelled after 23s at 13:47`. If the canvas then has unsaved
 changes, it adds `· main.tex not saved`, until you save it.
 
-## Working with a folder (optional)
-
-`M-x mate-set-workspace` asks for a folder and gives the AI a map of it: its files, and
-the headings of LaTeX and YAML files. The AI can then read and search those files, open
-one in the canvas window (after asking), keep a checklist of steps across requests
-(shown in the mode line as `plan 1/3`), and propose moving, renaming or trashing files as
-one list that you see and approve once. Files that look like secrets (`.env`, keys) are
-left out of the map, and mate refuses to read them for the AI. `M-x mate-clear-workspace`
-ends it.
-
 ## What is sent to the AI
 
 - Your request, and the canvas: the whole buffer if it is small; otherwise its
@@ -431,12 +418,13 @@ ends it.
   lines around it.
 - The results of the AI's lookups, and of the actions you approved.
 - The output of your `!` commands (unless you switch that off).
-- With a folder set: its map, and the parts of files the AI reads.
 - Images and PDFs the AI asks to see (after your `y`, once per session) and those
   you attach with `C-c C-f`. They are sent as they are, without masking.
 
-Passwords, tokens and keys are masked where mate can recognise them, but masking can
-miss things: do not use mate on buffers you would not share. Before sending more than
+Well-known token shapes (API keys, GitHub and Slack tokens, private key blocks) are
+masked in command output and Lisp results, but nothing else is: a password in a file
+the AI reads with Lisp you approved is sent as it is. Do not use mate on buffers or
+folders you would not share. Before sending more than
 20,000 characters of a buffer, mate asks you once. It never sends more than 50,000
 characters of buffer text at once: if a selection is that large (or looking things up
 is switched off and the buffer is that large), select a smaller part.

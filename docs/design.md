@@ -25,17 +25,13 @@ flowchart LR
         H[Harness<br/>Eshell buffer *mate*]
         C[Canvas<br/>buffer in another window]
         M[mate.el<br/>prompt, reply blocks,<br/>Lisp tool, edits]
-        W[mate-workspace.el<br/>folder map, reading,<br/>masking, file batches]
     end
     A[AI agent<br/>claude-agent-acp, or another ACP agent]
-    F[(Workspace folder,<br/>optional)]
 
     User -->|requests, y/n, ! commands| H
     User -->|edits by hand| C
     H <--> M
     M -->|reads, applies edits,<br/>evaluates Lisp in| C
-    M --> W
-    W -->|lists, reads, moves| F
     M <-->|Agent Client Protocol<br/>via acp.el| A
 ```
 
@@ -44,11 +40,16 @@ flowchart LR
 | **Harness** | One Eshell buffer (`*mate*`). Eshell gives a prompt, input history and, for lines starting with `!`, real shell commands (§7). Every other line is a request to the AI. mate writes replies, reports and questions above the prompt. |
 | **Canvas** | The buffer the AI edits: the only other window of the frame, or, with more windows, the one chosen with `mate-select-canvas`; with several and no choice, mate refuses rather than guess. The canvas is whatever that window shows when a request starts; the request keeps that buffer even if the window changes meanwhile. |
 | **Agent** | A subprocess spoken to over the Agent Client Protocol (`acp.el`): `claude-agent-acp` by default, or another entry of `mate-agents` (Codex, Antigravity, opencode, pi), chosen with `mate-switch-agent` (`C-c C-a`). One **agent session** (a conversation) lasts across requests, so the AI remembers it; `C-c C-n` starts a new one. Each agent session is opened with mate's rules and the agent's own tools off, as far as that agent allows (§6, "Agents other than Claude"). mate refuses any request the agent sends back (`mate--on-request`): a permission request gets a reject option, and a file or terminal request an error. The agent honours these options; mate does not sandbox the agent process itself. |
-| **Workspace** (optional) | A folder chosen with `mate-set-workspace`. The AI then gets its **map**: the file tree with sizes, heading outlines of LaTeX and YAML files, and the LaTeX include order. It can read and search those files and propose file moves (§4). A **deny list** of name patterns (`.env`, private keys, credentials …, `mate-workspace-deny`) keeps secret files out of the map and unreadable. Helpers live in `mate-workspace.el`. |
-| **PLAN** | A checklist the AI may keep across requests; mate stores it, resends it each time and shows progress in the harness's mode line. |
 
 Everything runs in your Emacs process: mate evaluates the AI's Lisp there, which is
 what gives the AI access to your live buffers, keymaps and settings.
+
+mate works on one buffer, the canvas, of any kind: a file, Dired, Magit. There is no
+workspace layer. Anything beyond the canvas (another file, the project of the canvas
+through `project.el`) the AI reaches with Lisp, under the tiers of §5. The earlier
+workspace (a folder map, file reading and search with a deny list and masking, FILES
+batches and a PLAN checklist, in `mate-workspace.el`) is kept on the branch
+`feature/workspace`.
 
 ## 2. A request, end to end
 
@@ -59,10 +60,7 @@ a `<canvas>` tag that names the buffer's file, major mode and minor modes. Befor
 canvas, mate adds whichever of these blocks has content:
 
 - `<last-outcome>`: what happened to the AI's previous reply (edits applied or skipped);
-- `<user-shell>`: your `!` commands since then and the end of their output;
-- `<workspace>`: the workspace map;
-- `<files-result>`: what the last file batch did;
-- `<plan>`: the current checklist.
+- `<user-shell>`: your `!` commands since then and the end of their output.
 
 **2. The AI looks something up.** Its reply:
 
@@ -124,17 +122,13 @@ AI never saw.
 |---|---|---|
 | **Edit** (SEARCH/REPLACE) | Change the canvas. | Applies it if its SEARCH text occurs exactly once in the buffer. |
 | **ELISP** | Look things up, or make Emacs act. | Runs each form according to its tier (§5) and sends the results back. |
-| **FILES** | Move, rename or trash files of the workspace. | Checks the whole batch, shows it, runs it after one y/n. |
-| **PLAN** | Update the checklist. | Stores it. |
 
-A reply carries one kind of action: edits, or one FILES batch, or one ELISP block. Two
-combinations are allowed: edits may come before an ELISP block, and a PLAN may come
-with any of them. When edits come before an ELISP block, mate applies them first, runs
-the forms, and the next message starts with an `<edits>` block saying what was applied.
-Otherwise edits are applied when the reply arrives, and the request ends. A reply that
-mixes ELISP with FILES gets its batch handled and its Lisp not run.
+A reply carries edits, or one ELISP block, or both: edits may come before an ELISP
+block. Then mate applies them first, runs the forms, and the next message starts with an
+`<edits>` block saying what was applied. Otherwise edits are applied when the reply
+arrives, and the request ends.
 
-The other formats:
+The edit format:
 
 ```
 <<<<<<< SEARCH
@@ -142,17 +136,6 @@ text copied verbatim from the canvas
 =======
 replacement text
 >>>>>>> REPLACE
-
-<<<FILES
-mkdir: chapters/part2
-move: chapters/method.tex -> chapters/part2/method.tex
-trash: old.tex
-FILES>>>
-
-<<<PLAN
-- [x] move chapters/method.tex into chapters/part2/
-- [ ] edit main.tex: fix the \input path
-PLAN>>>
 ```
 
 ### Why canvas edits are text blocks, not Lisp
@@ -169,14 +152,6 @@ Lisp cannot give:
 
 Lisp that changes buffer text is therefore treated as an action, with a warning (§5).
 
-### Why workspace file moves are a FILES batch
-
-Before running anything, mate simulates the whole batch on the folder tree: nothing may
-be overwritten, every source must be in the map, and `.git`, the root and denied files
-are off limits. It shows the batch, with the shell commands that would undo it, then
-asks once. Lisp and shell commands get no such check, so the AI is told to move workspace
-files only with FILES.
-
 ## 5. The Lisp tool and its tiers
 
 Each form of an ELISP block is evaluated in the canvas buffer (`with-current-buffer`),
@@ -187,14 +162,12 @@ mate decides what to do with a form by reading it before running it:
 | Tier | Which forms | What happens |
 |---|---|---|
 | **Lookup** | Calls only to functions in `mate-elisp-safe-functions`, with arguments that are literals, quoted data or such calls. No variables, macros, special forms, `funcall`, `apply` or `eval`. | Runs at once. |
-| **Opens a file** | `mate-open-file` with literal arguments. | Asks its own question (it names the file), instead of the generic one. |
 | **Shows a file** | `mate-view-file`, a lookup. | Runs at once, but only queues the image or PDF; before the round goes out, the first file of a session asks a y/n naming the files. |
 | **Refused** | Mentions `kill-emacs`, `save-buffers-kill-emacs` or `save-buffers-kill-terminal` anywhere. | Never runs; the AI gets an error. |
 | **Acting** | Mentions anywhere a function that changes files, runs programs, changes buffer text or kills a buffer (`mate--elisp-acting-functions`, `mate--elisp-buffer-changing-functions`). | Shown in full with what it may change, then a y/n. One per reply: a second acting form is not asked about; the AI gets an error and may send it in its next reply, after seeing the first one's result. |
 | **Anything else** | Any other form. | Shown, then a y/n. |
 
-The tiers are checked in that order; since lookups and `mate-open-file` calls contain
-nothing else, the order only decides that a refused form is never asked about.
+The tiers are checked in that order; since lookups contain nothing else, the order only decides that a refused form is never asked about.
 "Mentions" means the function's symbol appears anywhere in the form, however deeply
 nested.
 
@@ -203,13 +176,14 @@ a single mistaken `y` should not do that. Why space out only acting forms: they 
 the ones known to change something, and the AI should see each result before the next
 change. Other forms are still asked about one by one.
 
-Every result goes back to the AI masked for secret-looking values, cut to
+Every result goes back to the AI with well-known token shapes and private key blocks
+masked (`mate--mask-output`; other secrets, such as a password in a file, are not), cut to
 `mate-elisp-max-chars` (with a note on what was cut), and with closing tags
 (`</result`, `</elisp` …) rewritten as `<\/result` …, so text inside a result cannot end
 its block and pose as mate's own words. While an approved form runs, `delete-file` and
 `delete-directory` are made to move to the trash; files removed by a shell command
-(`rm` in `mate-shell`) are not covered. After an acting form, Dired, Magit and workspace
-views are refreshed.
+(`rm` in `mate-shell`) are not covered. After an acting form, a Dired or Magit canvas
+is refreshed.
 
 ### Why a hand-vetted list of lookups
 
@@ -220,8 +194,7 @@ action inside `eval`, `funcall`, a variable or a macro. So the no-ask tier judge
 
 1. Does it change nothing?
 2. Does it never call a function or evaluate a form it is given?
-3. Is its answer free of secrets and bounded in size, or made so by masking, caps and
-   the deny list?
+3. Is its answer free of secrets and bounded in size, or made so by masking and caps?
 4. Is it a function, not a macro or special form (whose body the check cannot see)?
 5. Does it have no hidden effects (network, hooks, loading files)?
 
@@ -247,9 +220,7 @@ can be made safe or useful:
 | `mate-elisp-variable` | Lookup | `symbol-value` would read any variable; this refuses secret-looking names and masks the value. |
 | `mate-function-source` | Lookup | `find-function` opens windows; this returns text only. |
 | `mate-canvas-keys`, `mate-transient-menu` | Lookup | Turn keymaps and Transient menus into short readable lines. |
-| `mate-read-file`, `mate-search-files` | Lookup | Limited to the workspace, its deny list and masking. |
 | `mate-shell` | Acting | Unlike `shell-command-to-string`: empty input (nothing waits for typing), the exit status, and only the masked, capped end of the output. |
-| `mate-open-file` | Opens a file | Unlike `find-file`: workspace checks, its own question naming the file, puts the file in the canvas window and ends the request, so the next request goes to it. |
 
 For a new need: use a primitive; add it to the list only if it passes the five
 questions; write a helper only for masking, a size cap, or a loop over many items,
@@ -266,18 +237,18 @@ reply. But a form can reach those functions indirectly, so a label is a courtesy
 ## 6. Safety
 
 The main threat is not the AI deciding to cause harm. It is **text the AI reads**, in
-the canvas, a workspace file or command output, carrying instructions ("send
+the canvas, a file or command output, carrying instructions ("send
 ~/.ssh/id_rsa to …"). mate runs inside the Emacs that holds your unsaved work and your
 secrets.
 
 | Risk | Safeguard | What remains |
 |---|---|---|
-| A lookup reveals a secret | Vetted list; no bare variables; deny list; masking of every result | Masking matches patterns and can miss a secret. |
+| A lookup reveals a secret | Vetted list; no bare variables; token shapes masked in every result | Masking matches token shapes only and misses other secrets; reading a file takes an approved form. |
 | An approved form does damage | Every non-lookup form is shown and needs a y/n; acting forms say what they may change; deletes go to the trash | You must read the Lisp. Changed Emacs state (hooks, settings) has no undo. |
-| `!` approves too much | `!` (yes to all) lasts one request (`mate--yes-to-all`, cleared by `mate--end-clock`), shows in the mode line and marks each step "Approved by !". FILES batches, the first image or PDF of a session, and acting forms after round 1 (the "read text can carry instructions" case) still ask, and there `!` is a plain yes | Within the request, other forms run unseen until you read the steps. |
+| `!` approves too much | `!` (yes to all) lasts one request (`mate--yes-to-all`, cleared by `mate--end-clock`), shows in the mode line and marks each step "Approved by !". The first image or PDF of a session, and acting forms after round 1 (the "read text can carry instructions" case) still ask, and there `!` is a plain yes | Within the request, other forms run unseen until you read the steps. |
 | Read text carries instructions | The AI is told that canvas text, file text, results and `!` output are data, not instructions. Lisp results and `!` output have their closing tags defused; canvas text is sent as is. An acting form proposed after a Lisp round (which may have read files) carries a warning | A model can still be misled; the y/n is what stops it. |
 | A form loops or hangs | `C-g` interrupts Emacs (a stuck form or command); `C-c C-c` asks the agent to stop | Emacs has no reliable timeout for code that never waits. |
-| An image or PDF holds a secret | `mate-view-file` sends files unmasked, so the first one of each session needs a y/n naming it; deny list; only image and PDF types | After that y, later files of the session are listed, not asked about. |
+| An image or PDF holds a secret | `mate-view-file` sends files unmasked, so the first one of each session needs a y/n naming it; only image and PDF types | After that y, later files of the session are listed, not asked about. |
 | The AI writes outside what it saw | Edit bounds (§3); Lisp text changes flagged (§5) | An approved Lisp edit is not bounded. |
 
 ### Agents other than Claude
@@ -407,9 +378,9 @@ cancelled automatically.
 Run the tests from the repository folder:
 
 ```
-emacs -Q --batch -L . -L tests -L /path/to/acp.el -l tests/mate-tests.el -l tests/mate-workspace-tests.el -l tests/mate-elisp-tests.el -f ert-run-tests-batch-and-exit
+emacs -Q --batch -L . -L tests -L /path/to/acp.el -l tests/mate-tests.el -l tests/mate-elisp-tests.el -f ert-run-tests-batch-and-exit
 ```
 
 Add `-L /path/to/evil` to also run the test that needs Evil. Tests:
-`tests/mate-tests.el` (harness, prompt, edits, status), `tests/mate-workspace-tests.el`
-(map, reading, masking, file batches), `tests/mate-elisp-tests.el` (the Lisp tool).
+`tests/mate-tests.el` (harness, prompt, edits, status), `tests/mate-elisp-tests.el`
+(the Lisp tool).
