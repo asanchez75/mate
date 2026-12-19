@@ -11,6 +11,24 @@ Magit and shell commands. Lookups run at once. In safe mode, the default, everyt
 else asks you first; in yolo mode only deleting, running programs, the network and a
 few other risky actions do.
 
+**Learning and configuring Emacs.** Because the AI works inside your running Emacs, it
+answers from your Emacs, not from memory: what a key does in this buffer, which command
+a menu runs, a function's documentation and source, a variable's current value, which
+modes are on. That makes mate a tutor for Emacs and Emacs Lisp, and a help with
+setups that take many settings across several packages, such as Eglot and language
+servers, completion or a whole IDE-like configuration. It can check what is installed
+and configured, try a setting live, and write the lasting version into your init file
+when that file is the canvas. For example:
+
+- `what does C-c C-c do here, and where is it defined?`
+- `explain this function line by line`
+- `set up Eglot for Python with pyright, and add it to my init.el`
+- `why does completion not show up in this buffer?`
+
+A setting tried live is gone when Emacs restarts: only what is written to your init
+file, and saved, stays. The AI can be wrong; check what it says with `C-h k` (a key),
+`C-h f` (a function) or `C-h v` (a variable).
+
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
 │ # Results                                                                        │
