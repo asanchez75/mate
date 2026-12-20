@@ -210,6 +210,7 @@ characters of a buffer and never sends more than 50,000 at once.
 | `mate-elisp-enabled` | t | nil: no Lisp, edits only |
 | `mate-confirm-chars` | 20000 | Ask before sending more |
 | `mate-status-in-mode-line` | t | nil: status in the header line |
+| `mate-minibuffer-questions` | t | All y/n questions in the minibuffer, never a dialog |
 | `mate-step-symbols` | `auto` | `ascii` for plain symbols |
 
 `M-x customize-group RET mate` for the rest.

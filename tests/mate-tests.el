@@ -2180,8 +2180,28 @@ in the minibuffer: `use-dialog-box' is off while they are asked."
         (let ((mate-confirm-chars 1) (mate--confirmed nil))
           (mate--confirm-size (current-buffer) '(:text "more than one character")))))
     (should (equal seen '(nil nil)))
-    ;; Elsewhere in Emacs, dialogs are untouched.
+    ;; Outside mate's own questions, this binding is untouched.
     (should (eq use-dialog-box t))))
+
+(ert-deftest mate-minibuffer-questions-everywhere-while-running ()
+  "While mate runs, Emacs's other y/n questions (Org's \"Evaluate this
+code block?\") use the minibuffer too; the old value comes back after."
+  (let ((use-dialog-box t)
+        (mate--saved-use-dialog-box 'none))
+    (let ((mate-minibuffer-questions nil))
+      (mate--minibuffer-questions-on)
+      (should (eq use-dialog-box t)))
+    (let ((mate-minibuffer-questions t))
+      (mate--minibuffer-questions-on)
+      (should-not use-dialog-box)
+      ;; A second start keeps the value found first.
+      (mate--minibuffer-questions-on)
+      (mate--minibuffer-questions-off)
+      (should (eq use-dialog-box t))
+      (should (eq mate--saved-use-dialog-box 'none))
+      ;; Off without on changes nothing.
+      (mate--minibuffer-questions-off)
+      (should (eq use-dialog-box t)))))
 
 (ert-deftest mate-view-rules-teach-mate-view-file ()
   (let ((mate-elisp-enabled t) (mate-view-enabled t))

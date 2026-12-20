@@ -255,6 +255,14 @@ masked, in a <user-shell> block, once.  nil: you see it, the AI does not."
   "Most characters of one `!' command's output shown in the harness (its end)."
   :type 'integer)
 
+(defcustom mate-minibuffer-questions t
+  "Non-nil: while mate runs, all y/n questions use the minibuffer.
+After a mouse event Emacs asks with a dialog instead (in a terminal, a
+bar at the top of the frame), as Org does for \"Evaluate this code
+block?\".  mate sets `use-dialog-box' to nil when it starts and puts
+the old value back when its buffer is killed.  nil: Emacs's default."
+  :type 'boolean)
+
 (defcustom mate-buffer-name "*mate*"
   "Name of the harness buffer."
   :type 'string)
@@ -3312,6 +3320,21 @@ TEXT goes through `mate--sendable'."
 
 ;;;; Asking the user
 
+(defvar mate--saved-use-dialog-box 'none
+  "Value of `use-dialog-box' before mate turned it off, or `none'.")
+
+(defun mate--minibuffer-questions-on ()
+  "Turn off dialogs for questions, per `mate-minibuffer-questions'."
+  (when (and mate-minibuffer-questions (eq mate--saved-use-dialog-box 'none))
+    (setq mate--saved-use-dialog-box use-dialog-box
+          use-dialog-box nil)))
+
+(defun mate--minibuffer-questions-off ()
+  "Put back the `use-dialog-box' that mate found."
+  (unless (eq mate--saved-use-dialog-box 'none)
+    (setq use-dialog-box mate--saved-use-dialog-box
+          mate--saved-use-dialog-box 'none)))
+
 (defun mate--y-or-n-p (prompt)
   "Ask PROMPT with `y-or-n-p', always in the minibuffer.
 After a mouse event (a click, or a mouse move with `xterm-mouse-mode'),
@@ -4052,6 +4075,7 @@ window is the canvas the AI edits; with more windows, choose it with
     (setq-local eshell-scroll-to-bottom-on-input 'this)
     (add-hook 'pre-command-hook #'eshell-preinput-scroll-to-bottom t t)
     (mate-mode 1)
+    (mate--minibuffer-questions-on)
     ;; Eshell's history mode, when loaded after mate, comes first in
     ;; `minor-mode-map-alist' and would take <up> and M-p; this
     ;; buffer-local entry is looked up before that list.
@@ -4075,6 +4099,7 @@ window is the canvas the AI edits; with more windows, choose it with
   "Stop the agent when the harness is killed."
   (mate--stop)
   (mate--stop-ticking)
+  (mate--minibuffer-questions-off)
   (setq global-mode-string (delete mate--mode-line-entry global-mode-string)
         mate--started nil mate--last-activity nil)
   (setq mate--harness nil mate--chosen-window nil
