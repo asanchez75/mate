@@ -1,9 +1,13 @@
 # mate
 
-An Eshell where an AI writes the commands. You type requests in one window; the AI
-edits the buffer in the other window (the *canvas*) in place, and runs Emacs Lisp in
-your live Emacs to look things up and act. Edits change the buffer, not the file,
-until it is saved.
+mate is an Emacs package that puts an AI assistant (Claude by default) in a window
+next to the buffer you are working on. You type requests in one window, the
+*harness*. The AI edits the buffer in the other window, the *canvas*, in place. The
+canvas can hold code, prose or notes, or be any other buffer, such as Org, Dired or
+Magit. To look things up and act, the AI runs Emacs Lisp in your running Emacs. It
+reads documentation and key bindings, searches project files, saves, and runs
+commands. Its edits change the buffer, not the file, until you save. By default you
+approve every action that is not a lookup.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
