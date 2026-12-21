@@ -7,7 +7,8 @@ canvas can hold code, prose or notes, or be any other buffer, such as Org, Dired
 Magit. To look things up and act, the AI runs Emacs Lisp in your running Emacs. It
 reads documentation and key bindings, searches project files, saves, and runs
 commands. Its edits change the buffer, not the file, until you save. By default you
-approve every action that is not a lookup.
+approve every action that is not a lookup; in yolo mode, most actions run without
+asking.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
