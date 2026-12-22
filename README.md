@@ -101,7 +101,7 @@ itself (`mate-auto-continue`, at most `mate-auto-continue-max` times in a row).
 |---|---|
 | `RET` | Send the request |
 | `Up` / `Down`, `M-p` / `M-n` | Request history |
-| `C-c C-c` | Cancel the request (also answers `n`) |
+| `C-c C-c` | Cancel the request; when idle, clear the prompt (also answers `n`) |
 | `C-c C-y` | Toggle safe/yolo mode |
 | `C-c C-n` | New conversation |
 | `C-c C-r` | Restore an earlier conversation |

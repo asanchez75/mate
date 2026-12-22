@@ -54,7 +54,7 @@ can still change files, under §5.
 |---|---|---|
 | `RET` | `eshell-send-input` | `mate-send` |
 | `<up>`, `M-p` | Eshell history | `mate--history` |
-| `C-c C-c` | interrupt process | `mate-cancel` |
+| `C-c C-c` | interrupt process | `mate-cancel`: stops the request; when idle, clears the prompt |
 
 From Eshell mate uses the prompt (`mate--input-start` reads `eshell-last-output-end`),
 the read-only conversation and `eshell-preinput-scroll-to-bottom`. Replies are inserted

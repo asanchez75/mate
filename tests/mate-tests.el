@@ -228,6 +228,44 @@
         (mate-next-input)
         (should (equal (funcall input) "draft"))))))
 
+(ert-deftest mate-cancel-clears-the-prompt-when-idle ()
+  (with-temp-buffer
+    (setq-local mate--history nil)
+    (insert "old reply\n$ ")
+    (let* ((mate--harness (current-buffer)) (mate--busy nil) (mate--session "s")
+           (kill-ring nil) (kill-ring-yank-pointer nil) (interprogram-cut-function nil)
+           (start (point)) (sent 0)
+           (text (lambda () (buffer-substring-no-properties (point-min) (point-max)))))
+      (cl-letf (((symbol-function 'eshell-bol) (lambda () (goto-char start)))
+                ((symbol-function 'acp-send-notification) (lambda (&rest _) (cl-incf sent)))
+                ((symbol-function 'mate--say) #'ignore))
+        ;; Every line goes, wherever point is; the conversation stays.
+        (insert "line one\nline two")
+        (goto-char (point-min))
+        (mate-cancel)
+        (should (equal (funcall text) "old reply\n$ "))
+        (should (= (point) start))
+        (yank)
+        (should (equal (funcall text) "old reply\n$ line one\nline two"))
+        ;; Browsing ends: the next <up> starts from the last request.
+        (setq mate--history '("second" "first") mate--history-pos 0)
+        (mate-cancel)
+        (should-not mate--history-pos)
+        ;; An empty prompt adds nothing to the kill ring.
+        (setq kill-ring nil)
+        (mate-cancel)
+        (should-not kill-ring)
+        ;; Elsewhere, and while the agent works or starts, the text stays.
+        (insert "draft")
+        (with-temp-buffer (insert "canvas") (mate-cancel)
+                          (should (equal (buffer-string) "canvas")))
+        (let ((mate--busy t) (mate--session nil)) (mate-cancel))
+        (should (= sent 0))
+        (let ((mate--busy t) (mate--cancelled nil)) (mate-cancel) (should mate--cancelled))
+        (should (= sent 1))
+        (should (equal (funcall text) "old reply\n$ draft"))
+        (should-not kill-ring)))))
+
 (ert-deftest mate-history-keys-move-in-an-open-completion-popup ()
   "With Evil, mate's arrow keys come before corfu's: while a completion
 popup is open, they must move in it, not browse the history."

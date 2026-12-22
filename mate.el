@@ -3469,6 +3469,15 @@ the prompt, so it stays there."
     (goto-char start)
     (insert text)))
 
+(defun mate--clear-input ()
+  "Clear the input, all its lines, and stop browsing the history.
+The text goes to the kill ring, to paste it back."
+  (kill-new (buffer-substring-no-properties (mate--input-start) (point-max)))
+  (mate--show-input "")
+  (setq mate--history-pos nil
+        mate--history-draft "")
+  (message "Prompt cleared; its text is in the kill ring"))
+
 (defun mate--row-start (pos)
   "Return where the row holding POS starts.
 A row is a line as the harness window shows it, wrapped, when
@@ -3989,18 +3998,24 @@ Entries of killed buffers are dropped."
   (setf (alist-get canvas mate--last-sent) digest))
 
 (defun mate-cancel ()
-  "Ask the agent to stop the current turn.
+  "Ask the agent to stop the current turn, or clear the prompt.
 This also ends an ELISP loop: an ELISP block in the cancelled reply is
-not served."
+not served.  While the agent works, what you typed at the prompt stays;
+with no request to stop, it is cleared (see `mate--clear-input')."
   (interactive)
-  (if (and mate--busy mate--session)
-      (progn (setq mate--cancelled t)
-             (acp-send-notification
-              :client mate--client
-              :notification (acp-make-session-cancel-notification
-                             :session-id mate--session :reason "user"))
-             (mate--say "-- cancel requested" 'shadow))
-    (message "Nothing to cancel")))
+  (cond
+   ((and mate--busy mate--session)
+    (setq mate--cancelled t)
+    (acp-send-notification
+     :client mate--client
+     :notification (acp-make-session-cancel-notification
+                    :session-id mate--session :reason "user"))
+    (mate--say "-- cancel requested" 'shadow))
+   ;; Only the harness has a prompt; M-x may run this elsewhere.
+   ((and (not mate--busy) (eq (current-buffer) mate--harness)
+         (< (mate--input-start) (point-max)))
+    (mate--clear-input))
+   (t (message "Nothing to cancel"))))
 
 (defvar-keymap mate-map
   :doc "Keys in the harness buffer."
