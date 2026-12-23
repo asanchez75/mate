@@ -2605,6 +2605,21 @@ takes the call's arguments and returns what the call would do, when it
 needs your y/n, or nil.  Checked when called, so a command that deletes
 through them (`dired-do-delete', `magit-discard') asks too.")
 
+(defvar mate--guard-declined nil
+  "Message of the error signaled when you last declined a check, or nil.")
+
+(defun mate--guard-step (kind answer what line)
+  "Say on one line that you gave ANSWER about WHAT, as a step of KIND.
+LINE is the shell command line it was about, or nil: its start shows,
+and the whole is folded under the step."
+  (if line
+      (mate--step-folded
+       kind
+       (format "%s: run: %s" answer
+               (truncate-string-to-width (string-replace "\n" " " line) 70 nil nil "…"))
+       (list (or (mate--shell-code line) line)))
+    (mate--step kind (format "%s: %s" answer (string-replace "\n" " " what)))))
+
 (defun mate--guard-around (check orig &rest args)
   "Call ORIG with ARGS, after a y/n when CHECK says so (see `mate--guards').
 A no signals an error, which the AI gets as the form's result.  Calls
@@ -2619,9 +2634,9 @@ made by an allowed call are not checked again."
                 (if code
                     (mate--ask (mate--shell-question default-directory) code)
                   (mate--ask (format "The AI's Lisp is about to %s. Allow? " what))))
-        (mate--step 'declined (format "You declined: %s" what))
-        (error "The user declined: %s" what))
-      (mate--step 'done (format "You allowed: %s" what))
+        (mate--guard-step 'declined "You declined" what line)
+        (error "%s" (setq mate--guard-declined (format "The user declined: %s" what))))
+      (mate--guard-step 'done "You allowed" what line)
       (let ((mate--guarding nil)) (apply orig args)))))
 
 (defun mate--guards-install ()
@@ -2745,18 +2760,31 @@ non-nil when a form that changes files ran."
                 ;; still ask when the form gets there (`mate--guards').
                 (funcall flush)
                 (let* ((shown (ignore-errors (mate--canvas)))
+                       (mate--guard-declined nil)
                        (r (progn (when act (setq acted t))
-                                 (mate--elisp-eval canvas form t t))))
+                                 (mate--elisp-eval canvas form t t)))
+                       ;; It ended at your no, not at an error of its own.
+                       (declined (and (eq (car r) 'error) mate--guard-declined
+                                      (equal (cdr r) mate--guard-declined))))
                   (mate--note-opened shown)
-                  (push (format "%d. %s  (ran in yolo mode)" i short) report)
+                  (push (format "%d. %s  (%s)" i short
+                                (if declined "you declined it" "ran in yolo mode"))
+                        report)
                   (when act (mate--after-acting canvas))
                   (let ((out (car (mate--mask-output (cdr r)))))
                     (mate--step-folded
-                     (if (eq (car r) 'ok) 'done 'fail)
-                     (format "%s: %s → %s"
-                             (if (eq (car r) 'ok) "Ran (yolo)" "Ran (yolo), but it failed")
-                             short
-                             (truncate-string-to-width (car (split-string out "\n")) 80 nil nil "…"))
+                     (cond (declined 'declined) ((eq (car r) 'ok) 'done) (t 'fail))
+                     (if declined
+                         ;; Other Lisp may have done part of its work before.
+                         (format "%s: %s"
+                                 (if (eq (car-safe form) 'mate-shell)
+                                     "Not run, you declined"
+                                   "Stopped, you declined")
+                                 short)
+                       (format "%s: %s → %s"
+                               (if (eq (car r) 'ok) "Ran (yolo)" "Ran (yolo), but it failed")
+                               short
+                               (truncate-string-to-width (car (split-string out "\n")) 80 nil nil "…")))
                      (mate--fold-details src nil out)))
                   r))
                (t

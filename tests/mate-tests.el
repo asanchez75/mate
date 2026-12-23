@@ -2838,6 +2838,45 @@ it in the canvas window, not in the harness, which stays selected."
       (should (string-match-p "\\`Run this shell command in .*\\?\n\n  ls; touch made\\.txt\n" (car asked)))
       (should-not (file-exists-p (concat dir "made.txt"))))))
 
+(ert-deftest mate-yolo-shell-answer-is-one-line-with-the-command-folded ()
+  (dolist (case '((t . "You allowed") (nil . "You declined")))
+    (mate-test-with-loop
+      (let ((mate-yolo t))
+        (insert "look")
+        (mate-send)
+        (setq yn (car case))
+        (mate-test--answer
+         requests
+         (concat "Loop.\n<<<ELISP\n(mate-shell \"# a note\nfor f in *.txt; do\n  echo \\\"$f\\\"\ndone; echo "
+                 (make-string 200 ?x) "\")\nELISP>>>"))
+        (should (= 1 (length asked)))
+        (with-current-buffer mate--harness
+          (goto-char (point-min))
+          (should (search-forward (concat (cdr case) ": run: # a note for f in *.txt; do   echo \"$f\" done; echo xx") nil t))
+          (should-not (invisible-p (line-beginning-position)))
+          (should (string-match-p "…  .\\'" (buffer-substring (point) (line-end-position))))
+          ;; The whole command, indented and hidden, is under it.
+          (forward-line 1)
+          (should (looking-at (concat "      # a note\n      for f in \\*\\.txt; do\n        echo \"\\$f\"\n      done; echo x\\{200\\}\n")))
+          (should (invisible-p (point))))))))
+
+(ert-deftest mate-yolo-declined-form-is-not-said-to-have-run ()
+  (dolist (case '(("(mate-shell \"ls; touch b.txt\")" . "Not run, you declined: (mate-shell")
+                  ("(progn (setq zz-test-x 1) (delete-file \"a.txt\"))" . "Stopped, you declined: (progn")
+                  ;; An error of its own is still a failure.
+                  ("(error \"The user declined: x\")" . "Ran (yolo), but it failed: (error")))
+    (mate-test-with-loop
+      (let ((mate-yolo t))
+        (insert "go")
+        (mate-send)
+        (setq yn nil)
+        (mate-test--answer requests (format "Go.\n<<<ELISP\n%s\nELISP>>>" (car case)))
+        (let ((h (mate-test--harness-text)))
+          (should (string-search (cdr case) h))
+          (should (eq (and (string-search "but it failed" h) t)
+                      (and (string-search "but it failed" (cdr case)) t))))
+        (should (file-exists-p (concat dir "a.txt")))))))
+
 (ert-deftest mate-yolo-asks-before-forms-it-cannot-follow ()
   "Code that runs later, mate's own settings, secrets and paths outside
 the project ask before the form runs, with the reason shown."
