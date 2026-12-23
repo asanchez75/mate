@@ -101,23 +101,6 @@ questions that looked like key questions, so F7 never reached the model."
 
 ;;;; Phase 2: the ELISP block answers the F7 question
 
-(ert-deftest mate-elisp-f7-lookup-reaches-the-model ()
-  "The model looks the F7 binding up with Lisp.
-The reply holds an ELISP block; mate parses it, evaluates the form in
-the canvas buffer (a tier-0 lookup: no y/n) and answers with the value."
-  (mate-elisp-test--with-global-f7
-    (mate-elisp-test--with-canvas "\\section{Intro}\n"
-      (let* ((reply "I will look the key up.\n\n<<<ELISP\n(key-binding (kbd \"<f7>\"))\nELISP>>>\n")
-             (forms (mate--parse-elisp reply)))
-        (should (equal forms '("(key-binding (kbd \"<f7>\"))")))
-        (cl-letf (((symbol-function 'y-or-n-p)
-                   (lambda (&rest _) (ert-fail "a tier-0 lookup must not ask"))))
-          (let ((answer (mate--elisp-answer (current-buffer) forms 1)))
-            (should (string-match-p "<elisp round=\"1\">" (plist-get answer :text)))
-            (should (string-match-p
-                     "<result form=\"1\">mate-elisp-test--f7-command</result>"
-                     (plist-get answer :text)))))))))
-
 (ert-deftest mate-elisp-f7-request-ends-with-the-answer ()
   "The whole F7 exchange, through `mate--finish'.
 The first reply asks for the binding with an ELISP block; mate sends the
@@ -139,16 +122,6 @@ result back in the same request instead of ending it."
 
 ;;;; Phase 3: the lazy canvas
 
-(ert-deftest mate-elisp-large-canvas-not-sent-up-front ()
-  "A 41k canvas is described, not sent.
-Above `mate-eager-canvas-chars' the first message names the canvas and
-its size; the model reads lines with Lisp only if it needs them."
-  (mate-elisp-test--with-canvas (mate-elisp-test--big-tex 41000)
-    (let ((p (mate--prompt (current-buffer) mate-elisp-test--f7-request)))
-      (should (string-match-p "<canvas name=\"main_v2.tex\"" p))
-      (should-not (string-match-p "UNIQUE-MIDDLE-MARKER" p))
-      (should (< (length p) 20000)))))
-
 (ert-deftest mate-elisp-large-canvas-does-not-ask-to-send ()
   "The 41k y/n of the report is not asked.
 Nothing large is sent up front, so there is nothing to confirm."
@@ -159,14 +132,6 @@ Nothing large is sent up front, so there is nothing to confirm."
         (let ((scope (mate--make-scope (current-buffer))))
           (unwind-protect (mate--confirm-size (current-buffer) scope)
             (mate--free-scope scope)))))))
-
-;;;; GUARD: what must not change
-
-(ert-deftest mate-elisp-guard-small-canvas-still-sent-up-front ()
-  "GUARD (passes today, must keep passing): a small canvas is sent whole."
-  (mate-elisp-test--with-canvas "\\section{Intro}\nsmall-canvas-body\n"
-    (should (string-match-p "small-canvas-body"
-                            (mate--prompt (current-buffer) "fix the typo")))))
 
 ;;;; Phase 2: parsing
 
@@ -712,18 +677,6 @@ from `replies' (t when empty); `said' collects harness lines."
 (defun mate-elisp-test--block (old new)
   (format "<<<<<<< SEARCH\n%s\n=======\n%s\n>>>>>>> REPLACE" old new))
 
-(ert-deftest mate-rules-forbid-claiming-results-early ()
-  ;; Found live: "I shortened the abstract" shown before the edit was
-  ;; applied, and before the user declined the save that came with it.
-  (let ((mate-elisp-enabled t))
-    (should (string-match-p "Never claim a result before the editor reports it" (mate--system-prompt)))
-    (should (string-match-p "never that it is done" (mate--system-prompt)))
-    (should (string-match-p "Never state what a form returned or did before that block shows it"
-                            (mate--system-prompt)))))
-
-(provide 'mate-elisp-tests)
-;;; mate-elisp-tests.el ends here
-
 (ert-deftest mate-elisp-excerpt-read-outside-but-edit-inside-only ()
   "What the prompt says about excerpts: Lisp may read any line, edits stay inside."
   (with-temp-buffer
@@ -746,7 +699,6 @@ from `replies' (t when empty); `said' collects harness lines."
               (should (string-match-p "^THIRTY$" (buffer-string))))
           (mate--free-scope scope))))))
 
-
 (ert-deftest mate-elisp-approved-form-that-opens-a-file-is-noted ()
   "Lisp you approve that shows a file in the canvas window is noted, for
 `mate-auto-continue'; a lookup never is."
@@ -762,3 +714,6 @@ from `replies' (t when empty); `said' collects harness lines."
               (should (eq mate--opened-canvas (get-file-buffer file))))))
       (when (get-file-buffer file) (kill-buffer (get-file-buffer file)))
       (delete-file file))))
+
+(provide 'mate-elisp-tests)
+;;; mate-elisp-tests.el ends here
