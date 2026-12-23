@@ -105,6 +105,7 @@ itself (`mate-auto-continue`, at most `mate-auto-continue-max` times in a row).
 | `C-c C-y` | Toggle safe/yolo mode |
 | `C-c C-n` | New conversation |
 | `C-c C-r` | Restore an earlier conversation |
+| `C-c C-t` | Show the conversation as a tree and go back to any point |
 | `C-c C-a` | Switch AI |
 | `C-c C-f` | Attach an image or PDF (`C-u`: choose PDF pages) |
 | `C-c C-v` | Choose the canvas window |
@@ -181,6 +182,26 @@ while it works.
 `!cmd` lines run in a hidden Eshell buffer in the canvas's directory, without asking.
 Their output's tail goes to the AI with your next request (`mate-shell-share`). They
 are refused while the AI works. `\!` sends a request starting with `!`.
+
+## Going back in a conversation
+
+`C-c C-t` (`M-x mate-tree`) shows the conversation as a tree in the harness window:
+
+```
+○ start of the conversation
+14:02 ❯ Shorten the introduction
+      ● Done: two sentences instead of five.
+├─ 14:05 ❯ Now translate it to French
+│        ● Translated.
+└─ 14:09 ❯ Now translate it to Spanish
+         ● Translated.  ◀ you are here
+```
+
+`RET` on a request goes back to just before it and puts its text at the prompt, to edit
+and send again; on a reply, it continues after it. The branch you leave stays in the
+tree. Only the conversation moves: your files stay as they are, and the AI is told so
+and gets the canvas again. Claude and Codex only (`:tree` in `mate-agents`). The tree is
+gone after a new conversation, a switch of AI or a restart.
 
 ## Restoring a conversation
 

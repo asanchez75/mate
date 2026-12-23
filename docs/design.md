@@ -299,6 +299,19 @@ and titles them by their first message. Only `:restore` agents are listed: Claud
 Codex passed a live check; Antigravity used its own tools; opencode and pi were not
 checked.
 
+### The conversation tree
+
+`mate-tree` keeps one node per typed request (Lisp rounds and automatic continuations
+belong to it) with the session it was sent in and the agent's cursor after its last
+message. mate declares `clientCapabilities.session.cursors`, so Claude and Codex
+announce cursors (`cursor_update`); one anchored after a request's last message is its
+end. "Before a request" is the end of its parent. Moving there reuses a session that
+ends there, else forks (`session/fork` with `cursorId`, and the parameters of
+`session/new`, so rules and tool lock apply), else, at the start, opens a new session.
+Sessions are never changed, so every branch stays. A move clears `mate--last-sent`, so
+the canvas is sent whole, and the next request opens with a `<moved>` notice: files are
+not rolled back. Checked live with Claude and Codex.
+
 ### Images and PDFs
 
 `mate-view-file` queues an ACP content block in `mate--attachments`, sent after the

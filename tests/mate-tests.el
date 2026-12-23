@@ -1023,7 +1023,9 @@ browse from anywhere."
           (mate--client nil) (mate--session nil) (mate--state nil) (mate--busy nil)
           (mate--outcome nil) (mate--session-lost nil)
           (mate--last-sent nil) (mate--confirmed nil) (mate--cancelled nil)
-          (mate--asking nil) (mate--turn 0) (mate--text ""))
+          (mate--asking nil) (mate--turn 0) (mate--text "")
+          (mate--tree nil) (mate--tree-here nil) (mate--tree-tips nil) (mate--tree-moved nil)
+          (mate--agent-forks nil))
      (cl-flet ((htext () (with-current-buffer mate--harness
                            (buffer-substring-no-properties (point-min) (point-max)))))
        (unwind-protect (progn ,@body)
@@ -1272,6 +1274,12 @@ browse from anywhere."
                             :method)
                    "session/resume"))
     (should-not (mate--session-reopen-request "s1" "/tmp/" '((loadSession))))))
+
+(ert-deftest mate-new-session-after-a-restore-is-a-new-session ()
+  "Reopening a session must not change what later new sessions ask for."
+  (let ((mate-agent 'claude))
+    (mate--session-reopen-request "s1" "/tmp/" '((loadSession . t)))
+    (should (equal (map-elt (mate--session-new-request) :method) "session/new"))))
 
 (ert-deftest mate-start-restore-reopens-the-session ()
   (mate-test-with-session-state
@@ -1533,6 +1541,8 @@ was freed.  No agent is started."
             (mate--confirmed nil) (mate--outcome nil)
             (mate--asking nil) (mate--turn 0) (mate--session-lost nil)
             (mate--started nil) (mate--last-activity nil) (mate--tick-timer nil) (mate--last-done nil)
+            (mate--tree nil) (mate--tree-here nil) (mate--tree-tips nil) (mate--tree-moved nil)
+            (mate--agent-forks t)
             (mate--harness (let ((eshell-buffer-name " *mate-test-harness*")
                                  (eshell-banner-message ""))
                              (save-window-excursion (eshell t)))))
@@ -1578,6 +1588,199 @@ JSON-MORE is the JSON text of \"more\" (default true)."
                                                       (or (null m) (null (marker-buffer m)))))
                                         '(:beg :end :sel-beg :sel-end)))
                scopes))
+
+;;;; The conversation tree
+
+(defun mate-test--note (update)
+  "Pass UPDATE to mate as a notification of the agent."
+  (mate--on-notification `((params (update . ,update)))))
+
+(defun mate-test--turn (requests text id)
+  "Answer the newest of REQUESTS with TEXT, as message ID, then its cursor."
+  (mate-test--note `((sessionUpdate . "agent_message_chunk") (messageId . ,id)
+                     (content (type . "text") (text . ,text))))
+  (mate-test--note `((sessionUpdate . "cursor_update") (cursorId . ,(concat "after-" id))
+                     (capabilities (fork))
+                     (anchor (type . "agent_message") (messageId . ,id) (position . "after"))))
+  (funcall (plist-get (car requests) :on-success) '((stopReason . "end_turn"))))
+
+(defun mate-test--ask-ai (text)
+  "Send TEXT from the prompt."
+  (goto-char (point-max)) (insert text) (mate-send))
+
+(defun mate-test--node (text)
+  "Return the newest node of the tree whose request is TEXT."
+  (let ((todo (list mate--tree)) found)
+    (while todo
+      (let ((n (pop todo)))
+        (when (equal (mate--node-text n) text) (setq found n))
+        (setq todo (append (mate--node-children n) todo))))
+    found))
+
+(defmacro mate-test-with-tree (&rest body)
+  "Run BODY after three requests: one, two, three, in session test-session."
+  (declare (indent 0))
+  `(mate-test-with-loop
+     (let ((mate-agent 'claude) (mate--client 'fake) (mate--session-cwd "/tmp/")
+           (mate-session-index-file nil))
+       (cl-letf (((symbol-function 'mate--check-agent) #'ignore)
+                 ((symbol-function 'process-live-p) (lambda (&rest _) t))
+                 ((symbol-function 'mate--stop-client) #'ignore)
+                 ((symbol-function 'map-elt)
+                  (let ((old (symbol-function 'map-elt)))
+                    (lambda (m k &rest r) (unless (eq m 'fake) (apply old m k r))))))
+         (dolist (w '("one" "two" "three"))
+           (mate-test--ask-ai w)
+           (mate-test--turn requests (concat "reply " w) (concat "m-" w)))
+         ,@body))))
+
+(ert-deftest mate-tree-goes-back-before-a-request-by-forking ()
+  (mate-test-with-tree
+    (should (equal (mapcar #'mate--node-text (mate--tree-path)) '("one" "two" "three")))
+    (let ((three (mate-test--node "three")) (n (length requests)))
+      (mate--tree-go (mate--node-parent three) "three")
+      (should (= (length requests) (1+ n)))
+      (should mate--busy)
+      (let ((req (plist-get (car requests) :request)))
+        (should (equal (map-elt req :method) "session/fork"))
+        (should (equal (map-nested-elt req '(:params sessionId)) "test-session"))
+        (should (equal (map-nested-elt req '(:params cursorId)) "after-m-two"))
+        ;; Rules and tools off, as for a new session.
+        (should (equal (map-nested-elt req '(:params _meta systemPrompt append)) (mate--system-prompt)))
+        (should (equal (map-nested-elt req '(:params _meta claudeCode options tools)) [])))
+      (funcall (plist-get (car requests) :on-success) '((sessionId . "forked")))
+      (should-not mate--busy)
+      (should (equal mate--session "forked"))
+      (should (equal (mapcar #'mate--node-text (mate--tree-path)) '("one" "two")))
+      (should (equal (buffer-substring-no-properties (mate--input-start) (point-max)) "three"))
+      ;; The next request goes to the fork, with the notice, the canvas in
+      ;; full, and only once.
+      (mate-send)
+      (let ((text (mate-test--sent-text (car requests))))
+        (should (equal (map-nested-elt (plist-get (car requests) :request) '(:params sessionId)) "forked"))
+        (should (string-prefix-p "<moved>" text))
+        (should-not (string-match-p "unchanged" text))
+        (should (equal (mate--replay-request text) "three")))
+      (mate-test--turn requests "other reply" "m-three-b")
+      (mate-test--ask-ai "four")
+      (should-not (string-search "<moved>" (mate-test--sent-text (car requests))))
+      (mate-test--turn requests "r" "m-four")
+      (should (= 2 (length (mate--node-children (mate-test--node "two"))))))))
+
+(ert-deftest mate-tree-returns-to-a-branch-without-a-fork ()
+  (mate-test-with-tree
+    (let ((three (mate-test--node "three")))
+      (mate--tree-go (mate--node-parent three))
+      (funcall (plist-get (car requests) :on-success) '((sessionId . "forked")))
+      (let ((n (length requests)))
+        (mate--tree-go three)
+        (should (= n (length requests)))
+        (should (equal mate--session "test-session"))
+        (should (eq mate--tree-here three))
+        ;; And back to the unused fork.
+        (mate--tree-go (mate--node-parent three))
+        (should (= n (length requests)))
+        (should (equal mate--session "forked"))))))
+
+(ert-deftest mate-tree-goes-back-to-the-start-in-a-new-session ()
+  (mate-test-with-tree
+    (mate--tree-go mate--tree "one")
+    (should (equal (map-elt (plist-get (car requests) :request) :method) "session/new"))
+    (funcall (plist-get (car requests) :on-success) '((sessionId . "fresh")))
+    (should (equal mate--session "fresh"))
+    (should-not (mate--tree-path))
+    (should (string-match-p "remembers nothing" (mate-test--harness-text)))))
+
+(ert-deftest mate-tree-failed-move-changes-nothing ()
+  (mate-test-with-tree
+    (let ((here mate--tree-here))
+      (mate--tree-go (mate-test--node "one"))
+      (funcall (plist-get (car requests) :on-failure) '((message . "no such cursor")))
+      (should-not mate--busy)
+      (should (eq mate--tree-here here))
+      (should (equal mate--session "test-session"))
+      (should-not mate--tree-moved)
+      (should (string-match-p "Could not move .*no such cursor" (mate-test--harness-text))))))
+
+(ert-deftest mate-tree-refuses-what-it-cannot-do ()
+  (mate-test-with-tree
+    (let ((one (mate-test--node "one")) (n (length requests)))
+      (let ((mate--busy t)) (should-error (mate--tree-go one) :type 'user-error))
+      (let ((mate-agent 'pi)) (should-error (mate--tree-go one) :type 'user-error))
+      (let ((mate--agent-forks nil)) (should-error (mate--tree-go one) :type 'user-error))
+      (let ((cursor (mate--node-cursor one)))
+        (setf (mate--node-cursor one) nil)
+        (should-error (mate--tree-go one) :type 'user-error)
+        (setf (mate--node-cursor one) cursor))
+      ;; A tree shown before the conversation ended.
+      (let ((mate--tree (make-mate--node))) (should-error (mate--tree-go one) :type 'user-error))
+      (should (= n (length requests)))
+      (should-not mate--busy))))
+
+(ert-deftest mate-tree-lisp-rounds-belong-to-their-request ()
+  "A request's end is after its last round, not after its first message."
+  (mate-test-with-tree
+    (mate-test--ask-ai "look")
+    (mate-test--turn requests "Looking.\n<<<ELISP\n(buffer-name)\nELISP>>>" "m-r0")
+    (should mate--busy)
+    (let ((look (mate-test--node "look")))
+      (should (equal (mate--node-cursor look) "after-m-r0"))
+      (mate-test--note '((sessionUpdate . "agent_message_chunk") (messageId . "m-r1")
+                         (content (type . "text") (text . ""))))
+      (should-not (mate--node-cursor look))
+      (mate-test--turn requests "It is a.txt." "m-r1")
+      (should (equal (mate--node-cursor look) "after-m-r1"))
+      (should (equal (mate--node-reply look) "It is a.txt."))
+      (should-not (mate--node-children look))
+      (should-not mate--busy)
+      ;; A cursor anchored to an older message is not its end.
+      (mate-test--note '((sessionUpdate . "cursor_update") (cursorId . "late") (capabilities (fork))
+                         (anchor (type . "agent_message") (messageId . "m-r0") (position . "after"))))
+      (should (equal (mate--node-cursor look) "after-m-r1")))))
+
+(ert-deftest mate-tree-buffer-draws-branches-and-escapes-bang ()
+  (mate-test-with-tree
+    (let ((three (mate-test--node "three")))
+      (mate--tree-go (mate--node-parent three) "!three")
+      (funcall (plist-get (car requests) :on-success) '((sessionId . "forked")))
+      ;; Not a command of yours when sent again.
+      (should (equal (buffer-substring-no-properties (mate--input-start) (point-max)) "\\!three"))
+      (mate--show-input "")
+      (mate-test--ask-ai "3b")
+      (mate-test--turn requests "reply 3b" "m-3b")
+      (save-window-excursion
+        (switch-to-buffer mate--harness)
+        (mate-tree)
+        (unwind-protect
+            (let ((text (replace-regexp-in-string "[0-9][0-9]:[0-9][0-9]" "TT"
+                                                  (buffer-substring-no-properties (point-min) (point-max)))))
+              (should (equal text (concat "○ start of the conversation\n"
+                                          "TT > one\n      * reply one\n"
+                                          "TT > two\n      * reply two\n"
+                                          "├─ TT > three\n│        * reply three\n"
+                                          "└─ TT > 3b\n         * reply 3b  ◀ you are here\n")))
+              ;; Point starts there; RET on a request gives (NODE . request).
+              (should (looking-at-p ".*reply 3b"))
+              (goto-char (point-min)) (search-forward "> two")
+              (should (eq (cdr (get-text-property (line-beginning-position) 'mate-tree)) 'request)))
+          (kill-buffer "*mate-tree*"))))))
+
+(ert-deftest mate-tree-long-line-keeps-the-marker ()
+  (let* ((node (make-mate--node :text "q")) (mate--tree-here node) (mate--tree-width 60))
+    (with-temp-buffer
+      (mate--tree-insert "│  " "* " (make-string 300 ?x) node 'reply (list node))
+      (goto-char (point-min))
+      (should (< (string-width (buffer-substring (point) (line-end-position))) 60))
+      (should (looking-at-p ".*x…  ◀ you are here$")))))
+
+(ert-deftest mate-tree-initialize-asks-for-cursors-where-checked ()
+  (dolist (case '((claude . t) (codex . t) (pi . nil)))
+    (let* ((mate-agent (car case))
+           (caps (map-nested-elt (mate--initialize-request) '(:params clientCapabilities))))
+      (should (assq 'fs caps))
+      (should (eq (and (assq 'session caps) t) (cdr case)))
+      (when (cdr case)
+        (should (string-search "\"session\":{\"cursors\":{}}" (json-serialize caps :false-object :false)))))))
 
 ;;;; The background of the AI's replies
 
