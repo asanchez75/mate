@@ -1542,7 +1542,7 @@ was freed.  No agent is started."
             (mate--asking nil) (mate--turn 0) (mate--session-lost nil)
             (mate--started nil) (mate--last-activity nil) (mate--tick-timer nil) (mate--last-done nil)
             (mate--tree nil) (mate--tree-here nil) (mate--tree-tips nil) (mate--tree-moved nil)
-            (mate--agent-forks t)
+            (mate--agent-forks t) (mate--greeting nil)
             (mate--harness (let ((eshell-buffer-name " *mate-test-harness*")
                                  (eshell-banner-message ""))
                              (save-window-excursion (eshell t)))))
@@ -1706,7 +1706,7 @@ JSON-MORE is the JSON text of \"more\" (default true)."
   (mate-test-with-tree
     (let ((one (mate-test--node "one")) (n (length requests)))
       (let ((mate--busy t)) (should-error (mate--tree-go one) :type 'user-error))
-      (let ((mate-agent 'pi)) (should-error (mate--tree-go one) :type 'user-error))
+      (let ((mate-agent 'agy)) (should-error (mate--tree-go one) :type 'user-error))
       (let ((mate--agent-forks nil)) (should-error (mate--tree-go one) :type 'user-error))
       (let ((cursor (mate--node-cursor one)))
         (setf (mate--node-cursor one) nil)
@@ -1773,8 +1773,24 @@ JSON-MORE is the JSON text of \"more\" (default true)."
       (should (< (string-width (buffer-substring (point) (line-end-position))) 60))
       (should (looking-at-p ".*x…  ◀ you are here$")))))
 
+(ert-deftest mate-greeting-is-not-part-of-the-first-reply ()
+  (mate-test-with-loop
+    (cl-flet ((chunk (text &optional id)
+                (mate-test--note `((sessionUpdate . "agent_message_chunk")
+                                   ,@(when id `((messageId . ,id)))
+                                   (content (type . "text") (text . ,text))))))
+      (setq mate--tree-tips (list (cons "test-session" (mate--tree-root))))
+      (mate-test--ask-ai "one")
+      (chunk "pi v1 greets you") (chunk "Hel" "m1") (chunk "lo" "m1")
+      (should (equal mate--text "Hello"))
+      (funcall (plist-get (car requests) :on-success) nil)
+      ;; Later, and from an agent without message ids, all text counts.
+      (mate-test--ask-ai "two")
+      (chunk "a note, ") (chunk "then" "m2")
+      (should (equal mate--text "a note, then")))))
+
 (ert-deftest mate-tree-initialize-asks-for-cursors-where-checked ()
-  (dolist (case '((claude . t) (codex . t) (pi . nil)))
+  (dolist (case '((claude . t) (codex . t) (pi . t) (agy . nil)))
     (let* ((mate-agent (car case))
            (caps (map-nested-elt (mate--initialize-request) '(:params clientCapabilities))))
       (should (assq 'fs caps))

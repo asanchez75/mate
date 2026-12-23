@@ -200,8 +200,9 @@ are refused while the AI works. `\!` sends a request starting with `!`.
 `RET` on a request goes back to just before it and puts its text at the prompt, to edit
 and send again; on a reply, it continues after it. The branch you leave stays in the
 tree. Only the conversation moves: your files stay as they are, and the AI is told so
-and gets the canvas again. Claude and Codex only (`:tree` in `mate-agents`). The tree is
-gone after a new conversation, a switch of AI or a restart.
+and gets the canvas again. Claude, Codex and pi only (`:tree` in `mate-agents`); pi needs
+the [`pi-acp` build with session cursors](https://github.com/asanchez75/pi-acp/releases).
+The tree is gone after a new conversation, a switch of AI or a restart.
 
 ## Restoring a conversation
 

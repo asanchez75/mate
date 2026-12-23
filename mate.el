@@ -1719,10 +1719,10 @@ It opens with `mate--tree-notice'.")
   "<moved>The user moved to another point of this conversation. Files and buffers were not rolled back: they may hold changes made after this point that you do not know of. Read what you need again before you answer about it or edit it.</moved>\n\n"
   "Text that opens the first request after a move in the tree.")
 
-(defconst mate--tree-checked '(claude codex)
+(defconst mate--tree-checked '(claude codex pi)
   "Agents whose forked sessions were seen to keep mate's rules, and to
 start right after the chosen message.  Others may be allowed with :tree
-in `mate-agents'.")
+in `mate-agents'.  pi needs a pi-acp that announces session cursors.")
 
 (defun mate--tree-allowed-p ()
   "Non-nil when mate may fork sessions of the current agent."
@@ -1756,9 +1756,15 @@ only to a client that asks for them."
     (push node (mate--node-children mate--tree-here))
     (setq mate--tree-here node)))
 
+(defvar mate--greeting nil
+  "Non-nil until the reply to the first request of a session starts.
+Text with no message id that comes before it is the agent's greeting.")
+
 (defun mate--tree-sent ()
   "Note that the current request goes out in the current session."
   (mate--tree-root)
+  (let ((tip (cdr (assoc mate--session mate--tree-tips))))
+    (setq mate--greeting (and tip (null (mate--node-text tip)))))
   (setf (mate--node-session mate--tree-here) mate--session
         (alist-get mate--session mate--tree-tips nil nil #'equal) mate--tree-here))
 
@@ -2128,6 +2134,10 @@ only while a request is in flight (see `mate--prompt-text')."
                    (setcdr (car mate--replay) (concat (cdar mate--replay) text))
                  (push (cons who text) mate--replay)))))
           ((and (equal kind "agent_message_chunk") mate--prompt-text)
+           ;; pi greets a new session, sometimes once the request is out;
+           ;; only its replies have a message id.
+           (when (and mate--greeting (map-elt upd 'messageId))
+             (setq mate--greeting nil mate--text ""))
            (setq mate--text
                  (concat mate--text (or (map-nested-elt upd '(content text)) ""))))
           ;; Claude's tools are off; another agent may still use its own
