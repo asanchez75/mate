@@ -263,6 +263,12 @@ block?\".  mate sets `use-dialog-box' to nil when it starts and puts
 the old value back when its buffer is killed.  nil: Emacs's default."
   :type 'boolean)
 
+(defcustom mate-minibuffer-code-height 0.5
+  "Most height the minibuffer takes to show Lisp that needs your y/n.
+A float is a fraction of the frame's height, an integer a number of
+lines, as in `max-mini-window-height'.  Longer code scrolls."
+  :type '(choice float integer))
+
 (defcustom mate-buffer-name "*mate*"
   "Name of the harness buffer."
   :type 'string)
@@ -2519,10 +2525,36 @@ backups and auto-save files."
            (auto-save-file-name-p (file-name-nondirectory file)))))
 
 (defun mate--command-text (program args)
-  "Return PROGRAM and ARGS as one line, for a question."
-  (truncate-string-to-width
-   (mapconcat (lambda (a) (if (stringp a) a (format "%S" a))) (cons program args) " ")
-   160 nil nil "..."))
+  "Return PROGRAM and ARGS as one line, for a question.
+When they are a shell and one command line, the text has that line, whole,
+as its `mate-shell-line' property (see `mate--guard-around')."
+  (let ((text (truncate-string-to-width
+               (mapconcat (lambda (a) (if (stringp a) a (format "%S" a))) (cons program args) " ")
+               160 nil nil "...")))
+    (if (and (member (file-name-nondirectory (or program "")) '("sh" "bash" "zsh" "dash" "ksh"))
+             (equal (car args) "-c") (stringp (cadr args)) (null (cddr args)))
+        (propertize text 'mate-shell-line (cadr args))
+      text)))
+
+(defun mate--shell-code (line)
+  "Return the shell command LINE colored as shell code, for a question.
+nil if LINE is not a string, or has characters that would not show as
+they are (control or invisible ones, or that reorder text): the
+question then shows it another way."
+  (when (and (stringp line)
+             (not (string-blank-p line))
+             (seq-every-p (lambda (c)
+                            (or (memq c '(?\n ?\t))
+                                (not (memq (get-char-code-property c 'general-category)
+                                           '(nil Cc Cf Cn Co Cs Zl Zp)))))
+                          line))
+    ;; `sh-mode' says which shell it assumes.
+    (let ((inhibit-message t) (message-log-max nil))
+      (mate--color-code (substring-no-properties line) 'sh-mode))))
+
+(defun mate--shell-question (dir)
+  "Return the question for a shell command that would run in DIR."
+  (format "Run this shell command in %s?" (abbreviate-file-name dir)))
 
 (defconst mate--guards
   `((delete-file
@@ -2577,11 +2609,16 @@ through them (`dired-do-delete', `magit-discard') asks too.")
   "Call ORIG with ARGS, after a y/n when CHECK says so (see `mate--guards').
 A no signals an error, which the AI gets as the form's result.  Calls
 made by an allowed call are not checked again."
-  (let ((what (and mate--guarding (funcall check args))))
+  (let* ((what (and mate--guarding (funcall check args)))
+         (line (and what (get-text-property (1- (length what)) 'mate-shell-line what))))
     (if (not what)
         (apply orig args)
-      (unless (let ((mate--guarding nil))
-                (mate--ask (format "The AI's Lisp is about to %s. Allow? " what)))
+      (setq what (substring-no-properties what))
+      (unless (let* ((mate--guarding nil)
+                     (code (mate--shell-code line)))
+                (if code
+                    (mate--ask (mate--shell-question default-directory) code)
+                  (mate--ask (format "The AI's Lisp is about to %s. Allow? " what))))
         (mate--step 'declined (format "You declined: %s" what))
         (error "The user declined: %s" what))
       (mate--step 'done (format "You allowed: %s" what))
@@ -2681,7 +2718,7 @@ non-nil when a form that changes files ran."
                      (error (list 'error (error-message-string err)))))
              (form (cadr read))
              (short (truncate-string-to-width (string-replace "\n" " " src) 70 nil nil "…"))
-             (fn nil) (act nil) (why nil) (from nil) (to nil) (warns nil)
+             (fn nil) (act nil) (why nil) (from nil) (to nil) (warns nil) (colored nil)
              (res
               (cond
                ((eq (car read) 'error)
@@ -2733,7 +2770,8 @@ non-nil when a form that changes files ran."
                                                                   (buffer-local-value 'default-directory canvas)))
                                                    "Run this Lisp? It is not a simple lookup.")))
                                       'warning))
-                (mate--say (concat "      " (string-replace "\n" "\n      " (mate--color-code src 'emacs-lisp-mode))))
+                (setq colored (mate--color-code src 'emacs-lisp-mode))
+                (mate--say (concat "      " (string-replace "\n" "\n      " colored)))
                 (when act
                   (setq warns (mate--elisp-act-warnings form round)))
                 (when why
@@ -2741,15 +2779,17 @@ non-nil when a form that changes files ran."
                 (dolist (w warns) (mate--say w 'warning))
                 (setq to (mate--said-end))
                 (redisplay t)
-                (if (mate--ask (if act
-                                             (format "Run this Lisp, which %s, in %s? %s "
-                                                     act (buffer-name canvas)
-                                                     (truncate-string-to-width
-                                                      (string-replace "\n" " " src) 200 nil nil "..."))
-                                           (format "Run this Lisp in %s? %s "
-                                                   (buffer-name canvas)
-                                                   (truncate-string-to-width
-                                                    (string-replace "\n" " " src) 300 nil nil "..."))))
+                (if (let ((shell (and (eq (car-safe form) 'mate-shell)
+                                      (null (cddr form))
+                                      (mate--shell-code (cadr form)))))
+                      (if shell
+                          (mate--ask (mate--shell-question
+                                      (buffer-local-value 'default-directory canvas))
+                                     shell)
+                        (mate--ask (if act
+                                       (format "Run this Lisp, which %s, in %s?" act (buffer-name canvas))
+                                     (format "Run this Lisp in %s?" (buffer-name canvas)))
+                                   colored)))
                     (let* ((shown (ignore-errors (mate--canvas)))
                            (r (progn (when act (setq acted t))
                                      (mate--elisp-eval canvas form t))))
@@ -3344,8 +3384,100 @@ when a reply arrives, whatever you did last, so it never uses one."
   (let ((use-dialog-box nil))
     (y-or-n-p prompt)))
 
-(defun mate--ask (prompt)
+(defvar-local mate--minibuffer-hidden nil
+  "Overlay on the lines scrolled out above the code, or nil at its end.")
+
+(defun mate--minibuffer-code-end ()
+  "Show the end of the code in the minibuffer, where the answer goes."
+  (when mate--minibuffer-hidden
+    (delete-overlay mate--minibuffer-hidden)
+    (setq mate--minibuffer-hidden nil))
+  (setq resize-mini-windows t)
+  (goto-char (point-max)))
+
+(defun mate--minibuffer-scroll (lines)
+  "Scroll the code in the minibuffer by LINES screen lines, down if positive.
+Emacs shows a minibuffer from its first line (or, while it may resize
+it, its last ones) at every redisplay, whatever the window's start: so
+hide the lines above instead of moving that start."
+  (let* ((from (if mate--minibuffer-hidden
+                   (overlay-end mate--minibuffer-hidden)
+                 (window-start)))
+         (height (window-body-height))
+         last to)
+    (mate--minibuffer-code-end)
+    (vertical-motion (- 1 height))
+    (setq last (point))
+    (goto-char from)
+    (vertical-motion lines)
+    (setq to (point))
+    (if (>= to last)
+        (mate--minibuffer-code-end)
+      (setq resize-mini-windows nil
+            mate--minibuffer-hidden (make-overlay (point-min) to))
+      (overlay-put mate--minibuffer-hidden 'invisible t))))
+
+(defun mate--minibuffer-code-up ()
+  "Show earlier lines of the code in the minibuffer."
+  (interactive)
+  (mate--minibuffer-scroll (min -1 (- 2 (window-body-height)))))
+
+(defun mate--minibuffer-code-down ()
+  "Show later lines of the code in the minibuffer."
+  (interactive)
+  (mate--minibuffer-scroll (max 1 (- (window-body-height) 2))))
+
+(defun mate--code-prompt (prompt code)
+  "Return the question PROMPT with CODE, already colored, laid out under it."
+  (let* ((code (concat "  " (string-replace "\n" "\n  " (string-trim-right code))))
+         (width (max 1 (1- (frame-width))))
+         (rows (apply #'+ 4 (mapcar (lambda (l) (max 1 (ceiling (string-width l) width)))
+                                    (split-string code "\n"))))
+         (room (if (floatp mate-minibuffer-code-height)
+                   (* mate-minibuffer-code-height (frame-height))
+                 mate-minibuffer-code-height)))
+    ;; Last, so the code's colors win; without it, text with no color of
+    ;; its own would look like the prompt.
+    (add-face-text-property 0 (length code) 'default t code)
+    (concat (string-trim-right prompt) "\n\n" code "\n\n"
+            (if (> rows room) "Run it? [M-v/C-v: scroll the code] " "Run it? "))))
+
+(defun mate--ask-code (prompt)
+  "Ask PROMPT, made by `mate--code-prompt', in a minibuffer that fits it."
+  (let ((max-mini-window-height mate-minibuffer-code-height)
+        (resize-mini-windows t)
+        (inhibit-message inhibit-message)
+        (message-log-max message-log-max)
+        (y-or-n-p-map (let ((m (make-sparse-keymap)))
+                        (set-keymap-parent m y-or-n-p-map)
+                        (dolist (k '("M-v" "<prior>"))
+                          (define-key m (kbd k) #'mate--minibuffer-code-up))
+                        (dolist (k '("C-v" "<next>"))
+                          (define-key m (kbd k) #'mate--minibuffer-code-down))
+                        m)))
+    (minibuffer-with-setup-hook
+        (lambda ()
+          ;; After a scroll, point may be in the read-only prompt, where
+          ;; the answer cannot be inserted.
+          (add-hook 'pre-command-hook
+                    (lambda ()
+                      (unless (memq this-command '(mate--minibuffer-code-up
+                                                   mate--minibuffer-code-down))
+                        (mate--minibuffer-code-end)))
+                    nil t)
+          (add-hook 'minibuffer-exit-hook
+                    (lambda ()
+                      ;; Let the window shrink back, and keep `y-or-n-p' from
+                      ;; echoing the whole code again after the answer.
+                      (setq resize-mini-windows t
+                            inhibit-message t
+                            message-log-max nil))
+                    nil t))
+      (mate--y-or-n-p prompt))))
+
+(defun mate--ask (prompt &optional code)
   "Ask PROMPT y/n while the header says so.
+CODE, if given, is colored code shown in full under PROMPT.
 `C-g' counts as no, and so does `C-c C-c' (mate's cancel key, which
 would otherwise be undefined in the minibuffer)."
   (let* ((mate--asking t)
@@ -3355,7 +3487,9 @@ would otherwise be undefined in the minibuffer)."
                          m)))
     (force-mode-line-update t)
     (condition-case nil
-        (mate--y-or-n-p prompt)
+        (if code
+            (mate--ask-code (mate--code-prompt prompt code))
+          (mate--y-or-n-p prompt))
       (quit nil))))
 
 (defun mate--canvas-window ()

@@ -216,6 +216,7 @@ characters of a buffer and never sends more than 50,000 at once.
 | `mate-confirm-chars` | 20000 | Ask before sending more |
 | `mate-status-in-mode-line` | t | nil: status in the header line |
 | `mate-minibuffer-questions` | t | All y/n questions in the minibuffer, never a dialog |
+| `mate-minibuffer-code-height` | 0.5 | Most height the minibuffer takes to show Lisp that needs your y/n (fraction of the frame, or lines) |
 | `mate-step-symbols` | `auto` | `ascii` for plain symbols |
 
 `M-x customize-group RET mate` for the rest.

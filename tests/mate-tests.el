@@ -2404,7 +2404,7 @@ sent and the request ended without a word."
     (mate-test--answer requests (mate-test--shell "echo no-javac-here; exit 3" "Plan: about 3 steps."))
     ;; Round 1 ran after its own y/n, and its result went back at once.
     (should (= (length asked) 1))
-    (should (string-match-p "changes files or runs programs, in a.txt\\? (mate-shell" (car asked)))
+    (should (string-match-p "\\`Run this shell command in .*\\?\n\n  echo no-javac-here; exit 3\n" (car asked)))
     (should (= (length requests) 2))
     (should mate--busy)
     (should (string-match-p "\\` claude \\[safe\\]: \\.\\.\\. working [0-9]+s (Lisp round 1) | canvas: " (mate--header)))
@@ -2835,7 +2835,7 @@ it in the canvas window, not in the harness, which stays selected."
       (setq yn nil)
       (mate-test--answer requests "Touch.\n<<<ELISP\n(mate-shell \"ls; touch made.txt\")\nELISP>>>")
       (should (= 1 (length asked)))
-      (should (string-match-p "about to run: .*touch made\\.txt" (car asked)))
+      (should (string-match-p "\\`Run this shell command in .*\\?\n\n  ls; touch made\\.txt\n" (car asked)))
       (should-not (file-exists-p (concat dir "made.txt"))))))
 
 (ert-deftest mate-yolo-asks-before-forms-it-cannot-follow ()
