@@ -62,10 +62,10 @@ or
 
 ### AI programs
 
-Install one, log in once with its own program, and select it with `C-c C-a`
-(`mate-switch-agent`) or `(setq mate-agent 'codex)`. Claude is the default.
+Install one, log in once by running its own program in a terminal, and select it in
+mate with `C-c C-a` (`mate-switch-agent`) or `(setq mate-agent 'codex)`. Claude is the default.
 
-| `mate-agent` | Install | Log in with | Its own tools are off by |
+| `mate-agent` | Install | Log in from a terminal (once, outside mate) | Its own tools are off by |
 |---|---|---|---|
 | `claude` | `npm install -g @agentclientprotocol/claude-agent-acp` | `claude`, then `/login` ([Claude Code](https://docs.claude.com/en/docs/claude-code)) | session options |
 | `codex` | `npm install -g @agentclientprotocol/codex-acp` | `codex` | read-only mode |
