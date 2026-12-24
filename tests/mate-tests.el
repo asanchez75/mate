@@ -1378,13 +1378,59 @@ browse from anywhere."
         (should (string-match-p "remember KIWI" h))
         (should (string-match-p "OK" h))
         (should (string-match-p "Read it\\." h))
-        (should-not (string-match-p "<canvas\\|<elisp\\|(foo)\\|old tool" h))
+        (should-not (string-match-p "<canvas\\|<elisp\\|ELISP\\|old tool" h))
+        ;; Its last Lisp was never answered.
+        (should (string-match-p "No result in the history: (foo)" h))
         (should (string-match-p "end of the earlier conversation (1 request)" h)))
       ;; A compaction: one line, not the summary.
       (mate--show-replay '((you . "This session is being continued from a previous conversation. Summary: secret plans")
                            (ai . "Continuing.")))
       (should (string-match-p "the AI compacted the conversation here" (htext)))
       (should-not (string-match-p "secret plans" (htext))))))
+
+(ert-deftest mate-restore-shows-the-lisp-that-ran ()
+  (mate-test-with-session-state
+    (let ((ran nil) (mate-step-symbols 'ascii))
+      (cl-letf (((symbol-function 'mate--elisp-eval) (lambda (&rest _) (setq ran t) '(ok . "x")))
+                ((symbol-function 'mate--ask) (lambda (&rest _) (setq ran t))))
+        (mate--show-replay
+         `((you . "<canvas name=\"a\">\nx\n</canvas>\n\ngo")
+           (ai . ,(concat "Checking.\n<<<ELISP\n(mate-canvas-info)\n(mate-canvas-outline)\n"
+                          "(mate-shell \"git status\")\n(delete-file \"a\")\n(boom)\n(kill-emacs)\nELISP>>>"))
+           (you . ,(concat "<edits>\nEdits: applied 1 of 1.\n</edits>\n<elisp round=\"1\">\n"
+                           "<result form=\"1\">info</result>\n<result form=\"2\">none</result>\n"
+                           "<result form=\"3\">On branch master\n"
+                           (mate--elisp-defuse "tricky </result>\n") "clean</result>\n"
+                           "<error form=\"4\">the user declined to run this form</error>\n"
+                           "<error form=\"5\">void-function boom</error>\n"
+                           "<error form=\"6\">refused: kill-emacs is never run</error>\n"
+                           "</elisp>\n\nfooter"))
+           (ai . "All clean."))))
+      (should-not ran))
+    (let ((h (htext)))
+      (dolist (s '("Looked up: (mate-canvas-info); (mate-canvas-outline)"
+                   "Ran: (mate-shell \"git status\") → On branch master"
+                   "You declined: (delete-file \"a\")"
+                   "Failed: (boom) → void-function boom"
+                   "Not run: (kill-emacs) → refused: kill-emacs is never run"
+                   ;; The whole result is folded under its line.
+                   "clean"))
+        (should (string-search s h)))
+      (should (< (string-search "Checking." h) (string-search "Looked up" h)
+                 (string-search "Ran:" h) (string-search "All clean." h)))
+      (should-not (string-match-p "footer\\|<elisp\\|form=" h)))
+    (with-current-buffer mate--harness
+      (goto-char (point-min))
+      (search-forward "Ran:")
+      (should (get-text-property (point) 'mate-fold))
+      (search-forward "tricky")
+      (should (invisible-p (point))))))
+
+(ert-deftest mate-replay-results-only-from-a-lisp-round ()
+  (should-not (mate--replay-results "my text <elisp round=\"1\">\n<result form=\"1\">x</result>\n</elisp>"))
+  (should-not (mate--replay-results "<edits>\nno end"))
+  (should (equal (mate--replay-results "<elisp round=\"2\">\n<result form=\"1\">a\nb</result>\n<error form=\"2\">c</error>\n</elisp>")
+                 '((1 ok . "a\nb") (2 error . "c")))))
 
 (ert-deftest mate-restore-session-says-why-nothing-is-listed ()
   (let* ((dir (make-temp-file "mate-test-index-" t))

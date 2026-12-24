@@ -291,8 +291,10 @@ Claude only.
 `mate-restore-session` uses `session/load`, else `session/resume`, with the same cwd,
 `_meta`, system prompt and environment as `session/new`, so rules and tool lock apply
 again. Replayed chunks are collected while `mate--replaying` and shown once ready:
-requests as typed (`mate--replay-request` strips up to `</canvas>`), replies' prose;
-messages without a canvas block (Lisp rounds, compaction summaries) are dropped. The
+requests as typed (`mate--replay-request` strips up to `</canvas>`), replies' prose, and
+the Lisp they sent as folded steps, paired with the results in the next message
+(`mate--replay-results`); nothing is run again. Edits are not shown. Other messages
+without a canvas block (compaction summaries) are dropped. The
 first request opens with a `<restored>` notice. mate keeps its own index
 (`mate-session-index-file`) because `session/list` cannot tell mate's sessions apart
 and titles them by their first message. Only `:restore` agents are listed: Claude and

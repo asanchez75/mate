@@ -4396,13 +4396,77 @@ compaction, which gives `compacted'."
       (setq s (string-trim s))
       (unless (string-empty-p s) s)))))
 
+(defun mate--replay-results (text)
+  "Return the Lisp results in TEXT, a replayed user message, or nil.
+Each is (I ok . RESULT) or (I error . MESSAGE), I being the number of
+its form.  Only a message mate made of an ELISP round holds any: it
+starts with the <elisp> block, after <edits> if there were edits."
+  (let* ((s (string-trim-left text))
+         (pos (if (string-prefix-p "<edits>\n" s)
+                  (let ((end (string-search "</edits>\n" s)))
+                    (and end (+ end (length "</edits>\n"))))
+                0))
+         out)
+    (when (and pos (eql pos (string-match "<elisp round=\"[0-9]+\">\n" s pos)))
+      (setq pos (match-end 0))
+      ;; Results have their closing tags defused (`mate--elisp-defuse'),
+      ;; so the first closing tag is the block's own.
+      (while (and pos (eql pos (string-match "<\\(result\\|error\\) form=\"\\([0-9]+\\)\">" s pos)))
+        (let* ((tag (match-string 1 s))
+               (i (string-to-number (match-string 2 s)))
+               (beg (match-end 0))
+               (close (format "</%s>\n" tag))
+               (end (string-search close s beg)))
+          (when end
+            (push (cons i (cons (if (equal tag "result") 'ok 'error) (substring s beg end))) out))
+          (setq pos (and end (+ end (length close))))))
+      (nreverse out))))
+
+(defun mate--show-replayed-lisp (forms results)
+  "Show FORMS, the Lisp of a replayed reply, as steps; nothing is run.
+RESULTS is what `mate--replay-results' found in the next message.  The
+steps read like the live ones, but the history does not say whether you
+were asked, so neither do they."
+  (let* ((i 0) looked
+         (flush (lambda ()
+                  (when looked
+                    (mate--step 'lookup (concat "Looked up: " (string-join (nreverse looked) "; ")))
+                    (setq looked nil)))))
+    (dolist (src forms)
+      (cl-incf i)
+      (let* ((res (cdr (assq i results)))
+             (out (cdr res))
+             (line (string-replace "\n" " " src))
+             (short (truncate-string-to-width line 70 nil nil "…"))
+             (form (ignore-errors (car (read-from-string src)))))
+        (if (and res form (mate--elisp-safe-p form))
+            (push (truncate-string-to-width line 60 nil nil "…") looked)
+          (funcall flush)
+          (pcase-let ((`(,kind . ,what)
+                       (cond ((null res) '(declined . "No result in the history"))
+                             ((eq (car res) 'ok) '(done . "Ran"))
+                             ((equal out "the user declined to run this form")
+                              '(declined . "You declined"))
+                             ((string-match-p "\\`\\(?:refused:\\|cannot read the form:\\)" out)
+                              '(fail . "Not run"))
+                             (t '(fail . "Failed")))))
+            (mate--step-folded
+             kind
+             (concat what ": " short
+                     (if (and res (not (eq kind 'declined)))
+                         (concat " → " (truncate-string-to-width
+                                        (car (split-string out "\n")) 80 nil nil "…"))
+                       ""))
+             (mate--fold-details src nil out))))))
+    (funcall flush)))
+
 (defun mate--show-replay (turns)
   "Show TURNS, a restored session's history oldest first, in the harness.
-Each request as typed, each reply as mate shows one (prose; blocks
-left out).  Rounds of Lisp results show only the AI's words."
-  (let ((n 0))
+Each request as typed, each reply as mate shows one: its prose, then
+the Lisp it sent with the results found in the next message."
+  (let ((n 0) turn)
     (mate--say "-- the earlier conversation:" 'shadow)
-    (dolist (turn turns)
+    (while (setq turn (pop turns))
       (pcase (car turn)
         ('you
          (let ((req (mate--replay-request (cdr turn))))
@@ -4419,7 +4483,11 @@ left out).  Rounds of Lisp results show only the AI's words."
          (let ((prose (mate--tidy-prose (mate--prose (cdr turn)))))
            (unless (string-empty-p prose)
              (mate--say "")
-             (mate--say (mate--reply-text prose) mate--ai-reply-faces))))))
+             (mate--say (mate--reply-text prose) mate--ai-reply-faces)))
+         (when-let ((forms (mate--parse-elisp (cdr turn))))
+           (mate--show-replayed-lisp
+            forms (and (eq (car-safe (car turns)) 'you)
+                       (mate--replay-results (cdar turns))))))))
     (mate--say "")
     (mate--say (format "-- end of the earlier conversation (%d request%s)" n (if (= n 1) "" "s"))
                'shadow)))
