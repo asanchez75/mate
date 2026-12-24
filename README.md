@@ -103,7 +103,7 @@ itself (`mate-auto-continue`, at most `mate-auto-continue-max` times in a row).
 | `Up` / `Down`, `M-p` / `M-n` | Request history |
 | `C-c C-c` | Cancel the request; when idle, clear the prompt (also answers `n`) |
 | `C-c C-y` | Toggle safe/yolo mode |
-| `C-c C-n` | New conversation |
+| `C-c C-n` | New conversation, in an emptied harness (your draft stays) |
 | `C-c C-r` | Restore an earlier conversation |
 | `C-c C-t` | Show the conversation as a tree and go back to any point |
 | `C-c C-a` | Switch AI |

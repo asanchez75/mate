@@ -1189,12 +1189,35 @@ browse from anywhere."
         ;; The session is lost, then a new one starts: one notice.
         (mate--fail "request" "boom")
         (mate--start (lambda () (cl-incf ran)))
-        ;; C-c C-n has its own message: no second notice.
+        (should (= 1 (mate-test--count "new session: the AI has forgotten the earlier conversation"
+                                       (htext))))
+        ;; C-c C-n has its own message: no notice.
         (mate-new-session)
         (mate--start (lambda () (cl-incf ran)))
         (should (= ran 3))
-        (should (= 1 (mate-test--count "new session: the AI has forgotten the earlier conversation"
-                                       (htext))))))))
+        (should-not (string-search "forgotten" (htext)))))))
+
+(ert-deftest mate-new-session-empties-the-harness-but-keeps-the-draft ()
+  (mate-test-with-loop
+    (cl-letf (((symbol-function 'mate--stop-client) #'ignore))
+      (mate-test--ask-ai "first request")
+      (mate-test--answer requests "Looking.\n<<<ELISP\n(copy-file \"a.txt\" \"c.txt\")\nELISP>>>")
+      ;; Not while the AI works: nothing is lost by a slip.
+      (should-error (mate-new-session) :type 'user-error)
+      (should (string-search "first request" (mate-test--harness-text)))
+      (mate-test--answer requests "Done.")
+      (goto-char (point-max))
+      (insert "a draft\nof two lines")
+      (mate-new-session)
+      (should (string-match-p "\\`  \\. new session: the AI starts fresh with your next request\n[^\n]*\\$ a draft\nof two lines\\'"
+                              (mate-test--harness-text)))
+      (should (equal (mate-test--input) "a draft\nof two lines"))
+      ;; The history of your requests stays, and the next one works.
+      (should (equal mate--history '("first request")))
+      (setq mate--session "s2" mate--state 'ready)
+      (mate-send)
+      (mate-test--answer requests "Again.")
+      (should (string-match-p "> a draft of two lines\n\n\\* Again\\." (mate-test--harness-text))))))
 
 ;;;; Session list and restore
 

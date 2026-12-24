@@ -4351,12 +4351,16 @@ read them again.  Only AIs whose entry in
 
 (defun mate-new-session ()
   "Make the AI forget this conversation, including old copies of the canvas.
-The harness stays open; the next request starts a fresh session."
+The harness is emptied too, except for what you are typing; the next
+request starts a fresh session."
   (interactive)
   (when mate--busy (user-error "Still working; C-c C-c cancels"))
   (mate--stop)
   ;; This message says it all: no "forgotten" notice at the next start.
   (setq mate--outcome nil mate--session-lost nil)
+  (mate--unsay (and (buffer-live-p mate--harness)
+                    (with-current-buffer mate--harness (point-min)))
+               (mate--said-end))
   (mate--say "-- new session: the AI starts fresh with your next request" 'shadow)
   (force-mode-line-update t))
 
