@@ -71,7 +71,7 @@ Install one, log in once with its own program, and select it with `C-c C-a`
 | `codex` | `npm install -g @agentclientprotocol/codex-acp` | `codex` | read-only mode |
 | `agy` | Antigravity's `agy` | `agy` | mate refusing each tool request |
 | `opencode` | [opencode](https://opencode.ai) | `opencode auth login` | an agent with every permission denied |
-| `pi` | `npm install -g pi-acp` and pi | `pi`, then `/login` | `--no-tools` |
+| `pi` | pi and `npm install -g https://github.com/asanchez75/pi-acp/releases/download/v0.0.37-cursors.1/pi-acp-0.0.37-cursors.1.tgz`<br>This is a [fork of `pi-acp`](https://github.com/asanchez75/pi-acp/releases), used because the official package (0.0.36) cannot go back to an earlier point of a conversation, which `mate-tree` needs. | `pi`, then `/login` | `--no-tools` |
 
 - [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) needs
   Node.js 22+, or use a standalone build from its releases page (keep its `claude`
