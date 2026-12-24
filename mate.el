@@ -3083,10 +3083,9 @@ touch these lines."
   "Evaluate FORMS (strings) of ELISP round ROUND in CANVAS.
 SCOPE is the request's scope: lines the canvas helpers return are
 recorded in a lazy one.  Return a plist: :text, the <elisp> block for
-the AI; :report, one line per form for the harness; :asked, the forms
-that needed a y/n; :masked, the lines masked in the results; :acted,
-non-nil when a form that changes files ran."
-  (let* ((i 0) (asked 0) (masked 0) (acted nil) parts report looked
+the AI; :asked, the forms that needed a y/n; :masked, the lines masked
+in the results."
+  (let* ((i 0) (asked 0) (masked 0) (acted nil) parts looked
          (mate--elisp-scope scope)
          ;; Consecutive lookups are said on one line, in order with the rest.
          (flush (lambda ()
@@ -3103,21 +3102,17 @@ non-nil when a form that changes files ran."
              (res
               (cond
                ((eq (car read) 'error)
-                (push (format "%d. %s  (cannot be read)" i short) report)
                 (funcall flush)
                 (mate--step 'fail (format "Could not read the AI's Lisp: %s" short))
                 (cons 'error (format "cannot read the form: %s" (cadr read))))
                ((mate--elisp-safe-p form)
-                (push (format "%d. %s  (lookup, ran at once)" i short) report)
                 (push (truncate-string-to-width (string-replace "\n" " " src) 60 nil nil "…") looked)
                 (mate--elisp-eval canvas form))
                ((setq fn (mate--elisp-mentions form mate--elisp-refused-functions))
-                (push (format "%d. %s  (refused: %s)" i short fn) report)
                 (funcall flush)
                 (mate--step 'fail (format "Not run, never allowed (%s): %s" fn short))
                 (cons 'error (format "refused: %s is never run" fn)))
                ((and (setq act (mate--elisp-act-what form)) acted)
-                (push (format "%d. %s  (refused: a second form that changes files or buffers)" i short) report)
                 (funcall flush)
                 (mate--step 'fail (format "Not run, one action per reply: %s" short))
                 (cons 'error "refused: only one form that changes files, buffer text or runs programs runs per reply; send this one in your next reply, after you have seen the result of the first"))
@@ -3133,9 +3128,6 @@ non-nil when a form that changes files ran."
                        (declined (and (eq (car r) 'error) mate--guard-declined
                                       (equal (cdr r) mate--guard-declined))))
                   (mate--note-opened shown)
-                  (push (format "%d. %s  (%s)" i short
-                                (if declined "you declined it" "ran in yolo mode"))
-                        report)
                   (when act (mate--after-acting canvas))
                   (let ((out (car (mate--mask-output (cdr r)))))
                     (mate--step-folded
@@ -3188,7 +3180,6 @@ non-nil when a form that changes files ran."
                            (r (progn (when act (setq acted t))
                                      (mate--elisp-eval canvas form t))))
                       (mate--note-opened shown)
-                      (push (format "%d. %s  (you approved it)" i short) report)
                       (mate--unsay from to)
                       (when act (mate--after-acting canvas))
                       (let ((out (car (mate--mask-output (cdr r)))))
@@ -3201,7 +3192,6 @@ non-nil when a form that changes files ran."
                                  (truncate-string-to-width (car (split-string out "\n")) 80 nil nil "…"))
                          (mate--fold-details src warns out)))
                       r)
-                  (push (format "%d. %s  (you declined it)" i short) report)
                   (mate--unsay from to)
                   (mate--step-folded 'declined (format "You declined: %s" short)
                                      (mate--fold-details src warns nil))
@@ -3214,7 +3204,7 @@ non-nil when a form that changes files ran."
     (funcall flush)
     (list :text (format "<elisp round=\"%d\">\n%s\n</elisp>" round
                         (string-join (nreverse parts) "\n"))
-          :report (nreverse report) :asked asked :masked masked :acted acted)))
+          :asked asked :masked masked)))
 
 (defun mate--note-opened (before)
   "Record the canvas window's buffer if a form just changed it from BEFORE.

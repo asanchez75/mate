@@ -1501,7 +1501,7 @@ was freed.  No agent is started."
             (mate--asking nil) (mate--turn 0) (mate--session-lost nil)
             (mate--started nil) (mate--last-activity nil) (mate--tick-timer nil) (mate--last-done nil)
             (mate--tree nil) (mate--tree-here nil) (mate--tree-tips nil) (mate--tree-moved nil)
-            (mate--agent-forks t) (mate--greeting nil)
+            (mate--agent-forks t) (mate--greeting nil) (mate--user-shell nil)
             (mate--harness (let ((eshell-buffer-name " *mate-test-harness*")
                                  (eshell-banner-message ""))
                              (save-window-excursion (eshell t)))))
@@ -3111,6 +3111,188 @@ the project ask before the form runs, with the reason shown."
     (should (equal (cadr (should-error (mate-toggle-yolo) :type 'user-error))
                    "Open the harness first (M-x mate)"))
     (should-not mate-yolo)))
+
+;;;; When something goes wrong
+
+(ert-deftest mate-view-approval-ends-with-the-session ()
+  "Your yes to sending files holds for one session only."
+  (mate-test-with-loop
+    (let ((mate--attachments nil) (mate--view-approved nil) (mate--agent-prompt-caps nil)
+          (mate-view-enabled t) (mate-agent 'claude)
+          (look "Looking.\n<<<ELISP\n(mate-view-file \"page.png\")\nELISP>>>"))
+      (let ((coding-system-for-write 'no-conversion))
+        (write-region mate-test--png nil (concat dir "page.png") nil 'silent))
+      (cl-letf (((symbol-function 'mate--stop-client) #'ignore))
+        (dolist (end (list #'ignore #'mate-new-session
+                           (lambda () (setq mate--client 'old) (mate-switch-agent 'codex))
+                           (lambda () (mate--agent-gone "killed"))))
+          (funcall end)
+          (setq mate--session "a-session" mate--client nil asked nil)
+          (mate-test--ask-ai "describe page.png")
+          (mate-test--answer requests look)
+          (should (= 1 (length asked)))
+          (should (string-match-p "\\`Send page.png" (car asked)))
+          (should mate--view-approved)
+          (mate-test--answer requests "Done."))))))
+
+(ert-deftest mate-start-refused-by-the-agent-says-why-and-can-be-retried ()
+  "The agent runs but refuses to start a session, as when a login expired."
+  (dolist (refused '("initialize" "session/new"))
+    (mate-test-with-session-state
+      (let ((mate-agent 'claude) (refuse t) (sent nil))
+        (cl-letf (((symbol-function 'acp-send-request)
+                   (lambda (&rest args)
+                     (let ((method (map-elt (plist-get args :request) :method)))
+                       (push method sent)
+                       (if (and refuse (equal method refused))
+                           (funcall (plist-get args :on-failure) '((message . "Authentication required")))
+                         (unless (equal method "session/prompt")
+                           (funcall (plist-get args :on-success) '((sessionId . "s1")))))))))
+          (mate--dispatch (current-buffer) "q")
+          (should-not (member "session/prompt" sent))
+          (should-not (or mate--busy mate--client mate--session mate--state))
+          (should (string-search (format "x %s failed: Authentication required" refused) (htext)))
+          (should-not (string-search "session is gone" (htext)))
+          (setq refuse nil)
+          (mate--dispatch (current-buffer) "q")
+          (should (equal (car sent) "session/prompt"))
+          (should (equal mate--session "s1"))
+          (should-not (string-search "forgotten" (htext))))
+        (mate--stop-ticking)))))
+
+(ert-deftest mate-start-shuts-down-an-old-client-first ()
+  (mate-test-with-session-state
+    (let ((mate-agent 'claude) (stopped nil))
+      (mate-test-with-fake-acp
+        (cl-letf (((symbol-function 'mate--stop-client) (lambda (c) (push c stopped))))
+          (setq mate--client 'old)
+          (mate--start #'ignore)
+          (should (equal stopped '(old)))
+          (should-not (eq mate--client 'old))
+          (should (eq mate--state 'ready))
+          (setq mate--client nil))))))
+
+(ert-deftest mate-restore-session-picked-from-the-list-leaves-the-running-ai ()
+  (mate-test-with-loop
+    (let* ((mate-agents '((one :command ("sh") :restore t) (two :command ("sh") :restore t)
+                          (no :command ("sh"))))
+           (mate-agent 'one) (stopped nil) (restored nil) (offered nil)
+           (entry (lambda (id agent) (list :id id :agent agent :cwd "/tmp/" :started 0 :used 0
+                                           :canvas "/mate-test-none/x.org" :request (concat "ask " id))))
+           (all (list (funcall entry "a" 'one) (funcall entry "b" 'no) (funcall entry "c" 'two))))
+      (setq mate--client 'running mate--outcome '("Edits: applied 1 of 1."))
+      (cl-letf (((symbol-function 'mate--index-read) (lambda () all))
+                ((symbol-function 'mate--stop-client) (lambda (c) (push c stopped)))
+                ((symbol-function 'mate--start)
+                 (lambda (then &optional restore) (setq restored restore) (funcall then)))
+                ((symbol-function 'completing-read)
+                 (lambda (_p coll &rest _)
+                   (setq offered (all-completions "" coll))
+                   (seq-find (lambda (c) (string-search "ask c" c)) offered))))
+        (call-interactively #'mate-restore-session))
+      ;; Only what can be restored is offered, in the order of the list.
+      (should (= 2 (length offered)))
+      (should (string-search "ask a" (car offered)))
+      (should (eq restored (nth 2 all)))
+      (should (equal stopped '(running)))
+      (should (eq mate-agent 'two))
+      (should-not mate--busy)
+      ;; What belonged to the conversation left behind is not carried over.
+      (should-not (or mate--outcome mate--session-lost))
+      (should (string-search "/mate-test-none/x.org" (mate-test--harness-text))))))
+
+(ert-deftest mate-restore-session-that-fails-leaves-mate-usable ()
+  (mate-test-with-session-state
+    (let ((mate-agents '((fake :command ("sh") :restore t))) (mate-agent 'fake)
+          (mate--replaying nil) (mate--replay nil) (mate--restored-pending nil)
+          (entry '(:id "old" :agent fake :cwd "/tmp/" :started 0 :used 0
+                   :canvas "/mate-test-none/x.org" :request "q")))
+      (cl-letf (((symbol-function 'acp-send-request)
+                 (lambda (&rest args)
+                   (if (equal (map-elt (plist-get args :request) :method) "initialize")
+                       (funcall (plist-get args :on-success) '((agentCapabilities (loadSession . t))))
+                     ;; Part of the history came before the failure.
+                     (push '(you . "half") mate--replay)
+                     (funcall (plist-get args :on-failure) '((message . "Session not found")))))))
+        (mate-restore-session entry))
+      (should (string-search "x session/load failed: Session not found" (htext)))
+      (should-not (string-search "restored:" (htext)))
+      (should-not (or mate--busy mate--client mate--session mate--replaying mate--replay
+                      mate--restored-pending))
+      ;; Refused, with nothing changed.
+      (let ((mate--busy t)) (should-error (mate-restore-session entry) :type 'user-error))
+      (let ((mate--harness nil)) (should-error (mate-restore-session entry) :type 'user-error))
+      (should-error (mate-restore-session nil) :type 'user-error))))
+
+(ert-deftest mate-tree-unusable-or-late-answers-move-nothing ()
+  (mate-test-with-tree
+    (let ((here mate--tree-here) (one (mate-test--node "one")))
+      (cl-flet ((stayed () (and (eq mate--tree-here here) (equal mate--session "test-session")
+                                (not mate--tree-moved))))
+        ;; An answer without a session.
+        (mate--tree-go one)
+        (funcall (plist-get (car requests) :on-success) '((other . 1)))
+        (should (stayed))
+        (should-not mate--busy)
+        (should (string-search "the AI gave no session" (mate-test--harness-text)))
+        ;; The request cannot be sent at all.
+        (cl-letf (((symbol-function 'acp-send-request) (lambda (&rest _) (error "Broken pipe"))))
+          (mate--tree-go one))
+        (should (stayed))
+        (should-not mate--busy)
+        (should (string-search "Broken pipe" (mate-test--harness-text)))
+        ;; Answers that come once that agent was left are ignored.
+        (mate--tree-go one)
+        (let ((text (mate-test--harness-text)))
+          (setq mate--client nil)
+          (funcall (plist-get (car requests) :on-success) '((sessionId . "late")))
+          (funcall (plist-get (car requests) :on-failure) '((message . "late")))
+          (should (stayed))
+          (should (equal text (mate-test--harness-text))))))))
+
+(ert-deftest mate-bang-interrupted-failed-and-long-output ()
+  (mate-test-with-loop
+    (cl-flet ((bang (line) (goto-char (point-max)) (insert line) (mate-send)))
+      (cl-letf (((symbol-function 'eshell-eval-command) (lambda (&rest _) (signal 'quit nil))))
+        (bang "!sleep 100"))
+      (should (string-search "! interrupted with C-g" (mate-test--harness-text)))
+      (should (string-search "; interrupted with C-g)" (car mate--user-shell)))
+      (cl-letf (((symbol-function 'eshell-eval-command) (lambda (&rest _) (error "No way"))))
+        (bang "!nope"))
+      (should (string-search "! failed: No way" (mate-test--harness-text)))
+      ;; Only the end of a long output is shown, cut at a line.
+      (let ((mate-shell-show-chars 20))
+        (bang "!*seq 1000 1100")
+        (should (string-match-p "^\\[\\.\\.\\. [0-9]+ earlier chars not shown \\.\\.\\.\\]\n109[0-9]\n\\(?:.*\n\\)*1100$"
+                                (mate-test--harness-text)))
+        (should-not (string-match-p "^1000$" (mate-test--harness-text))))
+      ;; The AI gets the last few commands.
+      (dotimes (i 6) (bang (format "!(+ 700 %d)" i)))
+      (should (= mate--user-shell-max-entries (length mate--user-shell)))
+      (should (string-search "705" (car (last mate--user-shell))))
+      (should-not mate--busy))))
+
+(ert-deftest mate-canvas-outline-knows-each-format ()
+  (pcase-dolist (`(,name ,mode ,text ,outline)
+                 '(("n.org" nil "* One\ntext * no\n** Two\n" "1: * One\n3: ** Two")
+                   ("n.md" nil "# One\n#no\n## Two\n" "1: # One\n3: ## Two")
+                   ("n.yml" nil "a:\n  b: 1\nc: 2\n" "1: a:\n3: c: 2")
+                   ("n.el" emacs-lisp-mode ";;; One\n;; no\n;;;; Two\n" "1: ;;; One\n3: ;;;; Two")
+                   ("n.org" nil "no heading\n" "(no headings)")
+                   ("n.txt" nil "* One\n" "(no outline for fundamental-mode)")))
+    (with-temp-buffer
+      (rename-buffer (concat "mate-test-outline-" name) t)
+      ;; The name decides when the mode does not.
+      (setq buffer-file-name (concat "/mate-test-none/" name))
+      (when mode (funcall mode))
+      (insert text)
+      (should (equal (mate-canvas-outline) outline))
+      (set-buffer-modified-p nil)
+      (setq buffer-file-name nil)))
+  (with-temp-buffer
+    (org-mode)
+    (dotimes (i 250) (insert (format "* h%d\n" i)))
+    (should (= 200 (length (split-string (mate-canvas-outline) "\n"))))))
 
 (provide 'mate-tests)
 ;;; mate-tests.el ends here
