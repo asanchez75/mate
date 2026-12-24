@@ -171,7 +171,9 @@ Requests start with `❯`, replies with `●`. Each step gets a line:
 | `–` | declined |
 
 An answered question folds to one line ending in `▸`; `TAB` unfolds it. Code blocks are
-fontified with their language's major mode (`mate-code-colors`). Set
+fontified with their language's major mode (`mate-code-colors`). Bold, italics, inline
+code, headings, lists, quotes and web links are shown without their Markdown markers;
+`RET` or a click opens a link. To see the raw text, set `mate-render-markdown` to nil. Set
 `mate-step-symbols` to `ascii` if your font lacks these symbols.
 
 The mode line shows the AI, the mode and the state: `working 23s, last output 12s

@@ -1102,7 +1102,8 @@ tables that do not parse cleanly are returned unchanged."
                    (while (and lines (string-match-p "\\`[ \t]*|" (car lines)))
                      (push (pop lines) block))
                    (setq block (nreverse block))
-                   (push (or (ignore-errors (mate--table block width))
+                   (push (or (when-let ((table (ignore-errors (mate--table block width))))
+                               (propertize table 'mate-table t))
                              (string-join block "\n"))
                          out)))
                 (t (push line out)))))
@@ -1188,6 +1189,165 @@ no mode (`mate--code-mode'), keeps its plain text."
               (when lines (push (propertize (pop lines) 'face 'shadow) out))))))
       (string-join (nreverse out) "\n"))))
 
+;;;; Markdown text in replies (display only)
+
+(defcustom mate-render-markdown t
+  "Non-nil: show the Markdown of the AI's replies as formatted text.
+Bold, italics, inline code, headings, lists, quotes and web links are
+shown without their markers.  Only the display changes: the AI is sent
+nothing different.  Tables are laid out whatever this is."
+  :type 'boolean)
+
+(defvar-keymap mate-link-map
+  :doc "Keys on a web link in the AI's replies."
+  "RET" #'mate-open-link
+  "C-c C-o" #'mate-open-link
+  "<mouse-2>" #'mate-open-link
+  "<follow-link>" 'mouse-face)
+
+(defun mate-open-link (&optional event)
+  "Open the web link at point, or the one clicked in EVENT."
+  (interactive (list last-nonmenu-event))
+  (when (mouse-event-p event) (mouse-set-point event))
+  (let ((url (get-text-property (point) 'mate-url)))
+    (if url (browse-url url) (user-error "No link here"))))
+
+(defun mate--replace-spans (re text fn)
+  "Return TEXT with each match of RE replaced by what FN returns.
+FN is called with the match data set, and TEXT; nil leaves the first
+character of the match as it is and searches on after it."
+  (let ((pos 0) (done 0) out)
+    (while (and (< pos (length text)) (string-match re text pos))
+      (let* ((beg (match-beginning 0)) (end (match-end 0))
+             (new (save-match-data (funcall fn text))))
+        (if (not new)
+            (setq pos (1+ beg))
+          (push (substring text done beg) out)
+          (push new out)
+          (setq pos end done end))))
+    (if out (apply #'concat (nreverse (cons (substring text done) out))) text)))
+
+(defun mate--add-face (s face)
+  "Return a copy of the string S with FACE added under its own faces."
+  (let ((s (copy-sequence s)))
+    (add-face-text-property 0 (length s) face t s)
+    s))
+
+(defun mate--emphasis (text size face)
+  "Return TEXT with words between SIZE asterisks shown in FACE instead.
+The asterisks must hug the words and stand at their edges, so 2*3*4,
+2**3 and *.el stay as they are; those of inline code do not count."
+  (mate--replace-spans
+   ;; In ***both***, bold takes the outer two and leaves *both*.
+   (if (= size 2)
+       "\\*\\*\\(\\(?:[^ \t]\\|[^ \t].*?[^ \t]\\)\\*?\\)\\*\\*"
+     "\\*\\([^ \t]\\|[^ \t].*?[^ \t]\\)\\*")
+   text
+   (lambda (text)
+     (let* ((beg (match-beginning 0)) (end (match-end 0))
+            (in (match-string 1 text))
+            (before (and (> beg 0) (aref text (1- beg))))
+            (after (and (< end (length text)) (aref text end)))
+            (code (lambda (i) (get-text-property i 'mate-code text))))
+       (and (not (funcall code beg)) (not (funcall code (1- end)))
+            (not (and before (string-match-p "[[:alnum:]_*\\/]" (string before))
+                      ;; Chinese and Japanese put no space around bold.
+                      (or (= size 1) (< before #x2e80))))
+            (not (and after (string-match-p "[[:alnum:]_*/]" (string after))
+                      (or (= size 1) (< after #x2e80))))
+            (or (= size 2)
+                (and (not (string-search "*" (mate--without-code in)))
+                     (or (funcall code (1+ beg))
+                         (string-match-p "\\`[[:alnum:]\"'(“«¿¡]" in))
+                     (or (funcall code (- end 2))
+                         (string-match-p "[[:alnum:]\"').!?:…”»]\\'" in))))
+            (mate--add-face in face))))))
+
+(defun mate--without-code (s)
+  "Return S without its inline code (text marked `mate-code')."
+  (let ((i 0) out)
+    (while (< i (length s))
+      (let ((next (next-single-property-change i 'mate-code s (length s))))
+        (unless (get-text-property i 'mate-code s) (push (substring s i next) out))
+        (setq i next)))
+    (apply #'concat (nreverse out))))
+
+(defun mate--render-spans (line)
+  "Return LINE with its inline Markdown shown as faces.
+Code comes first, so that what it holds is never read as Markdown."
+  (let* ((line (mate--replace-spans
+                "\\(`+\\)\\([^`]\\|[^`].*?[^`]\\)\\1\\(?:[^`]\\|\\'\\)" line
+                (lambda (text)
+                  (let ((beg (match-beginning 0)) (end (match-end 0))
+                        (tail (+ (match-end 2) (- (match-end 1) (match-beginning 1))))
+                        (code (match-string 2 text)))
+                    (unless (and (> beg 0) (memq (aref text (1- beg)) '(?` ?\\)))
+                      ;; `` `x` `` has spaces only to hold the backticks off.
+                      (when (string-match "\\` \\(`.*\\|.*`\\) \\'" code)
+                        (setq code (match-string 1 code)))
+                      (concat (propertize code 'face 'font-lock-constant-face 'mate-code t)
+                              (substring text tail end)))))))
+         ;; Only web addresses: the text of another link (a file and its
+         ;; line) would hide where it points.
+         (line (mate--replace-spans
+                "!?\\[\\([^][\n]+\\)\\](\\(https?://[^() \t\n]*\\(?:([^() \t\n]*)[^() \t\n]*\\)*\\))" line
+                (lambda (text)
+                  (unless (get-text-property (match-beginning 0) 'mate-code text)
+                    (let ((url (substring-no-properties (match-string 2 text))))
+                      (propertize (mate--add-face (match-string 1 text) 'link)
+                                  'mate-url url 'help-echo url 'mouse-face 'highlight
+                                  'keymap mate-link-map)))))))
+    (mate--emphasis (mate--emphasis line 2 'bold) 1 'italic)))
+
+(defun mate--render-line (line)
+  "Return LINE, outside code blocks and tables, with its Markdown shown.
+A list item or a quote gets a `mate-hang' property: the columns its
+wrapped lines are indented by (see `mate--say')."
+  (cond
+   ;; A rule: * * * or - - -.
+   ((string-match-p "\\`[ \t]*\\([-*_]\\)\\(?:[ \t]*\\1\\)\\{2,\\}[ \t]*\\'" line) line)
+   ((string-match "\\` \\{0,3\\}#\\{1,6\\}[ \t]+\\(.*?\\)\\(?:[ \t]+#+\\)?[ \t]*\\'" line)
+    (mate--add-face (mate--render-spans (match-string 1 line)) 'bold))
+   ((string-match "\\` \\{0,3\\}\\(>[> ]*\\)" line)
+    (let* ((rest (substring line (match-end 0)))
+           (bar (apply #'concat (make-list (cl-count ?> (match-string 1 line)) "▌ "))))
+      (propertize (mate--add-face (concat bar (mate--render-spans rest)) 'shadow)
+                  'mate-hang (length bar))))
+   ((string-match "\\`\\([ \t]*\\)\\([-*+]\\|[0-9]+[.)]\\)[ \t]+" line)
+    (let* ((rest (substring line (match-end 0)))
+           (mark (match-string 2 line))
+           (head (concat (match-string 1 line)
+                         (if (string-match-p "[0-9]" mark) mark "•") " ")))
+      (propertize (concat head (mate--render-spans rest))
+                  'mate-hang (string-width head))))
+   (t (mate--render-spans line))))
+
+(defun mate--render-inline (text)
+  "Return TEXT with its Markdown shown as formatted text; only for display.
+Fenced code blocks and tables are returned unchanged.  Nothing changes
+when `mate-render-markdown' is nil."
+  (if (not mate-render-markdown)
+      text
+    (let (fence)
+      (mapconcat (lambda (line)
+                   (cond ((get-text-property 0 'mate-table (concat line " ")) line)
+                         ((string-match-p "\\`[ \t]*```" line)
+                          (setq fence (not fence))
+                          line)
+                         ((or fence (string-match-p "\\`[ \t]*|" line)) line)
+                         (t (mate--render-line line))))
+                 (split-string text "\n") "\n"))))
+
+(defun mate--reply-text (prose)
+  "Return PROSE, the AI's words, marked and formatted for the harness."
+  (let ((shown (mate--render-inline
+                (mate--color-code-blocks
+                 (mate--render-tables prose (mate--harness-width))))))
+    ;; A table starts on its own line, or its first row would be shifted.
+    (if (and (string-prefix-p "|" prose) (not (string-prefix-p "|" shown)))
+        (concat (string-trim-right (mate--mark 'ai)) "\n" shown)
+      (concat (mate--mark 'ai) shown))))
+
 (defun mate--harness-width ()
   "Return the usable text width of the harness window, or 80."
   (let ((w (and (buffer-live-p mate--harness) (get-buffer-window mate--harness t))))
@@ -1210,17 +1370,13 @@ CANVAS-NAME, if given, is named in the report of the applied edits.
 OUTSIDE is the number of applied edits that fell outside the selection."
   (let* ((where (if canvas-name (format " in %s" canvas-name) ""))
          (prose (mate--tidy-prose (mate--prose reply)))
-         (shown (mate--color-code-blocks (mate--render-tables prose (mate--harness-width))))
          (applied (length (car result)))
          (skipped (cdr result)))
     (append
      (unless (string-empty-p prose)
        ;; A blank line, then the AI's words.
        (list (cons "" nil)
-             (cons (if (and (string-prefix-p "|" prose) (not (string-prefix-p "|" shown)))
-                       (concat (string-trim-right (mate--mark 'ai)) "\n" shown)
-                     (concat (mate--mark 'ai) shown))
-                   mate--ai-reply-faces)))
+             (cons (mate--reply-text prose) mate--ai-reply-faces)))
      (cond
       ((and (null blocks) (string-match-p "<<<<<<<\\|>>>>>>> REPLACE" reply))
        (list (mate--step-line 'fail "The reply had an incomplete edit block; nothing was applied")))
@@ -1525,6 +1681,18 @@ Return the position where TEXT starts."
                 (dolist (f (if (and (consp face) (not (keywordp (car face)))) face (list face)))
                   (when f (add-face-text-property 0 n f t indent)))
                 (put-text-property 0 (length s) 'wrap-prefix indent s)
+                ;; List items and quotes wrap under their own text.
+                (let ((i 0))
+                  (while (< i (length s))
+                    (let ((next (next-single-property-change i 'mate-hang s (length s)))
+                          (hang (get-text-property i 'mate-hang s)))
+                      (when hang
+                        (put-text-property
+                         i next 'wrap-prefix
+                         (concat indent (apply #'propertize (make-string hang ?\s)
+                                               (text-properties-at 0 indent)))
+                         s))
+                      (setq i next))))
                 ;; A message's later lines sit under its text too, as in
                 ;; Claude Code; only on screen, so a copy has no spaces.
                 (let ((nl (string-search "\n" s)))
@@ -3284,10 +3452,7 @@ happened to the edits is noted for the next request."
                       (string-trim (replace-regexp-in-string mate--elisp-re "" (mate--prose reply))))))
           (unless (string-empty-p prose)
             (mate--say "")
-            (mate--say (concat (mate--mark 'ai)
-                               (mate--color-code-blocks
-                                (mate--render-tables prose (mate--harness-width))))
-                       mate--ai-reply-faces))
+            (mate--say (mate--reply-text prose) mate--ai-reply-faces))
           (when blocks
             (let ((result (mate--apply canvas blocks scope)))
               (dolist (line (mate--summary "" blocks result (buffer-name canvas) mate--outside-count))
@@ -4254,10 +4419,7 @@ left out).  Rounds of Lisp results show only the AI's words."
          (let ((prose (mate--tidy-prose (mate--prose (cdr turn)))))
            (unless (string-empty-p prose)
              (mate--say "")
-             (mate--say (concat (mate--mark 'ai)
-                                (mate--color-code-blocks
-                                 (mate--render-tables prose (mate--harness-width))))
-                        mate--ai-reply-faces))))))
+             (mate--say (mate--reply-text prose) mate--ai-reply-faces))))))
     (mate--say "")
     (mate--say (format "-- end of the earlier conversation (%d request%s)" n (if (= n 1) "" "s"))
                'shadow)))

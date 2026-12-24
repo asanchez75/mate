@@ -2013,6 +2013,102 @@ faces are also put in `font-lock-face', which it shows instead."
   (let ((mate-code-colors-max-chars 5))
     (should-not (get-text-property 1 'face (mate--color-code "(defun f ())" 'emacs-lisp-mode)))))
 
+;;;; Markdown text in replies
+
+(defun mate-test--face-at (needle s)
+  "Return the faces, as a list, of NEEDLE's first character in S."
+  (ensure-list (get-text-property (string-search needle s) 'face s)))
+
+(ert-deftest mate-inline-emphasis-and-code ()
+  (let ((r (mate--render-inline "**tl;dr:** run `M-x leia-open`, *then* **see `*leia*` now**.")))
+    (should (equal (substring-no-properties r) "tl;dr: run M-x leia-open, then see *leia* now."))
+    (should (memq 'bold (mate-test--face-at "tl;dr" r)))
+    (should (memq 'font-lock-constant-face (mate-test--face-at "M-x" r)))
+    (should (memq 'italic (mate-test--face-at "then" r)))
+    ;; Code inside bold is both.
+    (should (memq 'bold (mate-test--face-at "*leia*" r)))
+    (should (memq 'font-lock-constant-face (mate-test--face-at "*leia*" r)))
+    (should-not (mate-test--face-at " run" r)))
+  (dolist (c '(("***both***" . "both")
+               ("`a` and `b`" . "a and b")
+               ("`` `x` ``" . "`x`")
+               ("(**a**), **b**: *c*." . "(a), b: c.")
+               ("这是**粗体**文字" . "这是粗体文字")))
+    (should (equal (substring-no-properties (mate--render-inline (car c))) (cdr c)))))
+
+(ert-deftest mate-inline-leaves-what-is-not-markdown ()
+  (dolist (text '("2*3*4 and 2**3**4 and 2 * 3 * 4"
+                  "snake_case_name and __init__"
+                  "*.el and *.py" "src/*.el, tests/*.el" "*.el,*.py"
+                  "f(*args, **kwargs) and g(*args, **kwargs)"
+                  "a ** b ** c" "\\*not\\*" "**open" "`open" "``x`" "" "---" "* * *" "#hashtag" "-5"
+                  "[mate.el](mate.el:12)" "[x](javascript:y)" "a[1](2)"))
+    (should (equal (substring-no-properties (mate--render-inline text)) text)))
+  ;; What code holds is never read as Markdown.
+  (dolist (code '("**a**" "*a* [b](http://c.d)" "# x" "a_b"))
+    (should (equal (substring-no-properties (mate--render-inline (format "See `%s`." code)))
+                   (format "See %s." code)))))
+
+(ert-deftest mate-inline-headings-lists-and-quotes ()
+  (let ((r (mate--render-inline
+            "## A `b` title ##\n\n- one\n  * **two**\n10. ten\n> said\n>> twice")))
+    (should (equal (split-string (substring-no-properties r) "\n")
+                   '("A b title" "" "• one" "  • two" "10. ten" "▌ said" "▌ ▌ twice")))
+    (should (memq 'bold (mate-test--face-at "A b" r)))
+    (should (memq 'bold (mate-test--face-at "two" r)))
+    (should (memq 'shadow (mate-test--face-at "said" r)))
+    (dolist (c '(("one" . 2) ("two" . 4) ("ten" . 4) ("said" . 2)))
+      (should (eql (get-text-property (string-search (car c) r) 'mate-hang r) (cdr c))))))
+
+(ert-deftest mate-inline-links-open-web-addresses-only ()
+  (let* ((r (mate--render-inline "See [the **doc**](https://a.b/x_(y)?q=*1*) now."))
+         (at (string-search "the" r)) opened)
+    (should (equal (substring-no-properties r) "See the doc now."))
+    (should (memq 'link (mate-test--face-at "the" r)))
+    ;; The address stays visible on hover.
+    (should (equal (get-text-property at 'help-echo r) "https://a.b/x_(y)?q=*1*"))
+    (should (eq (lookup-key (get-text-property at 'keymap r) (kbd "RET")) #'mate-open-link))
+    (with-temp-buffer
+      (insert r)
+      (cl-letf (((symbol-function 'browse-url) (lambda (url &rest _) (setq opened url))))
+        (goto-char (point-min))
+        (should-error (mate-open-link) :type 'user-error)
+        (search-forward "the")
+        (mate-open-link)))
+    (should (equal opened "https://a.b/x_(y)?q=*1*"))))
+
+(ert-deftest mate-reply-text-leaves-code-blocks-and-tables-alone ()
+  (let ((mate-step-symbols 'ascii))
+    (should (equal (substring-no-properties
+                    (mate--reply-text "**a**\n```\n- **b** `c`\n# d\n```\n- e"))
+                   "* a\n```\n- **b** `c`\n# d\n```\n• e"))
+    ;; A cell's code is already unwrapped: it is not read a second time.
+    (should (string-match-p
+             "│ \\*x\\* and \\*\\*y\\*\\*$"
+             (substring-no-properties
+              (mate--reply-text "| a | b |\n|---|---|\n| 1 | `*x*` and `**y**` |"))))
+    ;; Turned off, the text is raw, but tables are still laid out.
+    (let ((mate-render-markdown nil))
+      (should (equal (substring-no-properties (mate--reply-text "- **a** `b`")) "* - **a** `b`"))
+      (should (string-match-p "┼" (mate--reply-text mate-test--table))))))
+
+(ert-deftest mate-inline-shows-in-the-harness ()
+  (mate-test-with-harness
+    (mate--say (mate--reply-text "Intro **strong**\n- an item\nplain") mate--ai-reply-faces)
+    (goto-char (point-min))
+    (search-forward "Intro ")
+    ;; Its own face first, then the reply's; font-lock keeps both.
+    (should (equal (get-text-property (point) 'face) (cons 'bold mate--ai-reply-faces)))
+    (should (equal (get-text-property (point) 'font-lock-face) (cons 'bold mate--ai-reply-faces)))
+    ;; Wrapped lines of an item go under its text, past the bullet, and
+    ;; keep the reply's background.
+    (search-forward "• an")
+    (let ((wrap (get-text-property (point) 'wrap-prefix)))
+      (should (equal (substring-no-properties wrap) "    "))
+      (should (memq 'mate-ai-reply (get-text-property 3 'face wrap))))
+    (search-forward "plain")
+    (should (equal (get-text-property (1- (point)) 'wrap-prefix) "  "))))
+
 (ert-deftest mate-code-mode-is-a-file-mode-only ()
   ;; The fence name comes from the AI: it must never pick a minor mode
   ;; or any other function.
