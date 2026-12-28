@@ -1566,7 +1566,7 @@ was freed.  No agent is started."
             (mate--last-sent nil) (mate--busy nil)
             (mate--state 'ready) (mate--client nil) (mate--session "test-session")
             (mate--cancelled nil) (mate--round 0) (mate--read-chars 0) (mate--text "")
-            (mate--confirmed nil) (mate--outcome nil)
+            (mate--confirmed nil) (mate--outcome nil) (mate--sites-allowed nil)
             (mate--asking nil) (mate--turn 0) (mate--session-lost nil)
             (mate--started nil) (mate--last-activity nil) (mate--tick-timer nil) (mate--last-done nil)
             (mate--tree nil) (mate--tree-here nil) (mate--tree-tips nil) (mate--tree-moved nil)
@@ -3424,16 +3424,15 @@ it in the canvas window, not in the harness, which stays selected."
         (should (file-exists-p (concat dir "a.txt")))))))
 
 (ert-deftest mate-yolo-asks-before-forms-it-cannot-follow ()
-  "Code that runs later, mate's own settings, secrets and paths outside
-the project ask before the form runs, with the reason shown."
+  "Code that runs later, mate's own settings and secrets ask before the
+form runs, with the reason shown."
   (dolist (case '(("(run-at-time 1 nil #'ignore)" . "code to run later")
                   ("(setq mate-elisp-safe-functions nil)" . "touches mate itself")
                   ("(add-to-list 'after-save-hook #'ignore)" . "changes a hook")
                   ("(getenv \"HOME\")" . "environment")
                   ("(file-exists-p \"~/.ssh/id_rsa\")" . "secret location")
                   ("(file-exists-p \".env\")" . "secret location")
-                  ("(file-exists-p \"/etc/hostname\")" . "outside the project")
-                  ("(file-exists-p \"../x\")" . "outside the project")))
+                  ("(eval '(+ 1 2))" . "hides what it runs")))
     (mate-test-with-loop
       (let ((mate-yolo t))
         (insert "go")
@@ -3451,6 +3450,144 @@ the project ask before the form runs, with the reason shown."
       (mate-send)
       (mate-test--answer requests "X.\n<<<ELISP\n(with-temp-buffer (insert-file-contents \"a.txt\") (buffer-size))\nELISP>>>")
       (should-not asked))))
+
+(defun mate-test--yolo-questions (canvas form &optional answer)
+  "Run FORM in CANVAS as yolo mode does; return its questions, oldest first.
+Each question gets ANSWER.  A form that asks before it runs gives its reason."
+  (let ((why (mate--yolo-reason form)) (questions nil))
+    (if why (list why)
+      (cl-letf (((symbol-function 'mate--ask)
+                 (lambda (prompt &rest _) (push prompt questions) answer))
+                ((symbol-function 'mate--step) #'ignore)
+                ((symbol-function 'mate--step-folded) #'ignore))
+        (mate--elisp-eval canvas form nil t))
+      (nreverse questions))))
+
+(defmacro mate-test-with-yolo-project (&rest body)
+  "Run BODY with `canvas', a.txt of the project folder `proj' in `dir'.
+`outside' is a folder beside the project."
+  (declare (indent 0))
+  `(mate-test-with-dir
+     (let* ((proj (concat dir "proj/")) (outside (concat dir "outside/"))
+            (mate--sites-allowed nil) (make-backup-files nil) (canvas nil))
+       (make-directory proj) (make-directory outside)
+       (write-region "one\n" nil (concat proj "a.txt") nil 'silent)
+       (write-region "two\n" nil (concat proj "b.txt") nil 'silent)
+       (write-region "out\n" nil (concat outside "o.txt") nil 'silent)
+       (setq canvas (find-file-noselect (concat proj "a.txt")))
+       (cl-letf (((symbol-function 'mate--project-root) (lambda (_c) proj)))
+         (unwind-protect (progn ,@body)
+           (dolist (b (buffer-list))
+             (when (string-prefix-p dir (or (buffer-file-name b) ""))
+               (with-current-buffer b (set-buffer-modified-p nil))
+               (kill-buffer b))))))))
+
+(ert-deftest mate-yolo-opening-and-reading-any-file-runs ()
+  (mate-test-with-yolo-project
+    (dolist (form `((find-file-noselect "b.txt")
+                    (find-file-noselect "new.txt")
+                    (find-file-noselect ,(concat outside "o.txt"))
+                    (with-temp-buffer (insert-file-contents ,(concat outside "o.txt")))
+                    (directory-files ,outside)
+                    (progn (defun mate-test-zz () 1) (funcall #'mate-test-zz) (apply #'+ '(1 2)))
+                    (insert "<p>see and/or</p> https://example.org")
+                    (write-region "x" nil "fresh.txt")))
+      ;; `mate-' names ask; this one is the test's own.
+      (setq form (cl-subst 'zz-mate-test 'mate-test-zz form))
+      (should (equal (cons form nil) (cons form (mate-test--yolo-questions canvas form)))))))
+
+(ert-deftest mate-yolo-changes-outside-the-project-ask ()
+  (mate-test-with-yolo-project
+    (dolist (form `((write-region "x" nil ,(concat outside "n.txt"))
+                    (with-current-buffer (find-file-noselect ,(concat outside "o.txt"))
+                      (insert "z") (save-buffer))
+                    (copy-file "b.txt" ,outside)
+                    (make-directory ,(concat outside "d"))
+                    (make-symbolic-link "b.txt" ,(concat outside "l"))))
+      (let ((q (mate-test--yolo-questions canvas form)))
+        (should (= 1 (length q)))
+        (should (string-match-p "outside the project" (car q)))))
+    (should (equal (directory-files outside nil "\\`[a-z]") '("o.txt")))))
+
+(ert-deftest mate-yolo-secret-files-ask-however-they-are-named ()
+  (mate-test-with-yolo-project
+    (make-directory (concat outside ".ssh"))
+    (write-region "KEY" nil (concat outside ".ssh/id_rsa") nil 'silent)
+    (make-symbolic-link (concat outside ".ssh/id_rsa") (concat proj "sneaky"))
+    (dolist (form `((find-file-noselect (concat ,outside ".s" "sh/id_rsa"))
+                    (find-file-noselect "sneaky")
+                    (with-temp-buffer (insert-file-contents-literally "sneaky"))
+                    (copy-file "sneaky" "k.txt")
+                    (mate-shell "cat sneaky")
+                    (mate-shell "cat *")))
+      (should (equal (list form 1)
+                     (list form (length (mate-test--yolo-questions canvas form))))))
+    (should-not (mate-test--yolo-questions canvas '(mate-shell "ls *")))))
+
+(ert-deftest mate-yolo-losing-text-asks ()
+  "Overwriting an open file, saving an emptied one, killing unsaved text."
+  (mate-test-with-yolo-project
+    (dolist (case '(((write-region "gone" nil "a.txt") . "overwrite")
+                    ((append-to-file "x" nil "b.txt") . "append to")
+                    ((progn (erase-buffer) (save-buffer)) . "nothing in it")))
+      (let ((q (mate-test--yolo-questions canvas (car case))))
+        (should (= 1 (length q)))
+        (should (string-match-p (cdr case) (car q)))))
+    (should (equal "one\n" (with-temp-buffer (insert-file-contents (concat proj "a.txt"))
+                                             (buffer-string))))
+    (let ((draft (generate-new-buffer "zz-draft")))
+      (unwind-protect
+          (progn
+            (with-current-buffer draft (insert "typed"))
+            (should (string-match-p "in no file"
+                                    (car (mate-test--yolo-questions canvas '(kill-buffer "zz-draft")))))
+            (should (buffer-live-p draft))
+            ;; A buffer the form itself made is its own to kill.
+            (should-not (mate-test--yolo-questions
+                         canvas '(with-current-buffer (generate-new-buffer "zz-own")
+                                   (insert "x") (kill-buffer)))))
+        (when (buffer-live-p draft) (kill-buffer draft))))))
+
+(ert-deftest mate-yolo-asks-once-per-website ()
+  (mate-test-with-yolo-project
+    (cl-letf (((symbol-function 'zz-open) (lambda (url) (list 'opened url))))
+      (let ((mate-yolo-web-functions '((zz-open . 0))))
+        (cl-flet ((ask (url answer) (length (mate-test--yolo-questions canvas `(zz-open ,url) answer))))
+          ;; A no is not remembered; a yes is, for that host only.
+          (should (= 1 (ask "https://example.org/a" nil)))
+          (should (= 1 (ask "https://example.org/a" t)))
+          (should (= 0 (ask "https://www.Example.org/b?q=1" t)))
+          (should (= 1 (ask "https://docs.example.org/" t)))
+          (should (= 1 (ask "https://example.org.evil.net/" nil)))
+          (should (= 1 (ask "https://example.org@evil.net/" nil))))
+        (should-not (advice-member-p 'mate--guard 'zz-open)))))
+  ;; Switching the mode forgets them.
+  (mate-test-with-harness
+    (let ((mate-yolo nil) (mate--sites-allowed '("example.org")))
+      (mate-toggle-yolo)
+      (should-not mate--sites-allowed))))
+
+(ert-deftest mate-yolo-runs-several-actions-in-one-reply ()
+  (dolist (yolo '(t nil))
+    (mate-test-with-loop
+      (let ((mate-yolo yolo))
+        (insert "go")
+        (mate-send)
+        (mate-test--answer requests "Go.\n<<<ELISP\n(write-region \"1\" nil \"one.txt\")\n(write-region \"2\" nil \"two.txt\")\nELISP>>>")
+        (should (file-exists-p (concat dir "one.txt")))
+        (should (eq yolo (file-exists-p (concat dir "two.txt"))))))))
+
+(ert-deftest mate-yolo-stops-at-the-first-action-that-fails ()
+  (mate-test-with-loop
+    (let ((mate-yolo t))
+      (insert "go")
+      (mate-send)
+      (setq yn nil)
+      (mate-test--answer requests "Go.\n<<<ELISP\n(delete-file \"a.txt\")\n(write-region \"2\" nil \"two.txt\")\nELISP>>>")
+      (should (= 1 (length asked)))
+      (should-not (file-exists-p (concat dir "two.txt")))
+      (should (string-match-p "<error form=\"2\">not run: a form before it"
+                              (mate-test--sent-text (car requests)))))))
 
 (ert-deftest mate-the-ai-cannot-switch-the-mode ()
   (mate-test-with-loop
@@ -3477,12 +3614,25 @@ the project ask before the form runs, with the reason shown."
 (ert-deftest mate-command-read-only-p-cases ()
   (dolist (yes '(("ls" "-la") ("rg" "-n" "foo") ("git" "status") ("git" "log" "--oneline")
                  ("git" "-c" "color.ui=false" "diff") ("git" "config" "--list")
-                 ("/bin/sh" "-c" "rg -n 'def train' src") ("find" "." "-name" "*.el")))
+                 ("/bin/sh" "-c" "rg -n 'def train' src") ("find" "." "-name" "*.el")
+                 ("git" "--no-pager" "symbolic-ref" "HEAD") ("git" "branch" "-a")
+                 ("git" "ls-tree" "--name-only" "-z" "HEAD" "--" "x") ("git" "stash" "list")
+                 ("date") ("sed" "-n" "1,5p" "x") ("sort" "x")
+                 ("sh" "-c" "git log --oneline | head -3") ("sh" "-c" "ls x 2>/dev/null && echo ok")
+                 ("sh" "-c" "grep -n 'a|b;c' x 2>&1 | wc -l")))
     (should (mate--command-read-only-p (car yes) (cdr yes))))
   (dolist (no '(("rm" "-rf" "x") ("python" "x.py") ("rg" "--pre" "sh" "x")
                 ("git" "push") ("git" "-c" "core.pager=sh" "log") ("git" "diff" "--output=x")
                 ("git" "config" "user.name" "x") ("find" "." "-delete")
-                ("sh" "-c" "ls; rm x") ("sh" "-c" "ls > out") ("sh" "-c" "cat $(echo x)")))
+                ("sh" "-c" "ls; rm x") ("sh" "-c" "ls > out") ("sh" "-c" "cat $(echo x)")
+                ("git" "branch" "-D" "x") ("git" "branch" "new") ("git" "symbolic-ref" "HEAD" "x")
+                ("git" "stash") ("git" "tag" "v1") ("git" "checkout" ".")
+                ("sort" "-o" "x" "x") ("uniq" "x" "out") ("date" "-s" "10:00")
+                ("sed" "-i" "s/a/b/" "x") ("sed" "-n" "w out" "x") ("sed" "s/a/b/e" "x")
+                ("env") ("./ls") ("curl" "https://example.org") ("cat" "~/.ssh/id_rsa")
+                ("sh" "-c" "ls | sh") ("sh" "-c" "ls & rm x") ("sh" "-c" "ls && rm x")
+                ("sh" "-c" "ls >/dev/null2") ("sh" "-c" "ls\nrm x") ("sh" "-c" "cat .en[v]")
+                ("sh" "-c" "cat ~/.*/id_rsa") ("sh" "-c" "grep -r KEY ~") ("sh" "-c" "cd ~ && rg KEY")))
     (should-not (mate--command-read-only-p (car no) (cdr no)))))
 
 (ert-deftest mate-network-forms-are-labelled ()

@@ -230,9 +230,10 @@ request, instead of waiting for you to type one.  At most
   "Non-nil: yolo mode; nil: safe mode, the default.
 In safe mode every ELISP form that is not a lookup is shown and needs
 your y/n.  In yolo mode such forms run without asking, except when they
-delete, overwrite, run a program other than a read-only one, use the
-network, drop unsaved changes, read or write outside the canvas's
-project or in a secret location, set up code to run later, hide the
+delete, move or overwrite files, lose unsaved text, save a file with
+most of its text gone, run a program that does more than read, visit a
+website for the first time, change files outside the canvas's project,
+read a file that may hold secrets, set up code to run later, hide the
 code they run, or touch mate's own settings: those still ask, before the
 form runs or when it gets there.  Yolo is a guardrail against the AI's
 mistakes, not a sandbox: text the AI reads can carry instructions, and
@@ -444,6 +445,10 @@ in it: the first file of each session asks you y/n."
   "Files for the next message to the agent, newest first.
 Each is (LABEL KIND BLOCK): LABEL names the file (and pages), KIND is
 `image' or `pdf', BLOCK the ACP content block.")
+
+(defvar mate--sites-allowed nil
+  "Hosts you let the AI's Lisp visit in yolo mode in this session.
+Switching the mode, or a new session, clears it.")
 
 (defvar mate--view-approved nil
   "Non-nil once you agreed, in this session, to send files to the AI.")
@@ -2907,7 +2912,7 @@ A session that existed is marked lost (see `mate--session-lost')."
         mate--outcome nil mate--user-shell nil
         mate--cancelled nil mate--round 0 mate--read-chars 0
         mate--rules-pending nil mate--prompt-text nil
-        mate--view-approved nil mate--agent-prompt-caps nil
+        mate--view-approved nil mate--sites-allowed nil mate--agent-prompt-caps nil
         mate--restored-pending nil mate--session-cwd nil
         mate--replaying nil mate--replay nil mate--replay-cursors nil
         mate--replay-message nil
@@ -3597,9 +3602,10 @@ showing it; with none, FN runs with the selection unchanged."
 The new mode applies from the next form the AI sends."
   (interactive)
   (unless (buffer-live-p mate--harness) (user-error "Open the harness first (M-x mate)"))
-  (setq mate-yolo (not mate-yolo))
+  (setq mate-yolo (not mate-yolo)
+        mate--sites-allowed nil)
   (mate--say (if mate-yolo
-                 "-- yolo mode: the AI's Lisp runs without asking, except deletes, overwrites, programs, network, unsaved changes, files outside the project or secret ones, and code that runs later; C-c C-y switches back"
+                 "-- yolo mode: the AI's Lisp runs without asking, except to delete, move or overwrite, lose unsaved text, run programs that do more than read, change files outside the project, read secrets, set up code to run later, or visit a website for the first time; C-c C-y switches back"
                "-- safe mode: every form that is not a lookup asks first")
              (if mate-yolo 'warning 'shadow))
   (message "mate: %s mode" (if mate-yolo "yolo" "safe"))
@@ -3608,8 +3614,8 @@ The new mode applies from the next form the AI sends."
 (defconst mate--elisp-hidden-functions
   '(run-at-time run-with-timer run-with-idle-timer timer-set-function
     add-hook remove-hook advice-add advice-remove add-function remove-function
-    defun defmacro defalias fset defvar-local
-    eval funcall apply intern intern-soft read read-from-string
+    defmacro defalias fset
+    eval intern intern-soft read read-from-string
     load load-file load-library require-theme byte-compile native-compile)
   "Functions that make code run later, or hide the code that runs.
 In yolo mode a form that mentions one asks: the checks made while a
@@ -3619,10 +3625,13 @@ through code built at run time.")
 (defconst mate--secret-path-re
   (concat "\\(?:\\`\\|/\\)"
           "\\(?:\\.ssh\\|\\.gnupg\\|\\.aws\\|\\.azure\\|\\.kube\\|\\.docker\\|\\.password-store"
-          "\\|\\.authinfo\\|\\.netrc\\|\\.pgpass\\|\\.env\\|id_rsa\\|id_ed25519\\|id_ecdsa\\|credentials\\)"
+          "\\|\\.authinfo\\|\\.netrc\\|\\.pgpass\\|\\.env\\|id_rsa\\|id_ed25519\\|id_ecdsa\\|\\.?credentials"
+          "\\|\\.git-credentials\\|\\.npmrc\\|\\.pypirc\\|\\.my\\.cnf\\|auth\\.json\\|keyrings"
+          "\\|\\.mozilla\\|google-chrome\\|chromium\\|\\.[a-z_]*_history\\)"
           "\\(?:\\'\\|[/.]\\)"
-          "\\|\\.\\(?:pem\\|key\\|p12\\|pfx\\|gpg\\)\\'")
-  "Paths that hold secrets: in yolo mode a form naming one asks.")
+          "\\|\\.config/gh\\(?:\\'\\|/\\)\\|\\`/proc/[^/]+/environ"
+          "\\|\\.\\(?:pem\\|key\\|p12\\|pfx\\|gpg\\|kdbx\\)\\'")
+  "Paths that hold secrets: in yolo mode reading or naming one asks.")
 
 (declare-function project-root "project" (project))
 (declare-function project-current "project" (&optional maybe-prompt directory))
@@ -3648,22 +3657,13 @@ through code built at run time.")
       (error nil))
     acc))
 
-(defun mate--path-concern (token root dir)
-  "Return why TOKEN, a word of a string in a form, needs a y/n, or nil.
-ROOT is the project root, DIR the canvas folder for relative names."
-  (cond
-   ((string-match-p mate--secret-path-re token)
-    (format "names a secret location (%s)" token))
-   ((and (> (length token) 1)
-         (string-match-p "\\`\\(?:~\\|/\\|\\.\\./\\)\\|/\\.\\./\\|\\`\\.\\.\\'" token)
-         (not (file-remote-p token))
-         (not (string-prefix-p (file-name-as-directory root)
-                               (file-name-as-directory (expand-file-name token dir)))))
-    (format "names a path outside the project (%s)" token))))
+(defun mate--secret-word (text)
+  "Return the first word of TEXT that names a secret location, or nil."
+  (seq-find (lambda (word) (string-match-p mate--secret-path-re word))
+            (split-string text "[ \t\n\r'\"=:,;()|&<>]+" t)))
 
-(defun mate--yolo-reason (form canvas)
-  "Return why FORM must ask in yolo mode before it runs, or nil.
-CANVAS gives the project and the folder of relative names."
+(defun mate--yolo-reason (form)
+  "Return why FORM must ask in yolo mode before it runs, or nil."
   (let ((fn nil) (mate-sym nil) (hook nil) (secret nil))
     (condition-case nil
         (cl-labels ((walk (x)
@@ -3688,79 +3688,374 @@ CANVAS gives the project and the folder of relative names."
      (mate-sym (format "it touches mate itself (%s)" mate-sym))
      (hook (format "it changes a hook (%s)" hook))
      (secret (format "it reads the environment or stored passwords (%s)" secret))
-     (t
-      (let ((root (mate--project-root canvas))
-            (dir (buffer-local-value 'default-directory canvas)))
-        (catch 'found
-          (dolist (s (mate--form-strings form))
-            (dolist (tok (split-string s "[ \t\n\r'\"=:,;()|&<>]+" t))
-              (let ((why (mate--path-concern tok root dir)))
-                (when why (throw 'found (concat "it " why))))))
-          nil))))))
+     ((setq secret (seq-some #'mate--secret-word (mate--form-strings form)))
+      (format "it names a secret location (%s)" secret)))))
 
-;;;;; Checks made while a yolo form runs
+;;;;; Programs that only read
 
 (defvar mate--guarding nil
   "Non-nil while a yolo form runs: `mate--guards' then ask.")
 
-(defconst mate--read-only-programs '("ls" "pwd" "which" "wc" "head" "tail" "cat" "grep" "rg")
-  "Programs a yolo form may run without asking, with their arguments
-checked by `mate--command-read-only-p'.")
+(defconst mate--read-only-programs
+  '("ls" "pwd" "which" "wc" "head" "tail" "cat" "tac" "nl" "grep" "egrep" "fgrep" "rg"
+    "echo" "printf" "true" "false" "test" "[" "date" "sort" "uniq" "cut" "tr" "column"
+    "fold" "paste" "join" "comm" "cmp" "diff" "stat" "file" "du" "df" "tree"
+    "basename" "dirname" "realpath" "readlink" "md5sum" "sha1sum" "sha256sum"
+    "whoami" "id" "uname" "uptime" "free" "ps" "jq" "sed" "find")
+  "Programs a yolo form may run without asking.
+`mate--read-only-refused' says with which arguments they do more.")
+
+(defconst mate--read-only-refused
+  '(("rg" . "\\`--\\(?:pre\\|hostname-bin\\)")
+    ("sort" . "\\`-[a-zA-Z]*[oT]\\|\\`--[ot]\\|\\`--co")
+    ("tree" . "\\`-[a-zA-Z]*[oR]\\|\\`--output")
+    ("tail" . "\\`-[a-zA-Z0-9]*[fF]\\|\\`--f\\|\\`--retry")
+    ("date" . "\\`-[a-zA-Z]*s\\|\\`--s")
+    ("file" . "\\`-[a-zA-Z]*C\\|\\`--comp")
+    ("ps" . "\\`[a-zA-Z]*e")
+    ("jq" . "env\\|ENV")
+    ("find" . "\\`-\\(?:exec\\|execdir\\|ok\\|okdir\\|delete\\|fprint0?\\|fprintf\\|fls\\)\\'"))
+  "Alist of (PROGRAM . REGEXP): arguments with which it is not read-only.
+They write files, run programs, never end or show the environment.")
 
 (defconst mate--git-read-only
   '("status" "log" "diff" "show" "rev-parse" "ls-files" "blame" "cat-file"
-    "for-each-ref" "show-ref" "merge-base" "rev-list" "describe" "shortlog" "grep")
-  "Git subcommands a yolo form may run without asking.")
+    "for-each-ref" "show-ref" "merge-base" "rev-list" "describe" "shortlog" "grep"
+    "ls-tree" "diff-index" "diff-tree" "diff-files" "name-rev" "check-ignore"
+    "check-attr" "count-objects" "cherry" "whatchanged")
+  "Git subcommands a yolo form may run without asking.
+`mate--git-lists-p' knows others, which only read with some arguments.")
 
 (defconst mate--git-safe-config
   '("core.preloadindex" "log.showsignature" "color.ui" "color.diff" "color.status"
     "core.quotepath" "i18n.logoutputencoding" "diff.noprefix")
   "Git `-c' settings that run nothing: Magit passes some on each call.")
 
+(defconst mate--git-safe-options
+  '("--no-pager" "-P" "--literal-pathspecs" "--glob-pathspecs" "--noglob-pathspecs"
+    "--icase-pathspecs" "--no-optional-locks" "--no-replace-objects" "--bare")
+  "Options before a git subcommand that run nothing.")
+
+(defun mate--git-lists-p (sub args)
+  "Non-nil when git SUB, which can also change things, only lists with ARGS."
+  (let ((all (lambda (re) (seq-every-p (lambda (a) (string-match-p re a)) args))))
+    (pcase sub
+      ("config" (seq-some (lambda (a) (member a '("--list" "-l" "--get" "--get-all" "--get-regexp"))) args))
+      ("branch" (funcall all "\\`\\(?:-[avrq]+\\|--\\(?:all\\|remotes\\|list\\|show-current\\|verbose\\|merged\\|no-merged\\|no-color\\|color\\|sort=.*\\|format=.*\\)\\)\\'"))
+      ("tag" (or (null args)
+                 (and (member (car args) '("-l" "--list"))
+                      (not (seq-some (lambda (a) (string-match-p "\\`-[^-]*[dfasmuF]\\|\\`--\\(?:de\\|fo\\|an\\|si\\|me\\|fi\\|lo\\)" a)) args)))))
+      ("remote" (or (funcall all "\\`\\(?:-v\\|--verbose\\)\\'") (equal (car args) "get-url")))
+      ("stash" (member (car args) '("list" "show")))
+      ("worktree" (equal (car args) "list"))
+      ("reflog" (or (null args) (equal (car args) "show")))
+      ("symbolic-ref" (and (= 1 (seq-count (lambda (a) (not (string-prefix-p "-" a))) args))
+                           (seq-every-p (lambda (a) (or (not (string-prefix-p "-" a))
+                                                        (member a '("--short" "-q" "--quiet"))))
+                                        args)))
+      ("update-index" (and args (funcall all "\\`\\(?:-q\\|--refresh\\|--really-refresh\\)\\'"))))))
+
 (defun mate--git-read-only-p (args)
   "Non-nil when git ARGS run a read-only subcommand and no program."
   (let ((ok t) (sub nil))
     (while (and ok args (not sub))
       (let ((a (pop args)))
-        (cond ((member a '("-c")) (let ((kv (pop args)))
-                                    (unless (and kv (member (downcase (car (split-string kv "="))) mate--git-safe-config))
-                                      (setq ok nil))))
+        (cond ((equal a "-c") (let ((kv (pop args)))
+                                (unless (and kv (member (downcase (car (split-string kv "="))) mate--git-safe-config))
+                                  (setq ok nil))))
               ((member a '("-C" "--git-dir" "--work-tree")) (pop args))
-              ((string-prefix-p "--config-env" a) (setq ok nil))
-              ((string-prefix-p "-" a))
+              ((string-match-p "\\`--\\(?:git-dir\\|work-tree\\)=" a))
+              ((string-prefix-p "-" a) (setq ok (member a mate--git-safe-options)))
               (t (setq sub a)))))
-    (and ok
-         (or (member sub mate--git-read-only)
-             (and (equal sub "config")
-                  (seq-some (lambda (a) (member a '("--list" "-l" "--get" "--get-all" "--get-regexp"))) args)))
-         (not (seq-some (lambda (a) (string-match-p "\\`--\\(?:output\\|ext-diff\\|exec\\|open-files-in-pager\\)" a))
-                        args)))))
+    (and ok sub
+         (or (member sub mate--git-read-only) (mate--git-lists-p sub args))
+         (not (seq-some (lambda (a) (string-match-p "\\`--\\(?:out\\|ext-d\\|exec\\|open\\)" a)) args))
+         (not (and (equal sub "grep") (seq-some (lambda (a) (string-prefix-p "-O" a)) args))))))
 
-(defun mate--command-read-only-p (program args)
+(defun mate--sed-read-only-p (args)
+  "Non-nil when sed ARGS only print: no -i, no `w' or `e' command."
+  (let ((script nil) (ok t))
+    (while (and ok args (not script))
+      (let ((a (pop args)))
+        (cond ((member a '("-n" "-E" "-r" "-nE" "-En" "-nr" "-rn")))
+              ((string-prefix-p "-" a) (setq ok nil))
+              (t (setq script a)))))
+    (and ok script
+         ;; GNU sed takes options after the script too.
+         (not (seq-some (lambda (a) (string-prefix-p "-" a)) args))
+         (string-match-p
+          (concat "\\`\\(?:[0-9,$ ]*[pdq=]\\|/[^/]*/[ ]*[pd]\\|/[^/]*/,/[^/]*/[ ]*[pd]"
+                  "\\|s/[^/]*/[^/]*/[gIp0-9]*\\)\\'")
+          script))))
+
+(defun mate--sweeps-home-p (name args dir)
+  "Non-nil when NAME with ARGS, run in DIR, reads files all over your home.
+Such a search would show what the secret files in it hold."
+  (and (or (equal name "rg")
+           (and (member name '("grep" "egrep" "fgrep" "diff"))
+                (seq-some (lambda (a) (string-match-p "\\`-[a-zA-Z0-9]*[rRd]\\|\\`--\\(?:r\\|de\\|di\\)" a)) args)))
+       (let* ((home (file-name-as-directory (file-truename "~")))
+              (folders (seq-filter #'file-directory-p
+                                   (mapcar (lambda (a) (expand-file-name a dir))
+                                           (seq-remove (lambda (a) (string-prefix-p "-" a)) args)))))
+         (seq-some (lambda (f) (string-prefix-p (file-name-as-directory (file-truename f)) home))
+                   (or folders (list dir))))))
+
+(defun mate--reaches-secret-p (name args dir)
+  "Non-nil when NAME with ARGS, run in DIR, reads a secret file by another name.
+That is through a symbolic link, or a pattern such as * that matches it."
+  (unless (or (file-remote-p dir)
+              ;; These show names, not what files hold.
+              (member name '("ls" "stat" "du" "file" "tree" "find" "echo" "printf")))
+    (let ((default-directory (file-name-as-directory dir)))
+      (seq-some (lambda (arg)
+                  (seq-some (lambda (file)
+                              (string-match-p mate--secret-path-re (file-truename file)))
+                            (if (string-match-p "[*?[]" arg)
+                                (ignore-errors (file-expand-wildcards arg t))
+                              (and (file-exists-p arg) (list arg)))))
+                args))))
+
+(defun mate--shell-commands (line)
+  "Return the commands of the shell LINE, each a list of words, or nil.
+nil when LINE is empty or does anything but run plain commands, joined
+by ; && || or |, whose output may go to /dev/null: variables, other
+redirections, substitutions, escapes, the background, and patterns that
+can match hidden files are not understood."
+  (let ((i 0) (n (length line)) (word nil) (pattern nil) words commands)
+    (catch 'unclear
+      (cl-labels ((add (s) (setq word (concat word s)))
+                  (end-word ()
+                    (when word
+                      (when (and pattern (string-match-p "\\(?:\\`\\|/\\)\\(?:\\.[^/]*\\)?[[{]\\|\\(?:\\`\\|/\\)\\.[^/]*[*?]" word))
+                        (throw 'unclear nil))
+                      (push word words))
+                    (setq word nil pattern nil))
+                  (end-command ()
+                    (end-word)
+                    (unless words (throw 'unclear nil))
+                    (push (nreverse words) commands)
+                    (setq words nil))
+                  (at (re) (eql i (string-match re line i))))
+        (while (< i n)
+          (let ((c (aref line i)))
+            (cond
+             ((eq c ?')
+              (let ((end (string-search "'" line (1+ i))))
+                (unless end (throw 'unclear nil))
+                (add (substring line (1+ i) end))
+                (setq i end)))
+             ((eq c ?\")
+              (unless (at "\"[^\"$`\\\\]*\"") (throw 'unclear nil))
+              (add (substring line (1+ i) (1- (match-end 0))))
+              (setq i (1- (match-end 0))))
+             ((memq c '(?\s ?\t)) (end-word))
+             ((and (or (null word) (eq c ?>))
+                   (at "\\(?:[012]?>>?[ \t]*/dev/null\\|&>[ \t]*/dev/null\\|2>&1\\|1>&2\\)\\(?:[] \t;|&]\\|\\'\\)"))
+              (let ((end (match-end 0)))
+                (end-word)
+                (setq i (if (or (= end n) (string-match-p "/dev/null\\'\\|&[12]\\'" (substring line i end)))
+                            (1- end)
+                          (- end 2)))))
+             ((eq c ?\;) (end-command))
+             ((eq c ?|)
+              (end-command)
+              (when (and (< (1+ i) n) (eq (aref line (1+ i)) ?|)) (cl-incf i))
+              (when (and (< (1+ i) n) (eq (aref line (1+ i)) ?&)) (throw 'unclear nil)))
+             ((and (eq c ?&) (< (1+ i) n) (eq (aref line (1+ i)) ?&)) (end-command) (cl-incf i))
+             ((or (memq c '(?$ ?` ?\\ ?\( ?\) ?< ?> ?&)) (< c ?\s) (eq c 127)
+                  (and (null word) (memq c '(?# ?! ?{))))
+              (throw 'unclear nil))
+             (t (when (memq c '(?* ?? ?\[ ?{)) (setq pattern t))
+                (add (string c)))))
+          (cl-incf i))
+        (end-word)
+        (cond (words (end-command))
+              ;; Only ; may end a line.
+              ((not (string-match-p ";[ \t]*\\'" line)) (throw 'unclear nil)))
+        (nreverse commands)))))
+
+(defun mate--shell-read-only-p (line dir)
+  "Non-nil when every command of the shell LINE, run in DIR, only reads."
+  (let ((commands (mate--shell-commands line)))
+    (and commands
+         (seq-every-p (lambda (command)
+                        (if (equal (car command) "cd")
+                            (and (= (length command) 2)
+                                 (not (string-prefix-p "-" (cadr command)))
+                                 (not (mate--secret-word (cadr command)))
+                                 (setq dir (expand-file-name (cadr command) dir)))
+                          (mate--command-read-only-p (car command) (cdr command) dir)))
+                      commands))))
+
+(defun mate--command-read-only-p (program args &optional dir)
   "Non-nil when PROGRAM with ARGS only reads, as far as mate can tell.
-A shell called with -c is read-only when its command line has no
-operator (; & | < > $ ` and newline) and its words are such a command."
-  (let ((name (file-name-nondirectory (or program ""))))
+It runs in DIR, by default the current folder.  A shell called with -c
+is read-only when all the commands of its line are."
+  (let* ((program (or program "")) (name (file-name-nondirectory program))
+         (dir (or dir default-directory)))
     (cond
-     ((and (member name '("sh" "bash" "zsh" "dash" "ksh")) (member "-c" args))
-      (let ((line (cadr (member "-c" args))))
-        (and (stringp line)
-             (not (string-match-p "[;&|<>$`\n\\\\]" line))
-             (let ((words (split-string-and-unquote line)))
-               (and words (mate--command-read-only-p (car words) (cdr words)))))))
+     ;; A program of a project may have any name.
+     ((and (string-search "/" program)
+           (not (string-match-p "\\`/\\(?:usr/\\)?\\(?:local/\\)?bin/[^/]+\\'" program)))
+      nil)
+     ((not (seq-every-p #'stringp args)) nil)
+     ((member name '("sh" "bash" "zsh" "dash" "ksh"))
+      (and (equal (car args) "-c") (stringp (cadr args))
+           (mate--shell-read-only-p (cadr args) dir)))
+     ((seq-some #'mate--secret-word args) nil)
+     ((mate--reaches-secret-p name args dir) nil)
+     ((member args '(("--version") ("version"))) t)
      ((equal name "git") (mate--git-read-only-p args))
+     ((equal name "sed") (mate--sed-read-only-p args))
+     ((equal name "uniq")
+      ;; Its second file is written.
+      (not (cdr (seq-remove (lambda (a) (string-prefix-p "-" a)) args))))
      ((member name mate--read-only-programs)
-      (not (seq-some (lambda (a) (and (stringp a) (string-prefix-p "--pre" a))) args)))
-     ((equal name "find")
-      (not (seq-some (lambda (a) (member a '("-exec" "-execdir" "-ok" "-okdir" "-delete" "-fprint" "-fprint0" "-fprintf" "-fls")))
-                     args))))))
+      (let ((refused (alist-get name mate--read-only-refused nil nil #'equal)))
+        (and (not (and refused (seq-some (lambda (a) (string-match-p refused a)) args)))
+             (not (mate--sweeps-home-p name args dir))))))))
+
+;;;;; Checks made while a yolo form runs
+
+(defvar mate--guard-root nil
+  "Root of the project of the canvas while a yolo form runs.")
+(defvar mate--guard-buffers nil
+  "The buffers there were when the running yolo form started.")
+(defvar mate--guard-temps nil
+  "Temporary files made while the running yolo form runs.")
+
+(defcustom mate-yolo-web-functions '((browse-url . 0) (servo--load . 0))
+  "Alist of (FUNCTION . N): functions whose Nth argument is a URL they open.
+In yolo mode mate asks once per website before one runs.  What it then
+does to show the page is not checked.  Emacs's own functions for the
+web, such as `url-retrieve' and `eww', are always checked and need no
+entry."
+  :type '(alist :key-type function :value-type natnum))
 
 (defun mate--quiet-file-p (file)
-  "Non-nil for FILE that Emacs itself makes and removes while saving:
-backups and auto-save files."
+  "Non-nil for FILE that Emacs itself makes and removes: backups,
+auto-save files, and temporary files of the form that runs."
   (and (stringp file)
        (or (backup-file-name-p file)
-           (auto-save-file-name-p (file-name-nondirectory file)))))
+           (auto-save-file-name-p (file-name-nondirectory file))
+           (member (expand-file-name file) mate--guard-temps))))
+
+(defun mate--state-file-p (file)
+  "Non-nil for FILE where Emacs keeps its own state, such as recent files."
+  (let ((file (expand-file-name file)))
+    (or (seq-some (lambda (var)
+                    (let ((value (and (boundp var) (symbol-value var))))
+                      (and (stringp value) (equal file (expand-file-name value)))))
+                  '(project-list-file recentf-save-file savehist-file save-place-file
+                    tramp-persistency-file-name org-id-locations-file transient-history-file
+                    url-cookie-file url-history-file))
+        (and (bound-and-true-p url-configuration-directory)
+             (file-in-directory-p file url-configuration-directory)))))
+
+(defun mate--outside-p (file)
+  "Non-nil when FILE is outside the project of the canvas."
+  (let ((file (expand-file-name file)))
+    (not (or (null mate--guard-root)
+             (mate--quiet-file-p file)
+             (mate--state-file-p file)
+             (string-prefix-p (file-name-as-directory mate--guard-root)
+                              (file-name-as-directory file))
+             (and (not (file-remote-p file)) (not (file-remote-p mate--guard-root))
+                  (string-prefix-p (file-name-as-directory (file-truename mate--guard-root))
+                                   (file-name-as-directory (file-truename file))))))))
+
+(defun mate--guard-outside (what file)
+  "Return WHAT with FILE, for a question, when FILE is outside the project."
+  (and (stringp file) (mate--outside-p file)
+       (format "%s %s, outside the project" what file)))
+
+(defun mate--guard-secret (what file)
+  "Return WHAT with FILE, for a question, when FILE may hold secrets."
+  (and (stringp file)
+       (let ((file (expand-file-name file)))
+         (and (or (string-match-p mate--secret-path-re file)
+                  (and (not (file-remote-p file))
+                       (string-match-p mate--secret-path-re (file-truename file))))
+              (format "%s %s, which may hold secrets" what file)))))
+
+(defun mate--guard-write (args)
+  "Return what `write-region' with ARGS would do that needs a y/n, or nil.
+Saving a buffer to its own file is fine, unless most of the text is gone."
+  (pcase-let* ((`(,start ,_end ,to ,append ,visit) (append args (make-list 5 nil)))
+               (file (if (stringp visit) visit to)))
+    (when (and (stringp to) (not (and (mate--quiet-file-p to) (eq file to))))
+      (let* ((old (and (file-exists-p file) (or (file-attribute-size (file-attributes file)) 0)))
+             (saving (and visit (null start) buffer-file-name
+                          (equal (expand-file-name file) (expand-file-name buffer-file-name)))))
+        (cond
+         ((mate--state-file-p file) nil)
+         ((and saving old (> old 0) (save-excursion (save-restriction (widen) (goto-char (point-min))
+                                                                      (looking-at-p "[ \t\n\r]*\\'"))))
+          (format "save %s with nothing in it (it holds %d bytes)" file old))
+         ((and saving old (> old 2000) (< (buffer-size) (/ old 5)))
+          (format "save %s with most of its text gone (%d of %d bytes left)" file (buffer-size) old))
+         ((and old (not saving)) (format "%s %s" (if append "append to" "overwrite") file))
+         (t (mate--guard-outside (if old "save" "create") file)))))))
+
+(defun mate--guard-kill (buffer)
+  "Return what killing BUFFER would lose, for a question, or nil."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (cond
+       ((not (buffer-modified-p)) nil)
+       (buffer-file-name (format "kill %s, dropping its unsaved changes" (buffer-name)))
+       ;; Text you may have typed, in no file; not the output of a command.
+       ((and (memq buffer mate--guard-buffers)
+             (not buffer-read-only)
+             (not (string-prefix-p " " (buffer-name)))
+             (or (eq major-mode 'fundamental-mode) (derived-mode-p 'text-mode 'prog-mode))
+             (not (get-buffer-process buffer))
+             (save-excursion (save-restriction (widen) (goto-char (point-min))
+                                               (re-search-forward "[^ \t\n\r]" nil t))))
+        (format "kill %s, whose text is in no file" (buffer-name)))))))
+
+(defun mate--guard-program (program args)
+  "Return what running PROGRAM with ARGS is, for a question, or nil."
+  (unless (mate--command-read-only-p program args)
+    (format "run: %s" (mate--command-text program args))))
+
+(defun mate--guard-host (host)
+  "Return (site . HOST) for HOST, a name or URL to visit, or nil without one."
+  (when (and (stringp host) (not (string-empty-p host)))
+    (cons 'site (string-remove-prefix "www." (downcase host)))))
+
+(declare-function url-host "url-parse" (urlobj))
+(declare-function url-type "url-parse" (urlobj))
+(declare-function url-filename "url-parse" (urlobj))
+
+(defun mate--guard-url (url &optional quiet)
+  "Return what opening URL needs: (site . HOST), or a question, or nil.
+QUIET non-nil: what follows is part of it (see `mate--guards')."
+  (let* ((parsed (cond ((stringp url) (ignore-errors (url-generic-parse-url url)))
+                       (t url)))
+         (host (and parsed (ignore-errors (url-host parsed)))))
+    (cond
+     ((and host (not (string-empty-p host)))
+      (let ((site (mate--guard-host host))) (if quiet (cons 'site-quiet (cdr site)) site)))
+     ((and parsed (equal (url-type parsed) "file"))
+      (or (mate--guard-secret "open" (url-unhex-string (or (url-filename parsed) "")))
+          (and quiet 'quiet))))))
+
+(defun mate--guard-remote (args)
+  "Return a question when a remote file operation, ARGS, opens a new connection."
+  (let* ((file (or (seq-find (lambda (a) (and (stringp a) (file-remote-p a))) (cdr args))
+                   (and (file-remote-p default-directory) default-directory)))
+         (host (and file (file-remote-p file 'host))))
+    ;; What Tramp does for an operation is not checked: the operation was.
+    (if (or (null host)
+            (memq (car args) '(expand-file-name file-remote-p file-name-directory
+                               file-name-nondirectory file-name-as-directory directory-file-name
+                               substitute-in-file-name file-name-case-insensitive-p
+                               unhandled-file-name-directory))
+            (let ((mate--guarding nil)) (file-remote-p file nil t)))
+        'quiet
+      (cons 'site-quiet (downcase host)))))
 
 (defun mate--command-text (program args)
   "Return PROGRAM and ARGS as one line, for a question.
@@ -3794,6 +4089,10 @@ question then shows it another way."
   "Return the question for a shell command that would run in DIR."
   (format "Run this shell command in %s?" (abbreviate-file-name dir)))
 
+(defun mate--guard-none (_args)
+  "Say that a call and those it makes need no check."
+  'quiet)
+
 (defconst mate--guards
   `((delete-file
      . ,(lambda (args) (let ((f (car args)))
@@ -3803,45 +4102,75 @@ question then shows it another way."
                          (unless (mate--quiet-file-p d)
                            (format "delete the folder %s%s" d (if (cadr args) " and all it holds" ""))))))
     (rename-file
-     . ,(lambda (args) (unless (mate--quiet-file-p (cadr args))
+     . ,(lambda (args) (unless (or (mate--quiet-file-p (car args)) (mate--quiet-file-p (cadr args)))
                          (format "move %s to %s" (car args) (cadr args)))))
     (copy-file
-     . ,(lambda (args) (let ((to (cadr args)))
-                         (when (and (nth 2 args) (stringp to) (file-exists-p to)
-                                    (not (file-directory-p to)) (not (mate--quiet-file-p to)))
-                           (format "overwrite %s with a copy of %s" to (car args))))))
-    (write-region
-     . ,(lambda (args) (let ((f (nth 2 args)))
-                         (when (and (stringp f) (file-exists-p f) (not (get-file-buffer f))
-                                    (not (mate--quiet-file-p f)))
-                           (format "%s %s" (if (nth 3 args) "append to" "overwrite") f)))))
+     . ,(lambda (args) (let* ((from (car args)) (to (cadr args))
+                              (to (if (and (stringp to) (directory-name-p to))
+                                      (expand-file-name (file-name-nondirectory from) to)
+                                    to)))
+                         (unless (mate--quiet-file-p to)
+                           (or (mate--guard-secret "copy" from)
+                               (and (nth 2 args) (stringp to) (file-exists-p to)
+                                    (format "overwrite %s with a copy of %s" to from))
+                               (mate--guard-outside "create" to))))))
+    (write-region . mate--guard-write)
+    (set-visited-file-name
+     . ,(lambda (args) (let ((f (car args)))
+                         (and (stringp f) (not (string-empty-p f)) (file-exists-p f)
+                              (not (file-directory-p f))
+                              (not (and buffer-file-name (file-equal-p f buffer-file-name)))
+                              (format "make %s the file of %s, to overwrite it" f (buffer-name))))))
+    (make-directory
+     . ,(lambda (args) (and (not (file-directory-p (car args)))
+                            (mate--guard-outside "create the folder" (car args)))))
+    (make-symbolic-link . ,(lambda (args) (mate--guard-outside "create" (cadr args))))
+    (add-name-to-file
+     . ,(lambda (args) (or (mate--guard-secret "link to" (car args))
+                           (mate--guard-outside "create" (cadr args)))))
+    (set-file-modes
+     . ,(lambda (args) (unless (and buffer-file-name (equal (car args) buffer-file-name))
+                         (mate--guard-outside "change the permissions of" (car args)))))
+    (insert-file-contents . ,(lambda (args) (mate--guard-secret "read" (car args))))
     (make-process
      . ,(lambda (args) (let ((cmd (plist-get args :command)))
-                         (unless (mate--command-read-only-p (car cmd) (cdr cmd))
-                           (format "run: %s" (mate--command-text (car cmd) (cdr cmd)))))))
-    (call-process
-     . ,(lambda (args) (unless (mate--command-read-only-p (car args) (nthcdr 4 args))
-                         (format "run: %s" (mate--command-text (car args) (nthcdr 4 args))))))
-    (call-process-region
-     . ,(lambda (args) (unless (mate--command-read-only-p (nth 2 args) (nthcdr 6 args))
-                         (format "run: %s" (mate--command-text (nth 2 args) (nthcdr 6 args))))))
-    (process-file
-     . ,(lambda (args) (unless (mate--command-read-only-p (car args) (nthcdr 4 args))
-                         (format "run: %s" (mate--command-text (car args) (nthcdr 4 args))))))
+                         (mate--guard-program (car cmd) (cdr cmd)))))
+    (start-file-process . ,(lambda (args) (mate--guard-program (nth 2 args) (nthcdr 3 args))))
+    (call-process . ,(lambda (args) (mate--guard-program (car args) (nthcdr 4 args))))
+    (call-process-region . ,(lambda (args) (mate--guard-program (nth 2 args) (nthcdr 6 args))))
+    (process-file . ,(lambda (args) (mate--guard-program (car args) (nthcdr 4 args))))
+    (url-retrieve-internal . ,(lambda (args) (mate--guard-url (car args))))
     (make-network-process
-     . ,(lambda (args) (format "open a network connection to %s"
-                               (or (plist-get args :host) (plist-get args :remote) "a host"))))
+     . ,(lambda (args) (cond ((plist-get args :server) "wait for network connections")
+                             ((mate--guard-host (or (plist-get args :host) (plist-get args :remote))))
+                             (t (format "connect to %s" (or (plist-get args :service) "a local service"))))))
     (kill-buffer
-     . ,(lambda (args) (let ((b (if (car args) (get-buffer (car args)) (current-buffer))))
-                         (when (and (buffer-live-p b) (buffer-file-name b) (buffer-modified-p b))
-                           (format "kill %s, dropping its unsaved changes" (buffer-name b))))))
+     . ,(lambda (args) (mate--guard-kill (if (car args) (get-buffer (car args)) (current-buffer)))))
     (revert-buffer
      . ,(lambda (_args) (when (and buffer-file-name (buffer-modified-p))
-                          (format "revert %s, dropping its unsaved changes" (buffer-name))))))
+                          (format "revert %s, dropping its unsaved changes" (buffer-name)))))
+    (tramp-file-name-handler . mate--guard-remote)
+    ;; What Emacs and your own setup do to show a file, once it was read:
+    ;; its mode, your hooks, the branch in the mode line, unpacking.
+    (after-find-file . ,#'mate--guard-none)
+    (vc-refresh-state . ,#'mate--guard-none)
+    (jka-compr-insert-file-contents . ,#'mate--guard-none)
+    ;; How the Servo browser talks to its own programs; the page itself is
+    ;; checked by `mate-yolo-web-functions'.
+    (servo-layout--start . ,#'mate--guard-none)
+    (servo--start . ,#'mate--guard-none)
+    (servo--request . ,#'mate--guard-none)
+    (servo-chrome--with-client . ,#'mate--guard-none)
+    (servo-chrome--request . ,#'mate--guard-none))
   "Functions checked while a yolo form runs, each with a function that
-takes the call's arguments and returns what the call would do, when it
-needs your y/n, or nil.  Checked when called, so a command that deletes
-through them (`dired-do-delete', `magit-discard') asks too.")
+takes the list of the call's arguments and returns one of:
+ nil               nothing to ask; calls it makes are checked in turn;
+ a string          what the call would do, which needs your y/n;
+ (site . HOST)     it visits HOST, which needs your y/n once;
+ `quiet'           nothing to ask, and calls it makes are not checked;
+ (site-quiet . HOST)  like `site', then like `quiet'.
+Checked when called, so a command that deletes through them
+\(`dired-do-delete', `magit-discard') asks too.")
 
 (defvar mate--guard-declined nil
   "Message of the error signaled when you last declined a check, or nil.")
@@ -3862,30 +4191,55 @@ and the whole is folded under the step."
   "Call ORIG with ARGS, after a y/n when CHECK says so (see `mate--guards').
 A no signals an error, which the AI gets as the form's result.  Calls
 made by an allowed call are not checked again."
-  (let* ((what (and mate--guarding (funcall check args)))
+  (let* ((found (and mate--guarding
+                     ;; What the check itself does is not the form's doing.
+                     (let ((mate--guarding nil)) (funcall check args))))
+         (site (and (memq (car-safe found) '(site site-quiet)) (cdr found)))
+         (quiet (or (eq found 'quiet) (eq (car-safe found) 'site-quiet)))
+         (what (cond ((stringp found) found)
+                     ((and site (not (member site mate--sites-allowed)))
+                      (format "visit %s" site))))
          (line (and what (get-text-property (1- (length what)) 'mate-shell-line what))))
-    (if (not what)
-        (apply orig args)
+    (cond
+     (what
       (setq what (substring-no-properties what))
       (unless (let* ((mate--guarding nil)
                      (code (mate--shell-code line)))
                 (if code
                     (mate--ask (mate--shell-question default-directory) code)
-                  (mate--ask (format "The AI's Lisp is about to %s. Allow? " what))))
+                  (mate--ask (format "The AI's Lisp is about to %s%s. Allow? " what
+                                     (if site " (asked once per website)" "")))))
         (mate--guard-step 'declined "You declined" what line)
         (error "%s" (setq mate--guard-declined (format "The user declined: %s" what))))
       (mate--guard-step 'done "You allowed" what line)
-      (let ((mate--guarding nil)) (apply orig args)))))
+      (when site (push site mate--sites-allowed))
+      (let ((mate--guarding nil)) (apply orig args)))
+     (quiet (let ((mate--guarding nil)) (apply orig args)))
+     (t (apply orig args)))))
+
+(defun mate--guard-note-temp (file)
+  "Advice: note FILE, just made by `make-temp-file', and return it."
+  (push (expand-file-name file) mate--guard-temps)
+  file)
+
+(defun mate--guards-all ()
+  "Return `mate--guards' and those of `mate-yolo-web-functions'."
+  (append (mapcar (pcase-lambda (`(,fn . ,n))
+                    (cons fn (lambda (args) (mate--guard-url (nth n args) t))))
+                  mate-yolo-web-functions)
+          mate--guards))
 
 (defun mate--guards-install ()
   "Add the checks of `mate--guards'."
-  (pcase-dolist (`(,fn . ,check) mate--guards)
+  (advice-add 'make-temp-file :filter-return #'mate--guard-note-temp)
+  (pcase-dolist (`(,fn . ,check) (mate--guards-all))
     (advice-add fn :around (apply-partially #'mate--guard-around check)
                 '((name . mate--guard) (depth . -90)))))
 
 (defun mate--guards-remove ()
   "Remove the checks of `mate--guards'."
-  (dolist (g mate--guards)
+  (advice-remove 'make-temp-file #'mate--guard-note-temp)
+  (dolist (g (mate--guards-all))
     (advice-remove (car g) 'mate--guard)))
 
 (defun mate--elisp-eval (canvas form &optional trash guard)
@@ -3900,23 +4254,26 @@ The window showing CANVAS (the canvas window when it does) is selected
 while FORM runs: a form that shows a buffer in the selected window, such
 as `find-file' or `dired-find-file', then shows it in the canvas window,
 not in the harness."
-  (when trash
-    (advice-add 'delete-file :filter-args #'mate--trash-file-args)
-    (advice-add 'delete-directory :filter-args #'mate--trash-directory-args))
-  (when guard (mate--guards-install))
-  (unwind-protect
-      (condition-case err
-          (let ((inhibit-quit nil) (mate--guarding guard)
-                (delete-by-moving-to-trash (or trash delete-by-moving-to-trash)))
-            (cons 'ok (mate--elisp-print (mate--in-canvas-window
-                                          canvas (lambda () (with-current-buffer canvas
-                                                              (eval form t)))))))
-        (quit (cons 'error "interrupted with C-g"))
-        (error (cons 'error (error-message-string err))))
-    (when guard (mate--guards-remove))
+  (let ((root (and guard (mate--project-root canvas))))
+    (when guard (mate--guards-install))
     (when trash
-      (advice-remove 'delete-file #'mate--trash-file-args)
-      (advice-remove 'delete-directory #'mate--trash-directory-args))))
+      (advice-add 'delete-file :filter-args #'mate--trash-file-args)
+      (advice-add 'delete-directory :filter-args #'mate--trash-directory-args))
+    (unwind-protect
+	(condition-case err
+            (let ((inhibit-quit nil) (mate--guarding guard)
+                  (mate--guard-root root) (mate--guard-temps nil)
+                  (mate--guard-buffers (and guard (buffer-list)))
+                  (delete-by-moving-to-trash (or trash delete-by-moving-to-trash)))
+              (cons 'ok (mate--elisp-print (mate--in-canvas-window
+                                            canvas (lambda () (with-current-buffer canvas
+								(eval form t)))))))
+          (quit (cons 'error "interrupted with C-g"))
+          (error (cons 'error (error-message-string err))))
+      (when guard (mate--guards-remove))
+      (when trash
+	(advice-remove 'delete-file #'mate--trash-file-args)
+	(advice-remove 'delete-directory #'mate--trash-directory-args)))))
 
 (defun mate--elisp-act-warnings (form round)
   "Return warning lines for FORM, an acting form.
@@ -3957,7 +4314,7 @@ SCOPE is the request's scope: lines the canvas helpers return are
 recorded in a lazy one.  Return a plist: :text, the <elisp> block for
 the AI; :asked, the forms that needed a y/n; :masked, the lines masked
 in the results."
-  (let* ((i 0) (asked 0) (masked 0) (acted nil) parts looked
+  (let* ((i 0) (asked 0) (masked 0) (acted nil) (stopped nil) parts looked
          (mate--elisp-scope scope)
          ;; Consecutive lookups are said on one line, in order with the rest.
          (flush (lambda ()
@@ -3984,11 +4341,15 @@ in the results."
                 (funcall flush)
                 (mate--step 'fail (format "Not run, never allowed (%s): %s" fn short))
                 (cons 'error (format "refused: %s is never run" fn)))
-               ((and (setq act (mate--elisp-act-what form)) acted)
+               ((and (setq act (mate--elisp-act-what form)) mate-yolo stopped)
+                (funcall flush)
+                (mate--step 'fail (format "Not run, the form before it failed: %s" short))
+                (cons 'error "not run: a form before it in this reply failed or was declined; look at that result, then send this one again if it still makes sense"))
+               ((and act acted (not mate-yolo))
                 (funcall flush)
                 (mate--step 'fail (format "Not run, one action per reply: %s" short))
                 (cons 'error "refused: only one form that changes files, buffer text or runs programs runs per reply; send this one in your next reply, after you have seen the result of the first"))
-               ((and mate-yolo (not (setq why (mate--yolo-reason form canvas))))
+               ((and mate-yolo (not (setq why (mate--yolo-reason form))))
                 ;; Yolo: runs at once; deletes, programs and the network
                 ;; still ask when the form gets there (`mate--guards').
                 (funcall flush)
@@ -4070,6 +4431,7 @@ in the results."
                   (cons 'error "the user declined to run this form")))))
              (m (mate--mask-output (cdr res)))
              (tag (if (eq (car res) 'ok) "result" "error")))
+        (when (and (eq (car res) 'error) (not (mate--elisp-safe-p form))) (setq stopped t))
         (cl-incf masked (cdr m))
         (push (format "<%s form=\"%d\">%s</%s>" tag i (mate--elisp-cap (mate--elisp-defuse (car m))) tag)
               parts)))
@@ -4235,7 +4597,7 @@ happened to the edits is noted for the next request."
        "To edit another file or folder, open it in the canvas window with (find-file \"path\") (or dired), then end your reply. Until the request ends, your lookups and edits still go to the old canvas. Once it is open, mate sends a new request on it by itself, with your task: never ask the user to send a message to continue.\n"
      "")
    "Some forms run at once and others ask the user first, depending on the user's settings; a form the user declines returns an error saying so: adapt, do not retry it unchanged.\n"
-   "Acting: to save or rename the file, or run an operation of the buffer's mode (for example in Dired or Magit), send the Lisp call with its arguments filled in, for example (save-buffer) or (rename-visited-file \"new-name.tex\"); prefer a function of the buffer's own mode, never a form that would prompt, and check an unsure function with documentation first. (mate-shell \"command line\") runs a shell command in the canvas buffer's directory, with empty input, and returns its exit status and the end of its output. When you need output to decide what to do next, probe with short single-purpose commands that print what they found and exit non-zero when something is missing (for example which javac), one per round; after each result say in one sentence what you concluded, and stop as soon as you have the answer. Keep a command as narrow as the request: name the exact files (git add -- FILE, never git add -A) and never push, reset or delete unless asked. A form that changes files or runs programs (saving, renaming, deleting, mate-shell, any process) is shown to the user with its own y/n, and only one such form runs per reply: send the next one after you have seen the result. Deletes go to the trash."))
+   "Acting: to save or rename the file, or run an operation of the buffer's mode (for example in Dired or Magit), send the Lisp call with its arguments filled in, for example (save-buffer) or (rename-visited-file \"new-name.tex\"); prefer a function of the buffer's own mode, never a form that would prompt, and check an unsure function with documentation first. (mate-shell \"command line\") runs a shell command in the canvas buffer's directory, with empty input, and returns its exit status and the end of its output. When you need output to decide what to do next, probe with short single-purpose commands that print what they found and exit non-zero when something is missing (for example which javac), one per round; after each result say in one sentence what you concluded, and stop as soon as you have the answer. Keep a command as narrow as the request: name the exact files (git add -- FILE, never git add -A) and never push, reset or delete unless asked. A form that changes files or runs programs (saving, renaming, deleting, mate-shell, any process) is shown to the user with its own y/n, and only one such form runs per reply: send the next one after you have seen the result. (When the user has switched on yolo mode, most forms run without a y/n and one reply may hold several such forms: they run in order, and after one fails the rest are not run.) Deletes go to the trash."))
 
 (defun mate--system-prompt ()
   "Return the system prompt of a new session: `mate--rules', then the Lisp

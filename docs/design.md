@@ -170,8 +170,9 @@ Forms run in the canvas buffer. mate reads each form before running it:
 | Acting | Mentions a function that changes files, runs programs, uses the network or changes buffer text (`mate--elisp-acting-functions`, `-network-`, `-buffer-changing-`) | y/n, labelled | as below |
 | Other | Anything else | y/n | runs, under the checks below |
 
-"Mentions" means the symbol appears anywhere in the form. One acting form runs per
-reply; a second is refused so the AI sees each result first. Refusal rather than a y/n
+"Mentions" means the symbol appears anywhere in the form. In safe mode one acting form
+runs per reply; a second is refused so the AI sees each result first. In yolo mode
+several run, in order, until one fails or is declined. Refusal rather than a y/n
 for quitting: one wrong `y` should not lose unsaved work.
 
 Results are masked for token shapes and private keys (`mate--mask-output`), capped at
@@ -223,35 +224,48 @@ forms run without a y/n except:
 **Before running** (`mate--yolo-reason`), a form asks when it mentions
 
 - `mate--elisp-hidden-functions`: deferred code (`run-at-time`, `add-hook`,
-  `advice-add`, `defun`, `fset`) or code built at run time (`eval`, `funcall`, `apply`,
-  `intern`, `read-from-string`, `load`), which the run-time checks cannot follow;
+  `advice-add`, `fset`) or code built at run time (`eval`, `intern`,
+  `read-from-string`, `load`), which the run-time checks cannot follow. `defun`,
+  `funcall` and `apply` are not there: what they call is checked at the call;
 - a `mate-` symbol other than the lookups and `mate-shell`, a `-hook`/`-functions`
   variable, `getenv`, the environment, `auth-source`;
-- a string word naming a path outside the project (`project-current`, else the canvas
-  directory) or matching `mate--secret-path-re` (`.ssh`, `.authinfo`, `.env`, keys …).
+- a string word matching `mate--secret-path-re` (`.ssh`, `.authinfo`, `.env`, keys …).
 
 **At the call** (`mate--guards`, `:around` advice present only while the form runs):
 
 | Function | Asks when |
 |---|---|
-| `delete-file`, `delete-directory`, `rename-file` | always, except backups and auto-saves |
-| `copy-file` | overwriting |
-| `write-region` | overwriting or appending to a file no buffer visits |
-| `make-process`, `call-process`, `call-process-region`, `process-file` | not `mate--command-read-only-p` |
-| `make-network-process` | always |
-| `kill-buffer`, `revert-buffer` | dropping unsaved changes of a file buffer |
+| `delete-file`, `delete-directory`, `rename-file` | always, except backups, auto-saves and the form's own temporary files |
+| `copy-file` | overwriting, from a secret file, or to outside the project |
+| `write-region` | overwriting or appending, unless a buffer saves its own file; saving with nothing, or under a fifth, of the text left; writing outside the project |
+| `set-visited-file-name` | the file exists |
+| `make-directory`, `make-symbolic-link`, `add-name-to-file`, `set-file-modes` | outside the project |
+| `insert-file-contents` | the file, links followed, may hold secrets |
+| `make-process`, `start-file-process`, `call-process`, `call-process-region`, `process-file` | not `mate--command-read-only-p` |
+| `url-retrieve-internal`, `make-network-process`, `mate-yolo-web-functions`, a new Tramp connection | the host is new (`mate--sites-allowed`) |
+| `kill-buffer`, `revert-buffer` | dropping unsaved changes, or typed text in no file that was there before the form |
 
 Checking at the call catches commands that act indirectly (`dired-do-delete`,
-`magit-discard`, `compile`). Calls inside an allowed call are not checked again.
+`magit-discard`, `compile`). Calls inside an allowed call are not checked again, nor
+those of a few functions that only serve one already checked: `after-find-file` and
+`vc-refresh-state` (modes, your hooks, the branch in the mode line), unpacking, Tramp,
+and Servo's exchanges with its own programs.
 
-Read-only programs: `ls`, `pwd`, `which`, `wc`, `head`, `tail`, `cat`, `grep`, `rg`
-(no `--pre`), `find` (no `-exec`, `-delete` …), and git's read-only subcommands without
-`--output` and with only harmless `-c` settings. A shell `-c` line qualifies only
-without `;&|<>$`, backtick, backslash or newline.
+Reading outside the project does not ask: it was most of the questions, and nearly all
+were for harmless files. What remains is that read text could make the AI send a file
+that is not on the secret list in a web address, hence the question per website.
+
+Read-only programs are `mate--read-only-programs`, less the arguments in
+`mate--read-only-refused`; git's subcommands that read, or that list with the given
+arguments; and `sed` that only prints. None may name or reach a secret file, through a
+link or a pattern, or search your whole home. A shell `-c` line qualifies when
+`mate--shell-commands` can split it into such commands, joined by `;`, `&&`, `||` or
+`|`; variables, substitutions, escapes and redirections other than to `/dev/null` are
+not understood, so they ask.
 
 Yolo is a guardrail against mistakes, not a sandbox: Lisp in the same Emacs can get
-around it, read text can ask it to, the path check sees only literal strings, and
-project secrets off the list are sent.
+around it, read text can ask it to, redirects and page scripts can reach other sites,
+and project secrets off the list are sent.
 
 ## 6. Safety
 

@@ -142,16 +142,27 @@ change the mode: forms that mention it are refused.
 
 **Safe** (default): every form that is not a lookup is shown and needs `y`.
 
-**Yolo**: forms run without asking, except when they
+**Yolo**: forms run without asking. Opening and reading files, inside or outside the
+project, harmless shell commands and pipes (`ls`, `grep`, `sort`, `git log | head`) and
+several actions in one reply all go through. It still asks to
 
-- name a path outside the project or a secret location (`~/.ssh`, `.authinfo`, `.env`,
-  keys), read the environment or `auth-source`, change a hook or mate's settings, or
-  use `eval`, `intern`, `defun`, `advice-add`, `add-hook`, timers and the like (asked
-  before running);
-- delete or move files, overwrite a file no buffer visits, run a program that is not
-  read-only (`ls`, `rg`, `grep`, `cat`, `git status/log/diff` are), open a network
-  connection, or drop unsaved changes (asked when the call happens, so
-  `dired-do-delete` or `magit-discard` ask too).
+- delete, move or overwrite a file, also one open in Emacs;
+- save a file with nothing or little left in it, drop unsaved changes, or kill a buffer
+  whose text is in no file;
+- run a program that does more than read (`git push`, `make`, `python`), or one it does
+  not know;
+- change or create files outside the project;
+- read a file that may hold secrets (`~/.ssh`, `.authinfo`, `.env`, keys), the
+  environment or `auth-source`;
+- visit a website for the first time: once per site, until the session ends or you
+  switch mode. Redirects, and what a page loads by itself, are not checked;
+- run code later or hide it (`eval`, `intern`, `advice-add`, `add-hook`, timers), or
+  change a hook or mate's settings.
+
+Most of these are checked when the call happens, so `dired-do-delete` or
+`magit-discard` ask too. When one form of a reply fails or is declined, the actions
+after it do not run. If you browse with another package, add its function that opens a
+URL to `mate-yolo-web-functions`.
 
 Yolo guards against the AI's mistakes; it is not a sandbox. Lisp running in your Emacs
 can get around checks made in the same Emacs, and text the AI reads can tell it to. Use
@@ -252,6 +263,7 @@ characters of a buffer and never sends more than 50,000 at once.
 | `mate-agent-command` | nil | Full path to `claude-agent-acp` |
 | `mate-agent-environment` | hides `ANTHROPIC_API_KEY` | nil: Claude uses the API key |
 | `mate-yolo` | nil | Start in yolo mode |
+| `mate-yolo-web-functions` | `browse-url`, Servo | Functions that open a URL: yolo asks once per site |
 | `mate-auto-continue` | t | Continue on a buffer the AI opens |
 | `mate-view-enabled` | t | Let the AI see images and PDFs |
 | `mate-shell-share` | t | Send `!` output to the AI |
