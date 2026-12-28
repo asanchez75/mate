@@ -162,8 +162,9 @@ session starts."
   "File where mate lists its sessions for `mate-restore-session', or nil.
 Each entry holds the session id, the AI, when it started and was last
 used, the canvas file, the first line of the first request (at most 80
-characters); never canvas text or replies.  The file is
-readable by you only.  nil keeps no list."
+characters); never canvas text or replies, which `mate-tree-save' keeps
+apart.  The file is readable by you only.  nil keeps no list, and no
+conversation trees."
   :type '(choice (const :tag "No list" nil) file))
 
 (defcustom mate-session-index-max 50
@@ -384,6 +385,8 @@ visits a file or is Dired; cleared when a request starts.  See
 (defvar mate--replay nil
   "The replayed history of a restored session, newest first: a list of
 \(WHO . TEXT), WHO `you' or `ai'.")
+(defvar mate--replay-message nil
+  "The id of the last message replayed, or nil.")
 (defvar mate--restored-pending nil
   "Non-nil when the next request goes to a restored session: it opens
 with `mate--restored-notice'.")
@@ -1811,6 +1814,7 @@ Only the mode line shows it (`mate--status'), not the conversation."
     (mate--gap))
   (setq mate--started nil mate--last-activity nil)
   (mate--index-note)
+  (mate--tree-save)
   (mate--stop-ticking))
 
 (defun mate--header ()
@@ -1856,26 +1860,43 @@ line list of a buffer in place.")
 
 ;;;; The conversation tree (M-x mate-tree)
 
-;; Each request you type is a node; its parent is the request before it.
-;; Going back never changes a session: the agent forks the session that
-;; holds the chosen point (ACP session/fork), so what you leave stays.
+;; As in pi's /tree: each request you type, each reply of the AI and each
+;; thing a reply made Emacs do (Lisp, edits) is a node, whose parent is
+;; what came before it.  Going back never changes a session: the agent
+;; forks the session that holds the chosen point (ACP session/fork), so
+;; what you leave stays.
 
 (cl-defstruct (mate--node (:copier nil))
-  "A request and its reply.  The root stands for the start instead."
-  text          ; the request as typed; nil for the root
-  reply         ; the AI's prose, or nil
+  "An entry of the conversation.  The root stands for its start."
+  (kind 'user)  ; start, user, ai, tool or compaction
+  text          ; the request as typed, the AI's prose, or what a tool ran
+  tool          ; tool only: its name, elisp or edit (a string)
+  aborted       ; ai only: non-nil when you cancelled it before any text
   time parent
   children      ; newest first
-  session       ; id of the session it was sent in
-  message       ; id of the AI's last message in it
+  session       ; ai only: id of the session it was sent in
+  message       ; ai only: id of the AI's last message in it
   cursor        ; the agent's cursor right after that message, or nil
+  label label-time
+  tree-id       ; root only: name of the file the tree is saved in
   restored)     ; root only: non-nil when it is a restored conversation
+                ; whose history the agent did not send back
+
+(defcustom mate-tree-save t
+  "Non-nil to keep the conversation tree of listed sessions on disk.
+Restoring a session then brings back every branch and label.  The files
+hold your requests, the AI's replies and the Lisp it ran (not the
+results, nor the canvas).  They are in the folder \"trees\" next to
+`mate-session-index-file', readable by you only, and go when no listed
+session uses them.  Without them, a restored session shows only its own
+branch."
+  :type 'boolean)
 
 (defvar mate--tree nil "Root `mate--node' of the conversation tree, or nil.")
 (defvar mate--tree-here nil
   "The `mate--node' whose end is where the conversation is now, or nil.")
 (defvar mate--tree-tips nil
-  "Alist of (SESSION . NODE): the sessions that end right after NODE.
+  "Alist of (SESSION . NODE): the open sessions that end right after NODE.
 Going to such a NODE needs no fork.")
 (defvar mate--tree-moved nil
   "Non-nil when the next request is the first one after a move in the tree.
@@ -1914,57 +1935,77 @@ only to a client that asks for them."
 (defun mate--tree-root ()
   "Return the root of the tree, made when there is none."
   (or mate--tree
-      (setq mate--tree-here (make-mate--node :time (float-time))
+      (setq mate--tree-here (make-mate--node :kind 'start :time (float-time))
             mate--tree mate--tree-here)))
+
+(defun mate--tree-child (parent &rest slots)
+  "Return a new last child of PARENT, a `mate--node' made with SLOTS."
+  (let ((node (apply #'make-mate--node :parent parent slots)))
+    (push node (mate--node-children parent))
+    node))
 
 (defun mate--tree-add (text)
   "Add the request TEXT where the conversation is, and go there."
   (mate--tree-root)
-  (let ((node (make-mate--node :text text :time (float-time) :parent mate--tree-here)))
-    (push node (mate--node-children mate--tree-here))
-    (setq mate--tree-here node)))
+  (setq mate--tree-here (mate--tree-child mate--tree-here :kind 'user :text text
+                                          :time (float-time))))
+
+(defun mate--tree-add-tools (tool texts)
+  "Add an entry of TOOL for each of TEXTS after the AI's current reply.
+Nothing is added once the session is gone."
+  (when (and mate--tree-here (memq (mate--node-kind mate--tree-here) '(ai tool)))
+    (dolist (text texts)
+      (setq mate--tree-here (mate--tree-child mate--tree-here :kind 'tool :tool tool
+                                              :text text :time (float-time))))
+    (setf (alist-get mate--session mate--tree-tips nil nil #'equal) mate--tree-here)))
+
+(defun mate--tree-edit-text (n &optional canvas)
+  "Return the text of the entry for N edits applied to CANVAS, if known."
+  (concat (and canvas (concat (mate--canvas-label canvas) " "))
+          (format "(%d edit%s)" n (if (= n 1) "" "s"))))
 
 (defvar mate--greeting nil
   "Non-nil until the reply to the first request of a session starts.
 Text with no message id that comes before it is the agent's greeting.")
 
 (defun mate--tree-sent ()
-  "Note that the current request goes out in the current session."
+  "Add the reply to come, as a message goes out in the current session."
   (mate--tree-root)
   (let ((tip (cdr (assoc mate--session mate--tree-tips))))
-    (setq mate--greeting (and tip (null (mate--node-text tip)))))
-  (setf (mate--node-session mate--tree-here) mate--session
-        (alist-get mate--session mate--tree-tips nil nil #'equal) mate--tree-here))
+    (setq mate--greeting (and tip (eq (mate--node-kind tip) 'start))))
+  (setq mate--tree-here (mate--tree-child mate--tree-here :kind 'ai :text ""
+                                          :time (float-time) :session mate--session))
+  (setf (alist-get mate--session mate--tree-tips nil nil #'equal) mate--tree-here))
 
 (defun mate--tree-replied (reply)
-  "Keep the prose of REPLY, an answer to the current request."
-  (let ((prose (mate--prose reply)))
-    (when (and mate--tree-here (mate--node-text mate--tree-here)
-               (not (string-empty-p prose)))
-      (setf (mate--node-reply mate--tree-here) prose))))
+  "Keep the prose of REPLY, the answer to the message just sent."
+  (when (and mate--tree-here (eq (mate--node-kind mate--tree-here) 'ai))
+    (let ((prose (mate--prose reply)))
+      (setf (mate--node-text mate--tree-here) prose
+            (mate--node-aborted mate--tree-here)
+            (and mate--cancelled (string-empty-p prose))))))
 
 (defun mate--tree-note-message (id)
-  "Note that the message ID of the agent belongs to the current request."
-  (when id
-    (mate--tree-root)
-    (unless (equal id (mate--node-message mate--tree-here))
-      ;; The cursor known so far lies before this message.
-      (setf (mate--node-message mate--tree-here) id
-            (mate--node-cursor mate--tree-here) nil))))
+  "Note that the message ID of the agent belongs to the current reply."
+  (when (and id mate--tree-here (eq (mate--node-kind mate--tree-here) 'ai)
+             (not (equal id (mate--node-message mate--tree-here))))
+    ;; The cursor known so far lies before this message.
+    (setf (mate--node-message mate--tree-here) id
+          (mate--node-cursor mate--tree-here) nil)))
 
 (defun mate--tree-note-cursor (update)
-  "Keep the cursor of UPDATE if it lies right after a request's last message.
+  "Keep the cursor of UPDATE if it lies right after a reply's last message.
 The agents announce one there when a reply ends, and one before the next
 request, which is the same point."
   (let ((message (map-nested-elt update '(anchor messageId)))
-        node)
-    (when (and message mate--tree
+        (node mate--tree-here))
+    (when (and message
                (equal (map-nested-elt update '(anchor type)) "agent_message")
                (equal (map-nested-elt update '(anchor position)) "after")
                (assq 'fork (map-elt update 'capabilities)))
-      ;; The current request, or the one before when its cursor is late.
-      (setq node (seq-find (lambda (n) (and n (equal (mate--node-message n) message)))
-                           (list mate--tree-here (mate--node-parent mate--tree-here))))
+      ;; A cursor may come late, once more entries follow.
+      (while (and node (not (equal (mate--node-message node) message)))
+        (setq node (mate--node-parent node)))
       (when node
         (setf (mate--node-cursor node) (map-elt update 'cursorId))))))
 
@@ -1977,10 +2018,224 @@ request, which is the same point."
 (defun mate--tree-path ()
   "Return the requests the AI remembers now, oldest first."
   (let ((node mate--tree-here) path)
-    (while (and node (mate--node-text node))
-      (push node path)
+    (while node
+      (when (eq (mate--node-kind node) 'user) (push node path))
       (setq node (mate--node-parent node)))
     path))
+
+(defun mate--tree-owner (node)
+  "Return the entry whose end is the point to fork at to go to NODE.
+What a reply made Emacs do has no point of its own: it is the reply's."
+  (while (eq (mate--node-kind node) 'tool)
+    (setq node (mate--node-parent node)))
+  node)
+
+;;;;; A restored history
+
+(defconst mate--continue-mark "[Sent by mate, not typed by the user.]"
+  "Start of a request mate sent by itself (see `mate-auto-continue').")
+
+(defvar mate--replay-cursors nil
+  "Alist of (TURN . CURSOR) for the turns of `mate--replay'.
+CURSOR lies before a TURN of yours, after a TURN of the AI.")
+
+(defun mate--tree-note-replayed-cursor (update)
+  "Keep the cursor of UPDATE, sent while a restored session replays."
+  (let ((turn (car mate--replay))
+        (where (list (map-nested-elt update '(anchor type))
+                     (map-nested-elt update '(anchor position)))))
+    (when (and turn (assq 'fork (map-elt update 'capabilities)))
+      (pcase (cons (car turn) where)
+        ;; Messages without ids in a row are one turn, from the first on.
+        ('(you "user_message" "before")
+         (unless (assq turn mate--replay-cursors)
+           (push (cons turn (map-elt update 'cursorId)) mate--replay-cursors)))
+        ('(ai "agent_message" "after")
+         (setf (alist-get turn mate--replay-cursors nil nil #'eq)
+               (map-elt update 'cursorId)))))))
+
+(defun mate--tree-from-replay (turns session)
+  "Return (ROOT . LAST), the tree of TURNS, the replayed history of SESSION."
+  (let* ((root (make-mate--node :kind 'start))
+         (here root))
+    (dolist (turn turns)
+      (let ((cursor (cdr (assq turn mate--replay-cursors)))
+            (text (cdr turn)))
+        (pcase (car turn)
+          ('you
+           ;; The point before this message is the one after the last reply.
+           (let ((before (mate--tree-owner here)))
+             (when (and cursor (not (eq before root)) (null (mate--node-cursor before)))
+               (setf (mate--node-cursor before) cursor
+                     (mate--node-session before) session)))
+           (let ((req (mate--replay-request text)))
+             (cond
+              ((eq req 'compacted)
+               (setq here (mate--tree-child here :kind 'compaction)))
+              ((and req (not (string-prefix-p mate--continue-mark req)))
+               (setq here (mate--tree-child here :kind 'user :text req))))))
+          ('ai
+           (setq here (mate--tree-child here :kind 'ai :text (mate--prose text)
+                                        :session session :cursor cursor))
+           (when-let* ((blocks (mate--parse text)))
+             (setq here (mate--tree-child here :kind 'tool :tool "edit"
+                                          :text (mate--tree-edit-text (length blocks)))))
+           (dolist (form (mate--parse-elisp text))
+             (setq here (mate--tree-child here :kind 'tool :tool "elisp" :text form)))))))
+    (cons root here)))
+
+(defun mate--tree-session-end (root session)
+  "Return the entry of the tree ROOT where SESSION ends, or nil."
+  ;; The replies sent in one session are all on one branch.
+  (let (end child)
+    (dolist (node (mate--tree-nodes root))
+      (when (equal (mate--node-session node) session) (setq end node)))
+    (while (and end (setq child (seq-find (lambda (n) (eq (mate--node-kind n) 'tool))
+                                          (mate--node-children end))))
+      (setq end child))
+    end))
+
+(defun mate--tree-graft (here root)
+  "Add to HERE what ROOT, a replayed history, has after HERE's last request.
+Return the new end.  A saved tree lacks the last request when Emacs died
+before that request ended."
+  (let* ((requests (lambda (nodes)
+                     (seq-filter (lambda (n) (eq (mate--node-kind n) 'user)) nodes)))
+         (last (car (last (let ((mate--tree-here here)) (mate--tree-path)))))
+         (replayed (funcall requests (mate--tree-nodes root)))
+         (at (and last
+                  (seq-position (reverse replayed) last
+                                (lambda (a b) (equal (string-trim (mate--node-text a))
+                                                     (string-trim (mate--node-text b)))))))
+         (next (and at (> at 0) (nth (- (length replayed) at) replayed))))
+    (when next
+      (setf (mate--node-parent next) here)
+      (push next (mate--node-children here))
+      (setq here (car (last (mate--tree-nodes next)))))
+    here))
+
+(defun mate--tree-restore (entry turns)
+  "Set up the tree of the session of ENTRY, just reopened.
+It is the saved one, if any, else that of TURNS, the replayed history."
+  (let* ((session (plist-get entry :id))
+         (replayed (and turns (mate--tree-from-replay turns session)))
+         (saved (mate--tree-read (plist-get entry :tree)))
+         (here (and saved (mate--tree-session-end saved session))))
+    (cond
+     (here
+      (setq mate--tree saved
+            mate--tree-here (if replayed (mate--tree-graft here (car replayed)) here)))
+     (replayed
+      (setq mate--tree (car replayed) mate--tree-here (cdr replayed))))
+    (mate--tree-root)
+    ;; The other sessions of the tree are not open in this agent.
+    (setq mate--tree-tips (list (cons session mate--tree-here))
+          mate--replay-cursors nil)
+    (mate--tree-save)))
+
+;;;;; Saved trees
+
+(defconst mate--tree-file-re "\\`[0-9]\\{14\\}-[0-9a-f]+\\.eld\\'"
+  "Names of the files of saved trees.")
+
+(defun mate--tree-dir ()
+  "Return the folder of the saved trees, or nil when none are kept."
+  (and mate-tree-save mate-session-index-file
+       (expand-file-name "trees/" (file-name-directory mate-session-index-file))))
+
+(defun mate--tree-nodes (root)
+  "Return ROOT and all its descendants, each after its parent."
+  (let ((todo (list root)) nodes)
+    (while todo
+      (let ((node (pop todo)))
+        (push node nodes)
+        (dolist (child (mate--node-children node)) (push child todo))))
+    (nreverse nodes)))
+
+(defconst mate--tree-saved-slots
+  '(:kind :text :tool :aborted :time :session :message :cursor :label :label-time
+          :tree-id :restored)
+  "Slots of `mate--node' written to a saved tree; the parent is a number.")
+
+(defun mate--tree-data ()
+  "Return the tree as data to print: a plist without circular links."
+  (let ((numbers (make-hash-table :test 'eq)) (n -1) nodes)
+    (dolist (node (mate--tree-nodes mate--tree))
+      (puthash node (cl-incf n) numbers)
+      (let (plist)
+        (dolist (slot mate--tree-saved-slots)
+          (let ((value (cl-struct-slot-value
+                        'mate--node (intern (substring (symbol-name slot) 1)) node)))
+            (when value
+              (setq plist (cl-list* slot (if (stringp value) (substring-no-properties value) value)
+                                    plist)))))
+        (push (cons (gethash (mate--node-parent node) numbers) plist) nodes)))
+    (list :version 1 :nodes (nreverse nodes))))
+
+(defun mate--tree-from-data (data)
+  "Return the root of the tree DATA, made by `mate--tree-data', or nil."
+  (when (eql (plist-get data :version) 1)
+    (let ((nodes (make-hash-table)) (n -1))
+      (pcase-dolist (`(,parent . ,plist) (plist-get data :nodes))
+        (puthash (cl-incf n)
+                 (if parent
+                     (apply #'mate--tree-child (gethash parent nodes) plist)
+                   (apply #'make-mate--node plist))
+                 nodes))
+      (gethash 0 nodes))))
+
+(defun mate--tree-read (id)
+  "Return the root of the saved tree ID, or nil when it cannot be read."
+  (when-let* ((dir (mate--tree-dir))
+              ((stringp id))
+              (name (concat id ".eld"))
+              ((string-match-p mate--tree-file-re name))
+              (file (expand-file-name name dir))
+              ((file-readable-p file)))
+    (condition-case err
+        (mate--tree-from-data (with-temp-buffer
+                                (let ((coding-system-for-read 'utf-8-unix))
+                                  (insert-file-contents file))
+                                (read (current-buffer))))
+      (error (mate--log "saved tree %s not read: %s" id (error-message-string err)) nil))))
+
+(defun mate--tree-save ()
+  "Save the tree, for `mate-restore-session', if one of its sessions is listed.
+An error here is only logged: it must never stop a request."
+  (when (and (mate--tree-dir) mate--tree (mate--node-children mate--tree))
+    (condition-case err
+        (let* ((entries (mate--index-read))
+               (sessions (cons mate--session
+                               (delq nil (mapcar #'mate--node-session (mate--tree-nodes mate--tree)))))
+               (mine (seq-filter (lambda (e) (and (eq (plist-get e :agent) mate-agent)
+                                                  (member (plist-get e :id) sessions)))
+                                 entries)))
+          (when mine
+            (let* ((id (or (mate--node-tree-id mate--tree)
+                           (setf (mate--node-tree-id mate--tree)
+                                 (format "%s-%06x" (format-time-string "%Y%m%d%H%M%S")
+                                         (random #x1000000)))))
+                   (file (expand-file-name (concat id ".eld") (mate--tree-dir)))
+                   (data (mate--tree-data)))
+              (make-directory (mate--tree-dir) t)
+              (mate--write-private file ";; A conversation tree of mate.  -*- lisp-data -*-\n" data)
+              (unless (seq-every-p (lambda (e) (equal (plist-get e :tree) id)) mine)
+                (mate--index-write
+                 (mapcar (lambda (e) (if (memq e mine) (plist-put (copy-sequence e) :tree id) e))
+                         entries)))
+              (mate--tree-prune))))
+      (error (mate--log "tree not saved: %s" (error-message-string err))))))
+
+(defun mate--tree-prune ()
+  "Delete the saved trees that no listed session uses, once a day old."
+  (let ((used (mapcar (lambda (e) (concat (plist-get e :tree) ".eld")) (mate--index-read))))
+    (dolist (file (directory-files (mate--tree-dir) t mate--tree-file-re))
+      (when (and (not (member (file-name-nondirectory file) used))
+                 (time-less-p 86400 (time-since (file-attribute-modification-time
+                                                 (file-attributes file)))))
+        (delete-file file)))))
+
+;;;;; Moving
 
 (defun mate--tree-input (text)
   "Put TEXT, a request of the tree, at the prompt.
@@ -2014,6 +2269,8 @@ INPUT, if any, goes to the prompt."
                (length path) (if (= (length path) 1) "" "s"))
        (or (mapcar (lambda (n) (concat (mate--mark 'you) (mate--tree-line (mate--node-text n)))) path)
            (list "(the restored conversation)")))))
+  (when (equal (mate--node-tool node) "elisp")
+    (mate--say "-- it remembers asking for this Lisp, but not the result" 'shadow))
   (mate--say "-- your files stay as they are now; the AI gets the canvas again with your next request"
              'shadow)
   (when input (mate--tree-input input))
@@ -2022,14 +2279,15 @@ INPUT, if any, goes to the prompt."
 (defun mate--tree-fork-request (node)
   "Return the request for a session that ends right after NODE, or nil.
 At the start of a conversation, that is a new session."
-  (let ((req (mate--session-new-request mate--session-cwd)))
+  (let ((req (mate--session-new-request mate--session-cwd))
+        (owner (mate--tree-owner node)))
     (cond
-     ((and (null (mate--node-text node)) (not (mate--node-restored node))) req)
-     ((and (mate--node-cursor node) (mate--node-session node))
+     ((and (eq (mate--node-kind node) 'start) (not (mate--node-restored node))) req)
+     ((and (mate--node-cursor owner) (mate--node-session owner))
       (setf (alist-get :method req) "session/fork")
       (setf (alist-get :params req)
-            (append `((sessionId . ,(mate--node-session node))
-                      (cursorId . ,(mate--node-cursor node)))
+            (append `((sessionId . ,(mate--node-session owner))
+                      (cursorId . ,(mate--node-cursor owner)))
                     (alist-get :params req)))
       req))))
 
@@ -2092,114 +2350,548 @@ At the start of a conversation, that is a new session."
 
 ;;;;; Its buffer
 
-(declare-function evil-local-set-key "evil-core")
+;; The view follows pi's /tree (its tree-selector component): the same
+;; order, lines, filters, search and folding.  Point is the selection.
+
+(declare-function evil-set-initial-state "evil-core")
+
+(defconst mate--tree-filters '(default no-tools user-only labeled-only all)
+  "Filters of `mate-tree', in the order TAB goes through them.")
+
+(defcustom mate-tree-filter 'default
+  "Filter `mate-tree' starts with.
+`no-tools' hides the Lisp and the edits, `user-only' shows your
+requests alone, `labeled-only' the entries you labeled."
+  :type (cons 'choice (mapcar (lambda (f) (list 'const f)) mate--tree-filters)))
+
+(defvar-local mate-tree--root nil "Root of the tree shown.")
+(defvar-local mate-tree--here nil "Entry where the conversation is.")
+(defvar-local mate-tree--active nil "Hash set of the entries the AI remembers.")
+(defvar-local mate-tree--filter 'default "The filter, one of `mate--tree-filters'.")
+(defvar-local mate-tree--query "" "The search typed.")
+(defvar-local mate-tree--folded nil "List of the folded entries.")
+(defvar-local mate-tree--times nil "Non-nil to show when labels were set.")
+(defvar-local mate-tree--rows [] "Vector of the entries shown, one a line.")
+(defvar-local mate-tree--parents nil "Hash of entry to nearest entry shown above it.")
+(defvar-local mate-tree--children nil "Hash of entry to the entries shown right below it.")
+(defvar-local mate-tree--selected nil "The entry selected last.")
+(defvar-local mate-tree--overlay nil "Overlay of the selected line.")
+
+(defvar mate-tree--esc-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map "w" #'mate-tree-copy)
+    (define-key map "v" #'mate-tree-page-up)
+    map)
+  "Keys of `mate-tree-mode-map' after ESC, that is, with Meta.")
+
+(defun mate-tree--esc (map)
+  "Return MAP, or `mate-tree-quit' when ESC was typed alone.
+In a terminal, ESC also starts Meta and function keys, whose other
+characters come at once."
+  (if (and (equal (this-single-command-keys) [?\e])
+           (sit-for 0.1 t))
+      #'mate-tree-quit
+    map))
 
 (defvar-keymap mate-tree-mode-map
-  :doc "Keys in the conversation tree."
-  :parent special-mode-map
+  :doc "Keys in the conversation tree; other characters search."
+  "<remap> <self-insert-command>" #'mate-tree-type
+  "DEL" #'mate-tree-erase
+  "<backspace>" #'mate-tree-erase
   "RET" #'mate-tree-select
-  "<mouse-2>" #'mate-tree-select)
+  "<mouse-2>" #'mate-tree-select-mouse
+  "<up>" #'mate-tree-previous
+  "<down>" #'mate-tree-next
+  "C-p" #'mate-tree-previous
+  "C-n" #'mate-tree-next
+  "<left>" #'mate-tree-page-up
+  "<right>" #'mate-tree-page-down
+  "<prior>" #'mate-tree-page-up
+  "<next>" #'mate-tree-page-down
+  "C-v" #'mate-tree-page-down
+  "C-c C-p" #'mate-tree-fold-or-up
+  "C-c C-n" #'mate-tree-unfold-or-down
+  "C-c C-d" #'mate-tree-filter-default
+  "C-c C-t" #'mate-tree-filter-no-tools
+  "C-c C-u" #'mate-tree-filter-user
+  "C-c C-l" #'mate-tree-filter-labeled
+  "C-c C-a" #'mate-tree-filter-all
+  "TAB" #'mate-tree-filter-next
+  "<backtab>" #'mate-tree-filter-previous
+  "L" #'mate-tree-label
+  "T" #'mate-tree-toggle-label-times
+  "C-g" #'mate-tree-quit
+  "<escape>" #'mate-tree-quit)
+(define-key mate-tree-mode-map [?\e]
+            `(menu-item "" ,mate-tree--esc-map :filter mate-tree--esc))
 
-(define-derived-mode mate-tree-mode special-mode "Mate-Tree"
-  "The conversation as a tree: ❯ your requests, ● the AI's replies."
+(define-derived-mode mate-tree-mode nil "Mate-Tree"
+  "The conversation as a tree, as pi's /tree shows it.
+Type to search.  \\`RET' on a request of yours goes back to just before
+it and puts its text at the prompt; on another line, it continues after
+that line.  Entries with a • are what the AI remembers now.
+
+\\{mate-tree-mode-map}"
   (setq truncate-lines t
-        header-line-format
-        " RET on a request: go back to edit and resend it · on a reply: continue after it · q: quit")
-  ;; Evil's state maps come before the mode's.
-  (when (fboundp 'evil-local-set-key)
-    (dolist (state '(normal motion))
-      (evil-local-set-key state (kbd "RET") #'mate-tree-select)
-      (evil-local-set-key state "q" #'quit-window))))
+        buffer-read-only t
+        buffer-undo-list t
+        header-line-format '(:eval (mate-tree--header)))
+  (setq-local mate-tree--overlay (make-overlay 1 1))
+  (overlay-put mate-tree--overlay 'face '(:inherit highlight :weight bold :extend t))
+  ;; A minor mode with Meta keys would make ESC a mere prefix again: the
+  ;; keys of a buffer-wide overlay come before those of any mode.
+  (overlay-put (make-overlay (point-min) (point-max) nil nil t)
+               'keymap mate-tree-mode-map)
+  (add-hook 'post-command-hook #'mate-tree--follow nil t))
 
-(defvar mate--tree-width 200 "Columns of the window the tree is drawn for.")
+(put 'mate-tree-mode 'mode-class 'special)
 
-(defun mate--tree-insert (prefix mark text node part path)
-  "Insert a line of the tree: PREFIX, MARK, TEXT, for PART of NODE.
-PATH holds the nodes the AI remembers; the others are dimmed."
-  (let* ((beg (point))
-         (known (or (memq node path) (null (mate--node-text node))))
-         (here (if (and (eq part 'reply) (eq node mate--tree-here)) "  ◀ you are here" ""))
-         ;; Cut the text, never the marker.
-         (width (- mate--tree-width 1 (string-width prefix) (string-width mark)
-                   (string-width here))))
-    (insert (propertize prefix 'face 'shadow)
-            (propertize (concat mark (mate--tree-line text width))
-                        'face (cond ((not known) 'shadow) ((eq part 'request) 'bold) (t 'default)))
-            (propertize here 'face 'success))
-    (insert "\n")
-    (put-text-property beg (point) 'mate-tree (cons node part))))
+;; Letters search here: Evil's keys stay out.
+(with-eval-after-load 'evil-core
+  (evil-set-initial-state 'mate-tree-mode 'emacs))
 
-(defun mate--tree-draw (node prefix path)
-  "Insert what follows NODE, each line after PREFIX.
-PATH is that of `mate--tree-insert'.
-A lone follow-up stays in the same column; only branches indent."
-  (let (children)
-    (while (setq children (reverse (mate--node-children node)))
-      (if (cdr children)
-          (progn
-            (while children
-              (let* ((child (pop children))
-                     (below (concat prefix (if children "│  " "   "))))
-                (mate--tree-draw-node child (concat prefix (if children "├─ " "└─ ")) below path)
-                (mate--tree-draw child below path)))
-            ;; Drawn whole: end the loop on a node with nothing after it.
-            (setq node (make-mate--node)))
-        (setq node (car children))
-        (mate--tree-draw-node node prefix prefix path)))))
+(defun mate-tree--header ()
+  "Return the header line: the search, then where the selection is."
+  (string-replace
+   "%" "%%"
+   (concat (propertize "  Type to search: " 'face 'shadow)
+           (propertize mate-tree--query 'face 'font-lock-keyword-face)
+           (propertize "▏" 'face 'shadow)
+           (propertize
+            (format "  (%d/%d)%s%s"
+                    (if (seq-empty-p mate-tree--rows) 0 (1+ (mate-tree--index)))
+                    (length mate-tree--rows)
+                    (pcase mate-tree--filter
+                      ('no-tools " [no-tools]") ('user-only " [user]")
+                      ('labeled-only " [labeled]") ('all " [all]") (_ ""))
+                    (if mate-tree--times " [+label time]" ""))
+            'face 'shadow))))
 
-(defun mate--tree-draw-node (node first below path)
-  "Insert the request of NODE after FIRST and its reply after BELOW."
-  (mate--tree-insert (concat first (format-time-string "%H:%M " (mate--node-time node)))
-                     (mate--mark 'you) (mate--node-text node) node 'request path)
-  (mate--tree-insert (concat below "      ") (mate--mark 'ai)
-                     (or (mate--node-reply node) "(no words in the reply)") node 'reply path))
+;;;;;; What is shown
+
+(defun mate-tree--flatten ()
+  "Return the entries of the tree in order, the current branch first.
+The start is an entry only when it stands for a restored conversation."
+  (let ((todo (list mate-tree--root)) nodes)
+    (while todo
+      (let* ((node (pop todo))
+             (children (reverse (mate--node-children node)))
+             (active (seq-find (lambda (n) (gethash n mate-tree--active)) children)))
+        (when active (setq children (cons active (remq active children))))
+        (push node nodes)
+        (setq todo (append children todo))))
+    (setq nodes (nreverse nodes))
+    (if (mate--node-restored mate-tree--root) nodes (cdr nodes))))
+
+(defun mate-tree--content (node)
+  "Return the start of the text of NODE, as pi shows and searches it."
+  (let ((text (or (mate--node-text node) "")))
+    (substring text 0 (min 200 (length text)))))
+
+(defun mate-tree--search-text (node)
+  "Return the text of NODE that a search looks in."
+  (downcase
+   (string-join (delq nil (list (mate--node-label node)
+                                (pcase (mate--node-kind node)
+                                  ('user "user") ('ai "assistant") ('tool "toolResult")
+                                  ('compaction "compaction") (_ "restored conversation"))
+                                (mate-tree--content node)))
+                " ")))
+
+(defun mate-tree--visible-p (node tokens)
+  "Non-nil when NODE passes the filter and has all search TOKENS."
+  (let ((kind (mate--node-kind node)))
+    (and
+     ;; A reply that only did something, unless the conversation is there.
+     (or (not (eq kind 'ai)) (eq node mate-tree--here) (mate--node-aborted node)
+         (not (string-blank-p (or (mate--node-text node) ""))))
+     (pcase mate-tree--filter
+       ('user-only (eq kind 'user))
+       ('no-tools (not (eq kind 'tool)))
+       ('labeled-only (mate--node-label node))
+       (_ t))
+     (or (null tokens)
+         (let ((text (mate-tree--search-text node)))
+           (seq-every-p (lambda (token) (string-search token text)) tokens))))))
+
+(defun mate-tree--find-visible ()
+  "Set the entries shown, and which are above and below each other."
+  (let ((tokens (split-string (downcase mate-tree--query) nil t))
+        (skip (make-hash-table :test 'eq))
+        (shown (make-hash-table :test 'eq))
+        nodes)
+    (dolist (node (mate-tree--flatten))
+      (let ((parent (mate--node-parent node)))
+        (when (and parent (or (memq parent mate-tree--folded) (gethash parent skip)))
+          (puthash node t skip)))
+      (when (and (not (gethash node skip)) (mate-tree--visible-p node tokens))
+        (puthash node t shown)
+        (push node nodes)))
+    (setq nodes (nreverse nodes)
+          mate-tree--rows (vconcat nodes)
+          mate-tree--parents (make-hash-table :test 'eq)
+          mate-tree--children (make-hash-table :test 'eq))
+    (dolist (node nodes)
+      (let ((up (mate--node-parent node)))
+        (while (and up (not (gethash up shown))) (setq up (mate--node-parent up)))
+        (puthash node up mate-tree--parents)
+        (push node (gethash up mate-tree--children))))
+    (maphash (lambda (node children) (puthash node (nreverse children) mate-tree--children))
+             (copy-hash-table mate-tree--children))))
+
+(defun mate-tree--foldable-p (node)
+  "Non-nil when NODE starts a branch, or the tree, and has entries below."
+  (and (gethash node mate-tree--children)
+       (let ((parent (gethash node mate-tree--parents)))
+         (or (null parent) (cdr (gethash parent mate-tree--children))))))
+
+(defun mate-tree--prefixes ()
+  "Return a hash of the entries shown to the lines drawn before each.
+Entries that follow one another stay in one column; only a branch
+indents, and once more what follows its first entry."
+  (let* ((roots (gethash nil mate-tree--children))
+         (several (and (cdr roots) t))
+         (prefixes (make-hash-table :test 'eq))
+         ;; (NODE INDENT JUST-BRANCHED CONNECTOR LAST GUTTERS TOP), GUTTERS
+         ;; being an alist of (LEVEL . LINE-GOES-ON).
+         (todo (mapcar (lambda (n) (list n (if several 1 0) several several
+                                         (eq n (car (last roots))) nil several))
+                       roots)))
+    (while todo
+      (pcase-let* ((`(,node ,indent ,branched ,connector ,last ,gutters ,top) (pop todo))
+                   (children (gethash node mate-tree--children))
+                   (forks (and (cdr children) t))
+                   (level (if several (max 0 (1- indent)) indent))
+                   (connector (and connector (not top)))
+                   (below (if (or forks (and branched (> indent 0))) (1+ indent) indent))
+                   (parts nil))
+        (dotimes (i level)
+          (push (cond
+                 ((assq i gutters) (if (cdr (assq i gutters)) "│  " "   "))
+                 ((and connector (= i (1- level)))
+                  (concat (if last "└" "├")
+                          (cond ((memq node mate-tree--folded) "⊞")
+                                ((mate-tree--foldable-p node) "⊟")
+                                (t "─"))
+                          " "))
+                 (t "   "))
+                parts))
+        (puthash node
+                 (concat (propertize (string-join (nreverse parts)) 'face 'shadow)
+                         (and (memq node mate-tree--folded) (not connector)
+                              (propertize "⊞ " 'face 'font-lock-keyword-face)))
+                 prefixes)
+        (when connector
+          (setq gutters (append gutters (list (cons (max 0 (1- level)) (not last))))))
+        (setq todo (append (mapcar (lambda (n) (list n below forks forks
+                                                     (eq n (car (last children))) gutters nil))
+                                   children)
+                           todo))))
+    prefixes))
+
+;;;;;; Drawing
+
+(defun mate-tree--label-time (time)
+  "Return TIME, when a label was set, as short as today's date allows."
+  (format-time-string
+   (cond ((equal (format-time-string "%F" time) (format-time-string "%F")) "%H:%M")
+         ((equal (format-time-string "%Y" time) (format-time-string "%Y")) "%-m/%-d %H:%M")
+         (t "%y/%-m/%-d %H:%M"))
+   time))
+
+(defun mate-tree--text (node)
+  "Return what the line of NODE says."
+  (let ((text (string-trim (replace-regexp-in-string "[\n\t]" " " (mate-tree--content node)))))
+    (pcase (mate--node-kind node)
+      ('user (concat (propertize "user: " 'face 'font-lock-keyword-face) text))
+      ('ai (concat (propertize "assistant: " 'face 'success)
+                   (cond ((not (string-empty-p text)) text)
+                         ((mate--node-aborted node) (propertize "(aborted)" 'face 'shadow))
+                         (t (propertize "(no content)" 'face 'shadow)))))
+      ('tool
+       (propertize (format "[%s: %s%s]" (mate--node-tool node)
+                           (substring text 0 (min 50 (length text)))
+                           (if (> (length text) 50) "..." ""))
+                   'face 'shadow))
+      ('compaction (propertize "[compaction]" 'face 'font-lock-keyword-face))
+      (_ (propertize "[restored conversation]" 'face 'shadow)))))
+
+(defun mate-tree--draw ()
+  "Draw the tree again, the selection staying on its entry if shown.
+Else it goes to the nearest entry shown above it, or to the last one."
+  (mate-tree--find-visible)
+  (let ((inhibit-read-only t)
+        (prefixes (mate-tree--prefixes))
+        (first t)
+        (target mate-tree--selected))
+    (erase-buffer)
+    (seq-doseq (node mate-tree--rows)
+      (unless first (insert "\n"))
+      (setq first nil)
+      (insert "  " (gethash node prefixes)
+              (if (gethash node mate-tree--active)
+                  (propertize "• " 'face 'font-lock-keyword-face) ""))
+      (let ((anchor (current-column)))
+        (when-let* ((label (mate--node-label node)))
+          (insert (propertize (format "[%s] " label) 'face 'warning))
+          (when (and mate-tree--times (mate--node-label-time node))
+            (insert (propertize (concat (mate-tree--label-time (mate--node-label-time node)) " ")
+                                'face 'shadow))))
+        (insert (mate-tree--text node))
+        (put-text-property (line-beginning-position) (point) 'mate-tree-anchor anchor)))
+    (when first (insert (propertize "  No entries found" 'face 'shadow)))
+    (while (and target (not (seq-contains-p mate-tree--rows target #'eq)))
+      (setq target (mate--node-parent target)))
+    (mate-tree--goto (or (and target (seq-position mate-tree--rows target #'eq))
+                         (1- (length mate-tree--rows))))))
+
+(defun mate-tree--index ()
+  "Return the number of the selected line, from 0."
+  (min (1- (line-number-at-pos)) (max 0 (1- (length mate-tree--rows)))))
+
+(defun mate-tree--node ()
+  "Return the selected entry, or nil."
+  (and (not (seq-empty-p mate-tree--rows)) (aref mate-tree--rows (mate-tree--index))))
+
+(defun mate-tree--goto (index)
+  "Select line INDEX, from 0."
+  (goto-char (point-min))
+  (forward-line (max 0 index))
+  ;; At the start of the text: Emacs scrolls a deep branch into view.
+  (move-to-column (or (get-text-property (point) 'mate-tree-anchor) 0))
+  (mate-tree--follow))
+
+(defun mate-tree--follow ()
+  "Mark the line of point as the selected one."
+  (let ((node (mate-tree--node)))
+    (when node (setq mate-tree--selected node))
+    (move-overlay mate-tree--overlay (line-beginning-position)
+                  (min (point-max) (1+ (line-end-position))))
+    (overlay-put mate-tree--overlay 'before-string nil)
+    (let ((inhibit-read-only t))
+      (with-silent-modifications
+        (remove-text-properties (point-min) (point-max) '(display nil))
+        (when node
+          (put-text-property (line-beginning-position) (+ 2 (line-beginning-position))
+                             'display (propertize "› " 'face 'font-lock-keyword-face)))))
+    (force-mode-line-update)))
+
+;;;;;; Commands
+
+(defun mate-tree-next (&optional n)
+  "Select the entry N lines down; after the last comes the first."
+  (interactive "p")
+  (let ((size (length mate-tree--rows)))
+    (when (> size 0)
+      (mate-tree--goto (mod (+ (mate-tree--index) (or n 1)) size)))))
+
+(defun mate-tree-previous (&optional n)
+  "Select the entry N lines up; before the first comes the last."
+  (interactive "p")
+  (mate-tree-next (- (or n 1))))
+
+(defun mate-tree-page-down (&optional n)
+  "Select the entry N windows down, or the last one."
+  (interactive "p")
+  (mate-tree--goto (max 0 (min (1- (length mate-tree--rows))
+                               (+ (mate-tree--index)
+                                  (* (or n 1) (max 1 (1- (window-body-height)))))))))
+
+(defun mate-tree-page-up (&optional n)
+  "Select the entry N windows up, or the first one."
+  (interactive "p")
+  (mate-tree-page-down (- (or n 1))))
+
+(defun mate-tree--search (query)
+  "Search QUERY: every word of it must be in an entry."
+  (setq mate-tree--query query mate-tree--folded nil)
+  (mate-tree--draw))
+
+(defun mate-tree-type (n)
+  "Add the character typed, N times, to the search."
+  (interactive "p")
+  (mate-tree--search (concat mate-tree--query (make-string n last-command-event))))
+
+(defun mate-tree-erase ()
+  "Remove the last character of the search."
+  (interactive)
+  (unless (string-empty-p mate-tree--query)
+    (mate-tree--search (substring mate-tree--query 0 -1))))
+
+(defun mate-tree--close ()
+  "Close the tree and show the harness in its window again."
+  (let ((win (selected-window)))
+    (quit-window)
+    (when (and (window-live-p win) (buffer-live-p mate--harness)
+               (not (get-buffer-window mate--harness)))
+      (select-window win)
+      (switch-to-buffer mate--harness nil t))))
+
+(defun mate-tree-quit ()
+  "Clear the search; without one, close the tree."
+  (interactive)
+  (if (string-empty-p mate-tree--query)
+      (mate-tree--close)
+    (mate-tree--search "")))
+
+(defun mate-tree--set-filter (filter)
+  "Show the tree through FILTER."
+  (setq mate-tree--filter filter mate-tree--folded nil)
+  (mate-tree--draw))
+
+(defun mate-tree--toggle-filter (filter)
+  "Show the tree through FILTER, or the default one when it is on."
+  (mate-tree--set-filter (if (eq mate-tree--filter filter) 'default filter)))
+
+(defun mate-tree-filter-default ()
+  "Show every entry."
+  (interactive) (mate-tree--set-filter 'default))
+(defun mate-tree-filter-no-tools ()
+  "Hide the Lisp and the edits, or show them again."
+  (interactive) (mate-tree--toggle-filter 'no-tools))
+(defun mate-tree-filter-user ()
+  "Show only your requests, or everything again."
+  (interactive) (mate-tree--toggle-filter 'user-only))
+(defun mate-tree-filter-labeled ()
+  "Show only the labeled entries, or everything again."
+  (interactive) (mate-tree--toggle-filter 'labeled-only))
+(defun mate-tree-filter-all ()
+  "Show everything, as pi's filter of that name.
+pi then adds its settings changes, which mate does not record."
+  (interactive) (mate-tree--toggle-filter 'all))
+
+(defun mate-tree-filter-next (&optional n)
+  "Show the tree through the filter N places on (see `mate--tree-filters')."
+  (interactive "p")
+  (mate-tree--set-filter
+   (nth (mod (+ (seq-position mate--tree-filters mate-tree--filter) (or n 1))
+             (length mate--tree-filters))
+        mate--tree-filters)))
+
+(defun mate-tree-filter-previous (&optional n)
+  "Show the tree through the filter N places back."
+  (interactive "p")
+  (mate-tree-filter-next (- (or n 1))))
+
+(defun mate-tree--branch-start (down)
+  "Return the line where a branch starts next, DOWN or up, from 0.
+Without one, it is where this branch ends or the tree starts."
+  (let* ((from (mate-tree--index))
+         (node (mate-tree--node))
+         (line (lambda (n) (seq-position mate-tree--rows n #'eq)))
+         found)
+    (while (not found)
+      (let* ((parent (gethash node mate-tree--parents))
+             (next (gethash (if down node parent) mate-tree--children)))
+        (cond
+         (down (cond ((null next) (setq found (funcall line node)))
+                     ((cdr next) (setq found (funcall line (car next))))
+                     (t (setq node (car next)))))
+         ((null parent) (setq found (funcall line node)))
+         ((and (cdr next) (< (funcall line node) from)) (setq found (funcall line node)))
+         (t (setq node parent)))))
+    found))
+
+(defun mate-tree-fold-or-up ()
+  "Fold the branch that starts here; elsewhere, go up to where one starts."
+  (interactive)
+  (when-let* ((node (mate-tree--node)))
+    (if (and (mate-tree--foldable-p node) (not (memq node mate-tree--folded)))
+        (progn (push node mate-tree--folded) (mate-tree--draw))
+      (mate-tree--goto (mate-tree--branch-start nil)))))
+
+(defun mate-tree-unfold-or-down ()
+  "Unfold the branch folded here; elsewhere, go down to where one starts."
+  (interactive)
+  (when-let* ((node (mate-tree--node)))
+    (if (memq node mate-tree--folded)
+        (progn (setq mate-tree--folded (delq node mate-tree--folded)) (mate-tree--draw))
+      (mate-tree--goto (mate-tree--branch-start t)))))
+
+(defun mate-tree-copy ()
+  "Copy the whole text of the selected entry, or the region when active."
+  (interactive)
+  (if (use-region-p)
+      (call-interactively #'kill-ring-save)
+    (let ((text (mate--node-text (or (mate-tree--node) (user-error "No entry here")))))
+      (when (string-blank-p (or text "")) (user-error "This entry has no text to copy"))
+      (kill-new text)
+      (message "Copied the selected entry"))))
+
+(defun mate-tree-label (label)
+  "Give the selected entry the LABEL you type; an empty one removes it."
+  (interactive
+   (list (read-string "Label (empty to remove): "
+                      (mate--node-label (or (mate-tree--node) (user-error "No entry here"))))))
+  (let ((node (mate-tree--node)) (label (string-trim label)))
+    (setf (mate--node-label node) (and (not (string-empty-p label)) label)
+          (mate--node-label-time node) (and (not (string-empty-p label)) (float-time)))
+    (when (eq mate-tree--root mate--tree) (mate--tree-save))
+    (mate-tree--draw)))
+
+(defun mate-tree-toggle-label-times ()
+  "Show or hide when each label was set."
+  (interactive)
+  (setq mate-tree--times (not mate-tree--times))
+  (mate-tree--draw))
+
+(defun mate-tree-select ()
+  "Move the conversation to the selected entry (see `mate-tree')."
+  (interactive)
+  (let ((node (or (mate-tree--node) (user-error "No entry here"))))
+    (when mate--busy (user-error "Still working; C-c C-c in the harness cancels"))
+    (mate-tree--close)
+    (if (eq (mate--node-kind node) 'user)
+        (mate--tree-go (mate--node-parent node) (mate--node-text node))
+      (mate--tree-go node))))
+
+(defun mate-tree-select-mouse (event)
+  "Move the conversation to the entry clicked on with EVENT."
+  (interactive "e")
+  (mouse-set-point event)
+  (mate-tree-select))
 
 (defun mate-tree ()
   "Show this conversation as a tree, and move to any point of it.
-On one of your requests, RET takes the conversation back to just before
-it and puts its text at the prompt, to edit and send again.  On a reply
-of the AI, RET continues right after it.  The branch you leave stays in
-the tree.
+It looks and works as pi's /tree.  On one of your requests, RET takes
+the conversation back to just before it and puts its text at the prompt,
+to edit and send again.  On another entry, RET continues right after it.
+The branch you leave stays in the tree.  Typing searches, TAB changes
+the filter; `mate-tree-mode' lists the other keys.
 
 Only the conversation moves: files, buffers and what commands did stay
 as they are (\\`C-/' in a buffer undoes the AI's edits there).  The next
 request sends the canvas again and tells the AI so.
 
-The tree lasts as long as the session: a new conversation, another AI
-or a stopped agent starts a new one."
+The tree comes back when `mate-restore-session' reopens one of its
+sessions (see `mate-tree-save').  A new conversation, another AI or a
+stopped agent starts a new one."
   (interactive)
   (unless (buffer-live-p mate--harness) (user-error "Open the harness first (M-x mate)"))
   (let ((win (or (get-buffer-window mate--harness)
                  (user-error "The harness is not visible")))
         (buf (get-buffer-create "*mate-tree*"))
-        (path (mate--tree-path))
-        (root (mate--tree-root)))
-    (with-current-buffer buf
-      (mate-tree-mode)
-      (let ((inhibit-read-only t)
-            (mate--tree-width (window-max-chars-per-line win)))
-        (erase-buffer)
-        (mate--tree-insert "" "○ " (if (mate--node-restored root)
-                                       "the restored conversation"
-                                     "start of the conversation")
-                           root 'reply path)
-        (mate--tree-draw root "" path))
-      (goto-char (point-min))
-      (when (search-forward "◀ you are here" nil t) (forward-line 0)))
+        (root (mate--tree-root))
+        (here mate--tree-here))
+    (unless (or (mate--node-children root) (mate--node-restored root))
+      (user-error "No entries in this conversation yet"))
     ;; In the harness's window: a new window would count as a canvas.
     (select-window win)
-    (switch-to-buffer buf nil t)))
-
-(defun mate-tree-select ()
-  "Move the conversation to the request or reply at point (see `mate-tree')."
-  (interactive)
-  (pcase-let ((`(,node . ,part) (or (get-text-property (line-beginning-position) 'mate-tree)
-                                    (user-error "No request or reply on this line"))))
-    (when mate--busy (user-error "Still working; C-c C-c cancels"))
-    (quit-window)
-    (if (eq part 'request)
-        (mate--tree-go (mate--node-parent node) (mate--node-text node))
-      (mate--tree-go node))))
+    (switch-to-buffer buf nil t)
+    (mate-tree-mode)
+    ;; After the mode: a global mode may have turned them on.
+    (setq display-line-numbers nil)
+    (setq mate-tree--root root
+          mate-tree--here here
+          mate-tree--selected here
+          mate-tree--filter (if (memq mate-tree-filter mate--tree-filters) mate-tree-filter 'default)
+          mate-tree--active (make-hash-table :test 'eq))
+    (while here
+      (puthash here t mate-tree--active)
+      (setq here (mate--node-parent here)))
+    (mate-tree--draw)
+    (message "%s" (substitute-command-keys
+                   "\\`RET' go there · \\`TAB' filter · \\`C-c C-p'/\\`C-c C-n' fold, branch · \\`L' label · \\`M-w' copy · \\`C-g' close"))))
 
 ;;;; Agent connection
 
@@ -2217,7 +2909,8 @@ A session that existed is marked lost (see `mate--session-lost')."
         mate--rules-pending nil mate--prompt-text nil
         mate--view-approved nil mate--agent-prompt-caps nil
         mate--restored-pending nil mate--session-cwd nil
-        mate--replaying nil mate--replay nil
+        mate--replaying nil mate--replay nil mate--replay-cursors nil
+        mate--replay-message nil
         mate--started nil mate--last-activity nil
         mate--tree nil mate--tree-here nil mate--tree-tips nil
         mate--tree-moved nil mate--agent-forks nil
@@ -2287,9 +2980,12 @@ only while a request is in flight (see `mate--prompt-text')."
   (setq mate--last-activity (float-time))
   (let* ((upd (map-nested-elt note '(params update)))
          (kind (map-elt upd 'sessionUpdate)))
-    (when (and (equal kind "agent_message_chunk") (or mate--replaying mate--prompt-text))
+    (when (and (equal kind "agent_message_chunk") mate--prompt-text (not mate--replaying))
       (mate--tree-note-message (map-elt upd 'messageId)))
-    (cond ((equal kind "cursor_update") (mate--tree-note-cursor upd))
+    (cond ((equal kind "cursor_update")
+           (if mate--replaying
+               (mate--tree-note-replayed-cursor upd)
+             (mate--tree-note-cursor upd)))
           (mate--replaying
            ;; A restored session sends its history back: kept to be shown,
            ;; its old tool calls are not news.
@@ -2298,9 +2994,15 @@ only while a request is in flight (see `mate--prompt-text')."
                         ("agent_message_chunk" 'ai)))
                  (text (map-nested-elt upd '(content text))))
              (when (and who (stringp text))
-               (if (eq (car-safe (car mate--replay)) who)
-                   (setcdr (car mate--replay) (concat (cdar mate--replay) text))
-                 (push (cons who text) mate--replay)))))
+               (let ((id (map-elt upd 'messageId)))
+                 (if (and (eq (car-safe (car mate--replay)) who)
+                          ;; Two messages of yours in a row, such as the
+                          ;; summary of a compaction and a request.
+                          (not (and (eq who 'you) id mate--replay-message
+                                    (not (equal id mate--replay-message)))))
+                     (setcdr (car mate--replay) (concat (cdar mate--replay) text))
+                   (push (cons who text) mate--replay))
+                 (setq mate--replay-message id)))))
           ((and (equal kind "agent_message_chunk") mate--prompt-text)
            ;; pi greets a new session, sometimes once the request is out;
            ;; only its replies have a message id.
@@ -2561,7 +3263,6 @@ making a new one."
                          mate--state 'ready
                          mate--rules-pending (and (not restore)
                                                   (eq (mate--agent-rules) 'first-message)))
-                   (setf (mate--node-session mate--tree) session)
                    ;; `mate--last-sent' already describes the prompt
                    ;; about to go out: `mate--reset' cleared it before
                    ;; that prompt was built (see `mate-send').
@@ -2611,6 +3312,9 @@ applied, then the busy flag is cleared and SCOPE freed, whatever happens."
                                    (buffer-name canvas))
                            'warning))
               (let ((result (mate--apply canvas blocks scope)))
+                (when (car result)
+                  (mate--tree-add-tools
+                   "edit" (list (mate--tree-edit-text (length (car result)) canvas))))
                 (mate--log "applied=%d skipped=%d outside=%d round=%d"
                            (length (car result)) (length (cdr result)) mate--outside-count
                            round)
@@ -3412,8 +4116,8 @@ fewer than `mate-auto-continue-max' requests were sent this way."
         (with-current-buffer mate--harness
           (condition-case err
               (mate--send-text
-               (format "[Sent by mate, not typed by the user.] The Lisp the user approved opened %s in the canvas window, so it is now the canvas, shown above. Carry on with the user's request on it: %s"
-                       (buffer-name new) (or mate--request-line ""))
+               (format "%s The Lisp the user approved opened %s in the canvas window, so it is now the canvas, shown above. Carry on with the user's request on it: %s"
+                       mate--continue-mark (buffer-name new) (or mate--request-line ""))
                (buffer-name new))
             (user-error
              (mate--say (format "-- not continuing on %s: %s" (buffer-name new)
@@ -3455,6 +4159,9 @@ happened to the edits is noted for the next request."
             (mate--say (mate--reply-text prose) mate--ai-reply-faces))
           (when blocks
             (let ((result (mate--apply canvas blocks scope)))
+              (when (car result)
+                (mate--tree-add-tools
+                 "edit" (list (mate--tree-edit-text (length (car result)) canvas))))
               (dolist (line (mate--summary "" blocks result (buffer-name canvas) mate--outside-count))
                 (mate--say (car line) (cdr line)))
               (setq edits (string-join (mate--edits-lines reply blocks result mate--outside-count)
@@ -3468,6 +4175,7 @@ happened to the edits is noted for the next request."
                  (total (+ mate--read-chars chars)))
             (mate--log "elisp round %d: asked=%d masked=%d chars=%d forms=%S"
                        round (plist-get ans :asked) (plist-get ans :masked) chars forms)
+            (when (= turn mate--turn) (mate--tree-add-tools "elisp" forms))
             (cond
              ;; Many small reads add up: ask once per canvas and session,
              ;; like a large canvas sent at once (`mate--confirm-size').
@@ -4302,19 +5010,25 @@ A missing or unreadable file gives nil."
                     (read (current-buffer))))))
       (and (listp data) (seq-filter (lambda (e) (and (listp e) (plist-get e :id))) data)))))
 
+(defun mate--write-private (file comment data)
+  "Write COMMENT, then DATA as Lisp, to FILE, readable by you only."
+  (make-directory (file-name-directory file) t)
+  (with-file-modes #o600
+    (with-temp-file file
+      (set-buffer-multibyte t)
+      (setq buffer-file-coding-system 'utf-8-unix)
+      (insert comment)
+      (let ((print-length nil) (print-level nil) (print-circle nil) (print-escape-newlines t))
+        (prin1 data (current-buffer)))
+      (insert "\n")))
+  (set-file-modes file #o600))
+
 (defun mate--index-write (entries)
   "Write ENTRIES to `mate-session-index-file', readable by you only."
-  (let ((file mate-session-index-file))
-    (make-directory (file-name-directory file) t)
-    (with-file-modes #o600
-      (with-temp-file file
-        (set-buffer-multibyte t)
-        (setq buffer-file-coding-system 'utf-8-unix)
-        (insert ";; mate's sessions, for M-x mate-restore-session.  -*- lisp-data -*-\n")
-        (let ((print-length nil) (print-level nil) (print-escape-newlines t))
-          (prin1 entries (current-buffer)))
-        (insert "\n")))
-    (set-file-modes file #o600)))
+  (mate--write-private
+   mate-session-index-file
+   ";; mate's sessions, for M-x mate-restore-session.  -*- lisp-data -*-\n"
+   entries))
 
 (defun mate--index-note ()
   "Note the current session in the session list, after a request ended.
@@ -4337,7 +5051,8 @@ error here is only logged: the list must never stop a request."
                                       (plist-get old :canvas))
                             :request (or (plist-get old :request)
                                          (truncate-string-to-width
-                                          (car (split-string mate--request-line "\n")) 80 nil nil "…")))))
+                                          (car (split-string mate--request-line "\n")) 80 nil nil "…"))
+                            :tree (plist-get old :tree))))
           (mate--index-write
            (seq-take (cons entry (remq old entries)) mate-session-index-max)))
       (error (mate--log "session list not written: %s" (error-message-string err))))))
@@ -4556,7 +5271,7 @@ read them again.  Only AIs whose entry in
     (when note (mate--say (concat "-- " note) 'shadow)))
   (setq mate-agent (plist-get entry :agent)
         mate--outcome nil mate--session-lost nil
-        mate--busy t mate--replaying t mate--replay nil
+        mate--busy t mate--replaying t mate--replay nil mate--replay-cursors nil
         mate--tree nil)
   (setf (mate--node-restored (mate--tree-root)) t)
   (mate--say (format "-- restoring the %s session of %s…" mate-agent
@@ -4567,6 +5282,7 @@ read them again.  Only AIs whose entry in
    (lambda ()
      (let ((turns (reverse mate--replay)))
        (setq mate--busy nil mate--restored-pending t mate--replaying nil mate--replay nil)
+       (mate--tree-restore entry turns)
        (if turns
            (mate--show-replay turns)
          (mate--say "-- this AI reopened the conversation without sending it back: it is not shown" 'shadow)))

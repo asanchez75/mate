@@ -187,24 +187,43 @@ are refused while the AI works. `\!` sends a request starting with `!`.
 
 ## Going back in a conversation
 
-`C-c C-t` (`M-x mate-tree`) shows the conversation as a tree in the harness window:
+`C-c C-t` (`M-x mate-tree`) shows the conversation as a tree in the harness window, as
+pi's `/tree` does:
 
 ```
-○ start of the conversation
-14:02 ❯ Shorten the introduction
-      ● Done: two sentences instead of five.
-├─ 14:05 ❯ Now translate it to French
-│        ● Translated.
-└─ 14:09 ❯ Now translate it to Spanish
-         ● Translated.  ◀ you are here
+  • user: Shorten the introduction
+  • assistant: Done: two sentences instead of five.
+  ├⊟ • user: Now translate it to Spanish
+› │     • assistant: Translated.
+  └⊟ user: Now translate it to French
+        assistant: Translated.
 ```
 
-`RET` on a request goes back to just before it and puts its text at the prompt, to edit
-and send again; on a reply, it continues after it. The branch you leave stays in the
-tree. Only the conversation moves: your files stay as they are, and the AI is told so
-and gets the canvas again. Claude, Codex and pi only (`:tree` in `mate-agents`); pi needs
-the [`pi-acp` build with session cursors](https://github.com/asanchez75/pi-acp/releases).
-The tree is gone after a new conversation, a switch of AI or a restart.
+`•` marks what the AI remembers now, `›` the selected entry; the current branch comes
+first. The Lisp the AI ran and its edits are entries too (`[elisp: …]`, `[edit: …]`).
+
+| Key | Action |
+|---|---|
+| `RET` | On a request: go back to just before it, its text at the prompt to edit and send again. On another entry: continue after it |
+| `↑` `↓`, `C-p` `C-n` | Move; `←` `→`, `PgUp` `PgDn`, `M-v` `C-v`: by a window |
+| any character | Search (every word must match); `DEL` erases |
+| `TAB`, `S-TAB` | Next, previous filter: default, no tools, user, labeled, all |
+| `C-c C-d` / `C-t` / `C-u` / `C-l` / `C-a` | Default, no tools, user, labeled, all (each after `C-c`) |
+| `C-c C-p`, `C-c C-n` | Fold or go up a branch, unfold or go down |
+| `L`, `T` | Label the entry, show when labels were set |
+| `M-w` | Copy the entry's whole text |
+| `C-g`, `Esc` | Clear the search, then close |
+
+The branch you leave stays in the tree. Only the conversation moves: your files stay as
+they are, and the AI is told so and gets the canvas again. After going to a Lisp entry, the
+AI remembers asking for that Lisp, not its result. Claude, Codex and pi only (`:tree` in
+`mate-agents`); pi needs the
+[`pi-acp` build with session cursors](https://github.com/asanchez75/pi-acp/releases).
+
+Restoring a session brings back all its branches and labels. mate keeps them in `trees/`
+next to the session list, readable by you only: your requests, the AI's replies and the
+Lisp it ran, not the results. Set `mate-tree-save` to nil to keep none. A new conversation
+or a switch of AI starts a new tree. Not in mate: pi's summary of the branch you leave.
 
 ## Restoring a conversation
 

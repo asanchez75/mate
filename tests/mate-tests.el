@@ -1639,6 +1639,14 @@ was freed.  No agent is started."
         (setq todo (append (mate--node-children n) todo))))
     found))
 
+(defun mate-test--reply (text)
+  "Return the AI's last reply to the newest request TEXT."
+  (let ((node (mate-test--node text)) next)
+    (while (setq next (seq-find (lambda (n) (memq (mate--node-kind n) '(ai tool)))
+                                (mate--node-children node)))
+      (setq node next))
+    (mate--tree-owner node)))
+
 (defmacro mate-test-with-tree (&rest body)
   "Run BODY after three requests: one, two, three, in session test-session."
   (declare (indent 0))
@@ -1687,12 +1695,12 @@ was freed.  No agent is started."
       (mate-test--ask-ai "four")
       (should-not (string-search "<moved>" (mate-test--sent-text (car requests))))
       (mate-test--turn requests "r" "m-four")
-      (should (= 2 (length (mate--node-children (mate-test--node "two"))))))))
+      (should (= 2 (length (mate--node-children (mate-test--reply "two"))))))))
 
 (ert-deftest mate-tree-returns-to-a-branch-without-a-fork ()
   (mate-test-with-tree
-    (let ((three (mate-test--node "three")))
-      (mate--tree-go (mate--node-parent three))
+    (let ((three (mate-test--reply "three")) (two (mate-test--reply "two")))
+      (mate--tree-go two)
       (funcall (plist-get (car requests) :on-success) '((sessionId . "forked")))
       (let ((n (length requests)))
         (mate--tree-go three)
@@ -1700,7 +1708,7 @@ was freed.  No agent is started."
         (should (equal mate--session "test-session"))
         (should (eq mate--tree-here three))
         ;; And back to the unused fork.
-        (mate--tree-go (mate--node-parent three))
+        (mate--tree-go two)
         (should (= n (length requests)))
         (should (equal mate--session "forked"))))))
 
@@ -1716,7 +1724,7 @@ was freed.  No agent is started."
 (ert-deftest mate-tree-failed-move-changes-nothing ()
   (mate-test-with-tree
     (let ((here mate--tree-here))
-      (mate--tree-go (mate-test--node "one"))
+      (mate--tree-go (mate-test--reply "one"))
       (funcall (plist-get (car requests) :on-failure) '((message . "no such cursor")))
       (should-not mate--busy)
       (should (eq mate--tree-here here))
@@ -1726,7 +1734,7 @@ was freed.  No agent is started."
 
 (ert-deftest mate-tree-refuses-what-it-cannot-do ()
   (mate-test-with-tree
-    (let ((one (mate-test--node "one")) (n (length requests)))
+    (let ((one (mate-test--reply "one")) (n (length requests)))
       (let ((mate--busy t)) (should-error (mate--tree-go one) :type 'user-error))
       (let ((mate-agent 'agy)) (should-error (mate--tree-go one) :type 'user-error))
       (let ((mate--agent-forks nil)) (should-error (mate--tree-go one) :type 'user-error))
@@ -1739,61 +1747,283 @@ was freed.  No agent is started."
       (should (= n (length requests)))
       (should-not mate--busy))))
 
-(ert-deftest mate-tree-lisp-rounds-belong-to-their-request ()
-  "A request's end is after its last round, not after its first message."
+(ert-deftest mate-tree-shows-the-steps-of-a-request ()
+  "Each reply has its own point to go back to; its Lisp uses the reply's."
   (mate-test-with-tree
     (mate-test--ask-ai "look")
     (mate-test--turn requests "Looking.\n<<<ELISP\n(buffer-name)\nELISP>>>" "m-r0")
     (should mate--busy)
-    (let ((look (mate-test--node "look")))
-      (should (equal (mate--node-cursor look) "after-m-r0"))
-      (mate-test--note '((sessionUpdate . "agent_message_chunk") (messageId . "m-r1")
-                         (content (type . "text") (text . ""))))
-      (should-not (mate--node-cursor look))
-      (mate-test--turn requests "It is a.txt." "m-r1")
-      (should (equal (mate--node-cursor look) "after-m-r1"))
-      (should (equal (mate--node-reply look) "It is a.txt."))
-      (should-not (mate--node-children look))
-      (should-not mate--busy)
-      ;; A cursor anchored to an older message is not its end.
+    (mate-test--note '((sessionUpdate . "agent_message_chunk") (messageId . "m-r1")
+                       (content (type . "text") (text . ""))))
+    (should-not (mate--node-cursor mate--tree-here))
+    (mate-test--turn requests "It is a.txt." "m-r1")
+    (should-not mate--busy)
+    (let* ((last mate--tree-here) (lisp (mate--node-parent last))
+           (first (mate--node-parent lisp)))
+      (should (equal (mapcar #'mate--node-kind (list last lisp first)) '(ai tool ai)))
+      (should (equal (mapcar #'mate--node-text (list last lisp first))
+                     '("It is a.txt." "(buffer-name)" "Looking.")))
+      (should (equal (mate--node-cursor last) "after-m-r1"))
+      (should (equal (mate--node-cursor first) "after-m-r0"))
+      ;; A late cursor goes to its own reply.
       (mate-test--note '((sessionUpdate . "cursor_update") (cursorId . "late") (capabilities (fork))
                          (anchor (type . "agent_message") (messageId . "m-r0") (position . "after"))))
-      (should (equal (mate--node-cursor look) "after-m-r1")))))
-
-(ert-deftest mate-tree-buffer-draws-branches-and-escapes-bang ()
-  (mate-test-with-tree
-    (let ((three (mate-test--node "three")))
-      (mate--tree-go (mate--node-parent three) "!three")
+      (should (equal (mate--node-cursor last) "after-m-r1"))
+      (should (equal (mate--node-cursor first) "late"))
+      (mate--tree-go lisp)
+      (should (equal (map-nested-elt (plist-get (car requests) :request) '(:params cursorId)) "late"))
       (funcall (plist-get (car requests) :on-success) '((sessionId . "forked")))
-      ;; Not a command of yours when sent again.
-      (should (equal (buffer-substring-no-properties (mate--input-start) (point-max)) "\\!three"))
-      (mate--show-input "")
-      (mate-test--ask-ai "3b")
-      (mate-test--turn requests "reply 3b" "m-3b")
-      (save-window-excursion
-        (switch-to-buffer mate--harness)
-        (mate-tree)
-        (unwind-protect
-            (let ((text (replace-regexp-in-string "[0-9][0-9]:[0-9][0-9]" "TT"
-                                                  (buffer-substring-no-properties (point-min) (point-max)))))
-              (should (equal text (concat "○ start of the conversation\n"
-                                          "TT > one\n      * reply one\n"
-                                          "TT > two\n      * reply two\n"
-                                          "├─ TT > three\n│        * reply three\n"
-                                          "└─ TT > 3b\n         * reply 3b  ◀ you are here\n")))
-              ;; Point starts there; RET on a request gives (NODE . request).
-              (should (looking-at-p ".*reply 3b"))
-              (goto-char (point-min)) (search-forward "> two")
-              (should (eq (cdr (get-text-property (line-beginning-position) 'mate-tree)) 'request)))
-          (kill-buffer "*mate-tree*"))))))
+      (should (eq mate--tree-here lisp))
+      (should (string-search "but not the result" (mate-test--harness-text))))))
 
-(ert-deftest mate-tree-long-line-keeps-the-marker ()
-  (let* ((node (make-mate--node :text "q")) (mate--tree-here node) (mate--tree-width 60))
-    (with-temp-buffer
-      (mate--tree-insert "│  " "* " (make-string 300 ?x) node 'reply (list node))
-      (goto-char (point-min))
-      (should (< (string-width (buffer-substring (point) (line-end-position))) 60))
-      (should (looking-at-p ".*x…  ◀ you are here$")))))
+(ert-deftest mate-tree-notes-applied-edits-and-cancelled-replies ()
+  (mate-test-with-tree
+    (with-current-buffer canvas (erase-buffer) (insert "old text\n"))
+    (mate-test--ask-ai "edit")
+    (mate-test--turn requests (mate-test--block "old text" "new text") "m-e")
+    (should (eq (mate--node-kind mate--tree-here) 'tool))
+    (should (string-match-p "a\\.txt (1 edit)\\'" (mate--node-text mate--tree-here)))
+    ;; The session still ends there: no fork to go there again.
+    (should (eq (cdr (assoc "test-session" mate--tree-tips)) mate--tree-here))
+    (mate-test--ask-ai "stop")
+    (mate-cancel)
+    (mate-test--turn requests "" "m-s")
+    (should (mate--node-aborted mate--tree-here))))
+
+(defmacro mate-test-in-tree (&rest body)
+  "Run BODY in the tree buffer of three requests, with a branch \"3b\".
+`shown' returns its text; `press' runs what KEYS are bound to."
+  (declare (indent 0))
+  `(mate-test-with-tree
+     (mate--tree-go (mate-test--reply "two") "!three")
+     (funcall (plist-get (car requests) :on-success) '((sessionId . "forked")))
+     ;; Not a command of yours when sent again.
+     (should (equal (buffer-substring-no-properties (mate--input-start) (point-max)) "\\!three"))
+     (mate--show-input "")
+     (mate-test--ask-ai "3b")
+     (mate-test--turn requests "reply 3b" "m-3b")
+     (save-window-excursion
+       (switch-to-buffer mate--harness)
+       (mate-tree)
+       (cl-flet ((shown () (buffer-substring-no-properties (point-min) (point-max)))
+                 (press (&rest keys)
+                   (dolist (key keys)
+                     (let* ((k (kbd key)) (cmd (key-binding k))
+                            (last-command-event (aref k (1- (length k)))))
+                       (call-interactively cmd)))))
+         (ignore #'shown #'press)
+         (unwind-protect (progn ,@body)
+           (when (get-buffer "*mate-tree*") (kill-buffer "*mate-tree*")))))))
+
+(ert-deftest mate-tree-buffer-looks-as-in-pi ()
+  (mate-test-in-tree
+    (should (equal (shown) (concat "  • user: one\n  • assistant: reply one\n"
+                                   "  • user: two\n  • assistant: reply two\n"
+                                   "  ├⊟ • user: 3b\n  │     • assistant: reply 3b\n"
+                                   "  └⊟ user: three\n        assistant: reply three")))
+    (should (looking-at-p "assistant: reply 3b\\|• assistant: reply 3b"))
+    (should (string-search "(6/8)" (mate-tree--header)))
+    ;; Around the ends.
+    (press "<down>" "<down>" "C-n") (should (= (mate-tree--index) 0))
+    (press "C-p") (should (= (mate-tree--index) 7))
+    ;; Folding, and going from branch to branch.
+    (press "C-c C-p") (should (= (mate-tree--index) 6))
+    (press "C-c C-p")
+    (should (string-suffix-p "  └⊞ user: three" (shown)))
+    (press "C-c C-n") (should (string-suffix-p "assistant: reply three" (shown)))))
+
+(ert-deftest mate-tree-buffer-searches-and-filters ()
+  (mate-test-in-tree
+    (press "3" "b" "SPC" "u" "s")
+    (should (equal (shown) "  • user: 3b"))
+    (press "DEL" "DEL") (should (equal mate-tree--query "3b "))
+    (press "%") (should (string-search "%%" (mate-tree--header)))
+    (should (equal (shown) "  No entries found"))
+    (should-error (mate-tree-select) :type 'user-error)
+    ;; C-g clears the search, then closes.
+    (press "C-g") (should (= (length mate-tree--rows) 8))
+    (press "C-c C-u")
+    (should (equal (shown) (concat "  • user: one\n  • user: two\n  ├─ • user: 3b\n  └─ user: three")))
+    (press "TAB") (should (eq mate-tree--filter 'labeled-only))
+    (should (equal (shown) "  No entries found"))
+    (press "TAB" "TAB" "<backtab>") (should (eq mate-tree--filter 'all))
+    (press "C-c C-d")
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) " good one ")))
+      (press "L"))
+    (should (string-search "[good one] user: 3b" (progn (press "C-c C-l") (shown))))
+    (press "T") (should (string-match-p "\\[good one\\] [0-9]+:[0-9]+ user" (shown)))
+    (cl-letf (((symbol-function 'read-string) (lambda (&rest _) ""))) (press "L"))
+    (should (equal (shown) "  No entries found"))
+    (press "C-c C-d" "C-g")
+    (should (eq (current-buffer) mate--harness))))
+
+(ert-deftest mate-tree-buffer-copies-and-goes ()
+  (mate-test-in-tree
+    (let ((kill-ring nil) (interprogram-cut-function nil))
+      (press "M-w") (should (equal (car kill-ring) "reply 3b")))
+    (press "<up>" "<up>" "<up>")
+    (should (equal (mate--node-text (mate-tree--node)) "two"))
+    (press "RET")
+    (should (eq (current-buffer) mate--harness))
+    (should (equal (map-nested-elt (plist-get (car requests) :request) '(:params cursorId))
+                   "after-m-one"))
+    (funcall (plist-get (car requests) :on-success) '((sessionId . "again")))
+    (should (equal (buffer-substring-no-properties (mate--input-start) (point-max)) "two"))))
+
+(ert-deftest mate-tree-keeps-the-usual-keys-of-emacs ()
+  (with-temp-buffer
+    (mate-tree-mode)
+    (dolist (key '("C-a" "C-e" "C-l" "C-u" "C-s" "C-r" "C-x o" "M-x" "C-h m" "M-<" "M->"))
+      (should (eq (key-binding (kbd key)) (lookup-key global-map (kbd key)))))
+    (dolist (key '("a" "q" "j" "SPC" "9"))
+      (should (eq (key-binding (kbd key)) #'mate-tree-type)))))
+
+(ert-deftest mate-tree-keys-win-over-minor-modes ()
+  (let* ((map (define-keymap "M-r" #'ignore "TAB" #'ignore "C-c C-d" #'ignore))
+         (minor-mode-map-alist (cons (cons 'mate-test--mode map) minor-mode-map-alist)))
+    (defvar mate-test--mode)
+    (let ((mate-test--mode t))
+      (mate-test-in-tree
+        (cl-letf (((symbol-function 'this-single-command-keys) (lambda () [?\e]))
+                  ((symbol-function 'sit-for) (lambda (&rest _) t)))
+          ;; Wherever point is, the end of the buffer included.
+          (dolist (pos (list (point-min) (point) (point-max)))
+            (goto-char pos)
+            (should (eq (key-binding [?\e]) #'mate-tree-quit))))
+        (should (eq (key-binding (kbd "TAB")) #'mate-tree-filter-next))
+        (should (eq (key-binding (kbd "C-c C-d")) #'mate-tree-filter-default))
+        (should (eq (key-binding (kbd "M-w")) #'mate-tree-copy))
+        (should (eq (key-binding (kbd "M-r")) #'ignore))))))
+
+(ert-deftest mate-tree-says-when-it-is-empty ()
+  (mate-test-with-loop
+    (save-window-excursion
+      (switch-to-buffer mate--harness)
+      (should-error (mate-tree) :type 'user-error))))
+
+;;;; A restored tree
+
+(defun mate-test--replay-turn (who id text &optional cursor)
+  "Pass a message ID of WHO saying TEXT, then its CURSOR, as in a replay."
+  (mate-test--note `((sessionUpdate . ,(format "%s_message_chunk" who)) (messageId . ,id)
+                     (content (type . "text") (text . ,text))))
+  (when cursor
+    (mate-test--note `((sessionUpdate . "cursor_update") (cursorId . ,cursor) (capabilities (fork))
+                       (anchor (type . ,(format "%s_message" who)) (messageId . ,id)
+                               (position . ,(if (equal who "user") "before" "after")))))))
+
+(defun mate-test--typed (text)
+  "Return the message mate sends for the request TEXT."
+  (format "<canvas name=\"a\">\nx\n</canvas>\n\n%s" text))
+
+(ert-deftest mate-tree-of-a-restored-history ()
+  (mate-test-with-session-state
+    (let ((mate--replaying t) (mate--replay nil) (mate--replay-cursors nil)
+          (mate--replay-message nil) (mate-agent 'claude))
+      (mate-test--replay-turn "user" "u1" (mate-test--typed "one"))
+      (mate-test--replay-turn "agent" "a1" "Looking.\n<<<ELISP\n(foo)\nELISP>>>")
+      (mate-test--replay-turn "user" "u2" "<elisp round=\"1\">\n<result form=\"1\">x</result>\n</elisp>" "before:u2")
+      (mate-test--replay-turn "agent" "a2" "Found.")
+      (mate-test--replay-turn "user" "u3" (mate-test--typed (concat mate--continue-mark " Go on")) "before:u3")
+      (mate-test--replay-turn "agent" "a3" "Going on.")
+      (mate-test--replay-turn "user" "u4" "This session is being continued from a previous conversation. S")
+      (mate-test--replay-turn "user" "u5" (mate-test--typed "two") "before:u5")
+      (mate-test--replay-turn "agent" "a5" (mate-test--block "a" "b") "after:a5")
+      ;; A cursor that cannot be forked at is none.
+      (mate-test--note '((sessionUpdate . "cursor_update") (cursorId . "no") (capabilities)
+                         (anchor (type . "agent_message") (messageId . "a5") (position . "after"))))
+      (mate--tree-restore '(:id "s1") (reverse mate--replay))
+      (should-not (mate--node-restored mate--tree))
+      (should (equal (mapcar (lambda (n) (list (mate--node-kind n) (mate--node-text n) (mate--node-cursor n)))
+                             (cdr (mate--tree-nodes mate--tree)))
+                     '((user "one" nil) (ai "Looking." "before:u2") (tool "(foo)" nil)
+                       (ai "Found." "before:u3") (ai "Going on." nil)
+                       (compaction nil "before:u5") (user "two" nil) (ai "" "after:a5") (tool "(1 edit)" nil))))
+      (should (eq (mate--tree-owner mate--tree-here)
+                  (seq-find (lambda (n) (equal (mate--node-cursor n) "after:a5"))
+                            (mate--tree-nodes mate--tree))))
+      (should (equal (mate--node-session (mate--tree-owner mate--tree-here)) "s1")))))
+
+(defmacro mate-test-with-saved-trees (&rest body)
+  "Run BODY after `mate-test-with-tree', the sessions being listed in DIR."
+  (declare (indent 0))
+  `(let ((index (make-temp-file "mate-test-trees-" t)))
+     (unwind-protect
+         (mate-test-with-tree
+           (let ((mate-session-index-file (expand-file-name "s.eld" index)))
+             (setq mate--request-line "one" mate--request-canvas nil)
+             (mate--index-note)
+             (mate--tree-save)
+             ,@body))
+       (delete-directory index t))))
+
+(ert-deftest mate-tree-survives-a-restart ()
+  (mate-test-with-saved-trees
+    (mate--tree-go (mate-test--reply "two"))
+    (funcall (plist-get (car requests) :on-success) '((sessionId . "forked")))
+    (mate-test--ask-ai "3b \"é\"\n%")
+    (mate-test--turn requests "reply 3b" "m-3b")
+    (setf (mate--node-label (mate-test--node "one")) "début")
+    (mate--tree-save)
+    (let* ((entries (mate--index-read))
+           (dir (mate--tree-dir)) (file (car (directory-files dir t mate--tree-file-re)))
+           (slots (lambda () (mapcar (lambda (n) (list (mate--node-kind n) (mate--node-text n)
+                                                       (mate--node-label n) (mate--node-session n)
+                                                       (mate--node-cursor n) (mate--node-time n)))
+                                     (mate--tree-nodes mate--tree))))
+           (before (funcall slots)))
+      (should (= (length (directory-files dir nil mate--tree-file-re)) 1))
+      (should (= (file-modes file) #o600))
+      (should (= (length entries) 2))
+      (should (equal (plist-get (car entries) :tree) (plist-get (cadr entries) :tree)))
+      ;; Each session comes back at its own end, with both branches.
+      (dolist (case '(("test-session" . "reply three") ("forked" . "reply 3b")
+                      ("test-session" . "reply three")))
+        (setq mate--tree nil mate--tree-here nil mate--tree-tips nil mate--session (car case))
+        (mate--tree-restore (seq-find (lambda (e) (equal (plist-get e :id) (car case)))
+                                      (mate--index-read))
+                            nil)
+        (should (equal (funcall slots) before))
+        (should (equal (mate--node-text mate--tree-here) (cdr case)))
+        ;; Only this session is open: the other branch needs a fork.
+        (should (equal (mapcar #'car mate--tree-tips) (list (car case)))))
+      (setq requests nil)
+      (mate--tree-go (mate-test--reply "3b \"é\"\n%"))
+      (should (equal (map-nested-elt (plist-get (car requests) :request) '(:params sessionId)) "forked")))))
+
+(ert-deftest mate-tree-saved-before-the-last-request-gets-it-back ()
+  (mate-test-with-saved-trees
+    (let ((entry (car (mate--index-read)))
+          (turns (mapcan (lambda (w) (list (cons 'you (mate-test--typed w)) (cons 'ai (concat "reply " w))))
+                         (list "one" "two" "three" "four"))))
+      (mate--tree-restore entry turns)
+      (should (equal (mapcar #'mate--node-text (mate--tree-path)) '("one" "two" "three" "four")))
+      (should (equal (mate--node-text mate--tree-here) "reply four"))
+      ;; Once only.
+      (mate--tree-restore (car (mate--index-read)) turns)
+      (should (= (length (mate--tree-nodes mate--tree)) 9)))))
+
+(ert-deftest mate-tree-files-unreadable-unused-or-switched-off ()
+  (mate-test-with-saved-trees
+    (let* ((entry (car (mate--index-read))) (dir (mate--tree-dir))
+           (file (expand-file-name (concat (plist-get entry :tree) ".eld") dir))
+           (turns `((you . ,(mate-test--typed "one")) (ai . "reply one"))))
+      (should-not (mate--tree-read "../s"))
+      ;; An old file no session uses goes; a new one, or another file, stays.
+      (dolist (name '("20200101000000-00000a.eld" "20200101000000-00000b.eld" "mine.eld"))
+        (with-temp-file (expand-file-name name dir) (insert "x")))
+      (set-file-times (expand-file-name "20200101000000-00000a.eld" dir) 0)
+      (set-file-times (expand-file-name "mine.eld" dir) 0)
+      (set-file-times file 0)
+      (mate--tree-prune)
+      (should (equal (directory-files dir nil "eld\\'")
+                     (sort (list "20200101000000-00000b.eld" "mine.eld" (file-name-nondirectory file))
+                           #'string<)))
+      ;; A broken file: the replayed history is used.
+      (with-temp-file file (insert "(:version 1 :nodes ((nil"))
+      (mate--tree-restore entry turns)
+      (should (= (length (mate--tree-nodes mate--tree)) 3))
+      (let ((mate-tree-save nil)) (should-not (mate--tree-dir))))))
 
 (ert-deftest mate-greeting-is-not-part-of-the-first-reply ()
   (mate-test-with-loop
@@ -3391,7 +3621,7 @@ the project ask before the form runs, with the reason shown."
 
 (ert-deftest mate-tree-unusable-or-late-answers-move-nothing ()
   (mate-test-with-tree
-    (let ((here mate--tree-here) (one (mate-test--node "one")))
+    (let ((here mate--tree-here) (one (mate-test--reply "one")))
       (cl-flet ((stayed () (and (eq mate--tree-here here) (equal mate--session "test-session")
                                 (not mate--tree-moved))))
         ;; An answer without a session.

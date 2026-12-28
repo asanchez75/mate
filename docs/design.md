@@ -303,17 +303,31 @@ checked.
 
 ### The conversation tree
 
-`mate-tree` keeps one node per typed request (Lisp rounds and automatic continuations
-belong to it) with the session it was sent in and the agent's cursor after its last
-message. mate declares `clientCapabilities.session.cursors`, so Claude, Codex
-and pi announce cursors (`cursor_update`); one anchored after a request's last message is its
-end. "Before a request" is the end of its parent. Moving there reuses a session that
-ends there, else forks (`session/fork` with `cursorId`, and the parameters of
-`session/new`, so rules and tool lock apply), else, at the start, opens a new session.
-Sessions are never changed, so every branch stays. A move clears `mate--last-sent`, so
-the canvas is sent whole, and the next request opens with a `<moved>` notice: files are
-not rolled back. Checked live with Claude, Codex and pi (a `pi-acp` that announces
-cursors; with an older one, a move is refused with a message).
+`mate-tree` keeps one node per request, per reply and per thing a reply made Emacs do
+(Lisp forms, edits), each under what came before it, as pi's session entries. A reply holds
+the session it was sent in and the agent's cursor after its last message. mate declares
+`clientCapabilities.session.cursors`, so Claude, Codex and pi announce cursors
+(`cursor_update`). "Before a request" is the end of its parent; a Lisp or edit node has no
+cursor and uses its reply's (`mate--tree-owner`), so the results of that Lisp are not in the
+fork. Moving reuses an open session that ends there, else forks (`session/fork` with
+`cursorId`, and the parameters of `session/new`, so rules and tool lock apply), else, at the
+start, opens a new session. Sessions are never changed, so every branch stays. A move clears
+`mate--last-sent`, so the canvas is sent whole, and the next request opens with a `<moved>`
+notice: files are not rolled back. Checked live with Claude, Codex and pi (a `pi-acp` that
+announces cursors; with an older one, a move is refused with a message).
+
+A restored session replays its history, with a cursor before each user message (Claude and
+Codex): `mate--tree-from-replay` makes nodes of it. pi-acp sends none there. The tree is
+saved after each request and label (`mate--tree-save`), and the session list names its file
+(`:tree`), so all its sessions share one tree; `mate--tree-restore` prefers it to the
+replay, and takes from the replay a last request the file lacks. After a restore only one
+session is open: other branches are forked from their cursors. Files no listed session uses
+go after a day.
+
+The view is a port of pi's tree-selector component (1.12.0): order, connectors, folding,
+filters and search were compared with it on random trees and keys. Its control keys clash
+with Emacs's, so the filters are the same letters after `C-c`. The buffer starts in Evil's
+Emacs state, since letters search. A lone ESC is told from Meta by a short wait, as in Evil.
 
 ### Images and PDFs
 
