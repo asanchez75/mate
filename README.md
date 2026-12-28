@@ -225,6 +225,14 @@ first. The Lisp the AI ran and its edits are entries too (`[elisp: …]`, `[edit
 | `M-w` | Copy the entry's whole text |
 | `C-g`, `Esc` | Clear the search, then close |
 
+When a move leaves something behind, mate offers to summarize it for the AI, as pi does:
+`RET` or `n` moves without a summary, `s` summarizes, `c` asks what the summary should focus
+on, `C-g` goes back to the tree. The AI writes it in a session of its own, which mate then
+deletes; `C-c C-c` cancels, and you stay where you were. The summary is an entry of the tree
+where you land, and the AI gets it with your next request. It is made from your requests, the
+replies, the Lisp and the names of edited files, not from Lisp results or the canvas. Set
+`mate-tree-ask-summary` to nil to never be asked.
+
 The branch you leave stays in the tree. Only the conversation moves: your files stay as
 they are, and the AI is told so and gets the canvas again. After going to a Lisp entry, the
 AI remembers asking for that Lisp, not its result. Claude, Codex and pi only (`:tree` in
@@ -234,7 +242,7 @@ AI remembers asking for that Lisp, not its result. Claude, Codex and pi only (`:
 Restoring a session brings back all its branches and labels. mate keeps them in `trees/`
 next to the session list, readable by you only: your requests, the AI's replies and the
 Lisp it ran, not the results. Set `mate-tree-save` to nil to keep none. A new conversation
-or a switch of AI starts a new tree. Not in mate: pi's summary of the branch you leave.
+or a switch of AI starts a new tree.
 
 ## Restoring a conversation
 
@@ -262,6 +270,7 @@ characters of a buffer and never sends more than 50,000 at once.
 | `mate-agents` | five entries | How to start each AI |
 | `mate-agent-command` | nil | Full path to `claude-agent-acp` |
 | `mate-agent-environment` | hides `ANTHROPIC_API_KEY` | nil: Claude uses the API key |
+| `mate-tree-ask-summary` | t | Offer to summarize the branch a move in the tree leaves |
 | `mate-yolo` | nil | Start in yolo mode |
 | `mate-yolo-web-functions` | `browse-url`, Servo | Functions that open a URL: yolo asks once per site |
 | `mate-auto-continue` | t | Continue on a buffer the AI opens |

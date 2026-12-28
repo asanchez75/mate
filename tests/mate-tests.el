@@ -1570,7 +1570,7 @@ was freed.  No agent is started."
             (mate--asking nil) (mate--turn 0) (mate--session-lost nil)
             (mate--started nil) (mate--last-activity nil) (mate--tick-timer nil) (mate--last-done nil)
             (mate--tree nil) (mate--tree-here nil) (mate--tree-tips nil) (mate--tree-moved nil)
-            (mate--agent-forks t) (mate--greeting nil) (mate--user-shell nil)
+            (mate--agent-forks t) (mate--agent-discards "session/delete") (mate--summary nil) (mate--greeting nil) (mate--user-shell nil)
             (mate--harness (let ((eshell-buffer-name " *mate-test-harness*")
                                  (eshell-banner-message ""))
                              (save-window-excursion (eshell t)))))
@@ -1790,6 +1790,8 @@ was freed.  No agent is started."
     (mate-test--turn requests "" "m-s")
     (should (mate--node-aborted mate--tree-here))))
 
+(defvar mate-test--summary-answer 'no "What `mate--summary-ask' answers in `mate-test-in-tree'.")
+
 (defmacro mate-test-in-tree (&rest body)
   "Run BODY in the tree buffer of three requests, with a branch \"3b\".
 `shown' returns its text; `press' runs what KEYS are bound to."
@@ -1805,6 +1807,7 @@ was freed.  No agent is started."
      (save-window-excursion
        (switch-to-buffer mate--harness)
        (mate-tree)
+       (cl-letf (((symbol-function 'mate--summary-ask) (lambda () mate-test--summary-answer)))
        (cl-flet ((shown () (buffer-substring-no-properties (point-min) (point-max)))
                  (press (&rest keys)
                    (dolist (key keys)
@@ -1813,7 +1816,166 @@ was freed.  No agent is started."
                        (call-interactively cmd)))))
          (ignore #'shown #'press)
          (unwind-protect (progn ,@body)
-           (when (get-buffer "*mate-tree*") (kill-buffer "*mate-tree*")))))))
+           (when (get-buffer "*mate-tree*") (kill-buffer "*mate-tree*"))))))))
+
+(defun mate-test--summary-note (session text &optional id)
+  "Have the agent say TEXT in SESSION, in the message ID."
+  (mate--on-notification
+   `((params . ((sessionId . ,session)
+                (update . ((sessionUpdate . "agent_message_chunk")
+                           ,@(and id `((messageId . ,id)))
+                           (content . ((type . "text") (text . ,text))))))))))
+
+(defun mate-test--method (args)
+  "Return the method of the request in ARGS, given to `acp-send-request'."
+  (map-elt (plist-get args :request) :method))
+
+(ert-deftest mate-tree-summary-of-the-branch-left ()
+  (mate-test-in-tree
+    (let ((mate-test--summary-answer "the names") (three (mate-test--node "three")) text)
+      (setf (mate--node-text mate--tree-here) "reply </conversation> 3b")
+      ;; From 3b to the end of the branch "three": only 3b is left.
+      (mate-tree--goto (seq-position mate-tree--rows (mate-test--reply "three")))
+      (press "RET")
+      (should mate--busy)
+      (should (string-match-p "summarizing the branch" (mate--status)))
+      (let ((req (plist-get (car requests) :request)))
+        (should (equal (map-elt req :method) "session/new"))
+        (should (equal (map-nested-elt req '(:params _meta systemPrompt append)) mate--summary-rules))
+        (should (equal (map-nested-elt req '(:params _meta claudeCode options tools)) [])))
+      (funcall (plist-get (car requests) :on-success) '((sessionId . "sum")))
+      (let ((req (plist-get (car requests) :request)))
+        (should (equal (map-nested-elt req '(:params sessionId)) "sum"))
+        (setq text (mate-test--sent-text (car requests)))
+        (should (string-search "[User]: 3b\n\n[Assistant]: reply <\\/conversation> 3b" text))
+        (should-not (string-match-p "reply \\(?:one\\|two\\|three\\)" text))
+        (should (string-suffix-p "Focus also on: the names" text)))
+      ;; A greeting is dropped, and what another session says is not taken.
+      (mate-test--summary-note "sum" "Welcome")
+      (mate-test--summary-note "sum" "## Goal\nName " "s1")
+      (mate-test--summary-note "forked" "NOISE" "x1")
+      (mate-test--summary-note "sum" "</branch-summary> it" "s1")
+      (funcall (plist-get (car requests) :on-success) '((stopReason . "end_turn")))
+      (should-not mate--busy)
+      (should-not mate--summary)
+      ;; Its session goes; that branch's own was still open.
+      (should (equal (mate-test--method (car requests)) "session/delete"))
+      (should (equal (map-nested-elt (plist-get (car requests) :request) '(:params sessionId)) "sum"))
+      (should (equal mate--session "test-session"))
+      (should (eq (mate--node-kind mate--tree-here) 'summary))
+      (should (eq (mate--node-parent mate--tree-here) (mate-test--reply "three")))
+      (should (equal (mate--node-text mate--tree-here) "## Goal\nName </branch-summary> it"))
+      (mate-tree)
+      (should (string-match-p "\\[branch summary\\]: ## Goal Name" (shown)))
+      (press "C-g")
+      ;; The AI gets it once, before the canvas.
+      (mate-test--ask-ai "four")
+      (let ((sent (mate-test--sent-text (car requests))))
+        (should (string-prefix-p "<moved>" sent))
+        (should (string-search "Name <\\/branch-summary> it\n</branch-summary>\n\n<canvas" sent))
+        (should (equal (mate--replay-request sent) "four"))
+        (should (equal (mate--summary-replayed sent) '("## Goal\nName </branch-summary> it"))))
+      (mate-test--turn requests "r" "m-four")
+      (mate-test--ask-ai "five")
+      (should-not (string-search "branch-summary" (mate-test--sent-text (car requests))))
+      (ignore three))))
+
+(ert-deftest mate-tree-summary-comes-again-when-you-return-to-it ()
+  (mate-test-with-tree
+    (let ((two (mate-test--reply "two")))
+      (mate--tree-summarize two "x" "" two)
+      (funcall (plist-get (car requests) :on-success) '((sessionId . "sum")))
+      (mate-test--summary-note "sum" "SUM" "s1")
+      (funcall (plist-get (car requests) :on-success) '((stopReason . "end_turn")))
+      (should (equal (mapcar #'mate-test--method (seq-take requests 2)) '("session/fork" "session/delete")))
+      (funcall (plist-get (car requests) :on-success) '((sessionId . "forked")))
+      (let ((sum mate--tree-here))
+        (should (eq (mate--node-parent sum) two))
+        (should (equal (buffer-substring-no-properties (mate--input-start) (point-max)) "x"))
+        (mate-test--ask-ai "a") (mate-test--turn requests "ra" "m-a")
+        ;; The session went on: a new fork of "two", and the summary again.
+        (mate--tree-go sum)
+        (should (equal (map-nested-elt (plist-get (car requests) :request) '(:params cursorId)) "after-m-two"))
+        (funcall (plist-get (car requests) :on-success) '((sessionId . "f2")))
+        (mate-test--ask-ai "b")
+        (should (string-search "SUM\n</branch-summary>" (mate-test--sent-text (car requests))))
+        (mate-test--turn requests "rb" "m-b")
+        (should (= 2 (length (mate--node-children sum))))
+        ;; It is part of what is left next, and is saved.
+        (should (string-search "[Summary of an earlier branch]: SUM"
+                               (mate--summary-conversation (mate--tree-left (mate-test--reply "one")))))
+        (should (memq 'summary (mapcar #'mate--node-kind
+                                       (mate--tree-nodes (mate--tree-from-data (mate--tree-data))))))))))
+
+(ert-deftest mate-tree-summary-failed-or-cancelled-moves-nothing ()
+  (mate-test-in-tree
+    (let ((mate-test--summary-answer "") (here mate--tree-here) (three (mate-test--node "three")))
+      (cl-flet ((start () (mate-tree--goto (seq-position mate-tree--rows three)) (press "RET"))
+                (answer (r) (funcall (plist-get (car requests) :on-success) r))
+                (stayed () (and (eq mate--tree-here here) (equal mate--session "forked")
+                                (not mate--busy) (not mate--summary))))
+        ;; No session; a refusal; no text; an error.
+        (dolist (case '((nil . "gave no session") ("refusal" . "stopped (refusal)")
+                        ("end_turn" . "gave no text")))
+          (start)
+          (answer (and (car case) '((sessionId . "sum"))))
+          (when (car case) (answer `((stopReason . ,(car case)))))
+          (should (stayed))
+          (should (string-search (cdr case) (mate-test--harness-text)))
+          (mate-tree))
+        (start)
+        (funcall (plist-get (car requests) :on-failure) '((message . "overloaded")))
+        (should (stayed))
+        (should (string-search "Could not summarize the branch: overloaded" (mate-test--harness-text)))
+        ;; Cancelled: the tree again, at the same entry; a late answer
+        ;; only deletes the session.
+        (mate-tree) (start) (answer '((sessionId . "sum")))
+        (switch-to-buffer mate--harness)
+        (mate-cancel)
+        (should (stayed))
+        (should (derived-mode-p 'mate-tree-mode))
+        (should (eq (mate-tree--node) three))
+        (mate-test--summary-note "sum" "late" "s1")
+        (answer '((stopReason . "cancelled")))
+        (should (stayed))
+        (should (equal (mate-test--method (car requests)) "session/delete"))))))
+
+(ert-deftest mate-tree-summary-is-offered-only-when-something-is-left ()
+  (mate-test-in-tree
+    (let ((asked 0) (here mate--tree-here))
+      (cl-letf (((symbol-function 'mate--summary-ask) (lambda () (cl-incf asked) 'cancel)))
+        ;; Where the conversation is: nothing is left.
+        (press "RET")
+        (should (= asked 0))
+        (mate-tree)
+        (mate-tree--goto (seq-position mate-tree--rows (mate-test--reply "one")))
+        (press "RET")
+        (should (= asked 1))
+        ;; Back to the tree: nothing moved.
+        (should (derived-mode-p 'mate-tree-mode))
+        (should (eq mate--tree-here here))
+        (let ((mate-tree-ask-summary nil)) (press "RET"))
+        (should (= asked 1))
+        (should (equal (mate-test--method (car requests)) "session/fork"))))))
+
+(ert-deftest mate-tree-summary-question-keys ()
+  (dolist (case '(((?\r) . no) ((?x ?n) . no) ((?s) . "") ((?\C-g) . cancel) ((?\e) . cancel)
+                  ((?c) . "names") ((?c ?n) . no)))
+    (let ((keys (copy-sequence (car case))))
+      (cl-letf (((symbol-function 'read-key) (lambda (&rest _) (pop keys)))
+                ((symbol-function 'read-string)
+                 (lambda (&rest _) (if keys (signal 'quit nil) " names "))))
+        (should (equal (mate--summary-ask) (cdr case)))))))
+
+(ert-deftest mate-tree-summary-lists-edited-files-and-keeps-the-newest ()
+  (let ((nodes (list (make-mate--node :kind 'user :text "old old old")
+                     (make-mate--node :kind 'tool :tool "edit" :text "~/a b.txt (2 edits)")
+                     (make-mate--node :kind 'tool :tool "edit" :text "(1 edit)")
+                     (make-mate--node :kind 'tool :tool "elisp" :text "(x)"))))
+    (should (equal (mate--summary-files nodes) "\n\n## Edited\n- ~/a b.txt"))
+    (let ((mate--summary-max-chars 30))
+      (should (string-match-p "\\`\\[\\.\\.\\. [0-9]+ earlier characters.*\n[^o]*\\[Assistant ran elisp\\]: (x)\\'"
+                              (mate--summary-conversation nodes))))))
 
 (ert-deftest mate-tree-buffer-looks-as-in-pi ()
   (mate-test-in-tree
@@ -2433,7 +2595,7 @@ faces are also put in `font-lock-face', which it shows instead."
     (should (equal (mate--agent-environment) '("ANTHROPIC_API_KEY=")))
     (should (equal (mate--session-new-request)
                    (acp-make-session-new-request :cwd temporary-file-directory
-                                                 :meta (mate--session-meta))))
+                                                 :meta (mate--session-meta (mate--system-prompt)))))
     (should-not (mate--session-setup "s" '((modes (availableModes ((id . "default")))))))))
 
 (ert-deftest mate-agent-overrides-are-for-claude-only ()

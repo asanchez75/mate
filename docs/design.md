@@ -330,6 +330,17 @@ start, opens a new session. Sessions are never changed, so every branch stays. A
 notice: files are not rolled back. Checked live with Claude, Codex and pi (a `pi-acp` that
 announces cursors; with an older one, a move is refused with a message).
 
+Summaries of the branch left follow pi's (`mate--tree-summarize`): the entries from here back
+to the common ancestor go as text to a session made for it, with its own system prompt, so no
+branch holds the question; the session is deleted afterwards (`session/delete`, else
+`session/close`). The summary is a node after the target. ACP cannot add a message to a
+session without a turn, so `mate--summary-blocks` puts the summaries right before the next
+request in it, as `<branch-summary>` after the `<moved>` notice; returning to a summary later
+forks its parent and sends it again. Its closing tags are defused, and a replayed history
+gives its summaries back (`mate--summary-replayed`). A summary that fails or is cancelled
+moves nothing. Unlike pi, mate asks only when something would be left, and the summary's line
+starts with its text, not with a fixed sentence.
+
 A restored session replays its history, with a cursor before each user message (Claude and
 Codex): `mate--tree-from-replay` makes nodes of it. pi-acp sends none there. The tree is
 saved after each request and label (`mate--tree-save`), and the session list names its file
