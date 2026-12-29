@@ -6220,6 +6220,22 @@ with no request to stop, it is cleared (see `mate--clear-input')."
                    (lookup-key evil-motion-state-map (kbd "TAB")))))
       (when (commandp def) (call-interactively def)))))
 
+(defun mate--no-word-completion ()
+  "Stop offering plain words as completions in this buffer.
+Requests are prose, so words from a dictionary or from other buffers
+only get in the way.  Other sources, such as file names, stay, and so
+does the global value of `completion-at-point-functions'."
+  (setq-local completion-at-point-functions
+              (seq-difference
+               ;; t in the local value stands for the global one.
+               (seq-mapcat (lambda (f)
+                             (if (eq f t)
+                                 (ensure-list (default-value 'completion-at-point-functions))
+                               (list f)))
+                           (ensure-list completion-at-point-functions))
+               '(cape-dabbrev cape-dict dabbrev-capf ispell-completion-at-point)
+               #'eq)))
+
 ;;;###autoload
 (defun mate ()
   "Open the AI harness in the selected window.
@@ -6248,6 +6264,7 @@ window is the canvas the AI edits; with more windows, choose it with
     (setq-local eshell-scroll-to-bottom-on-input 'this)
     (add-hook 'pre-command-hook #'eshell-preinput-scroll-to-bottom t t)
     (mate-mode 1)
+    (mate--no-word-completion)
     (mate--minibuffer-questions-on)
     ;; Eshell's history mode, when loaded after mate, comes first in
     ;; `minor-mode-map-alist' and would take <up> and M-p; this

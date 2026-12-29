@@ -277,6 +277,26 @@ popup is open, they must move in it, not browse the history."
         (should (equal (funcall input) "first"))
         (should (equal moves '(down up)))))))
 
+(ert-deftest mate-offers-no-word-completion ()
+  "Words from a dictionary or other buffers are not offered in the
+harness; other sources stay, and other buffers keep them all."
+  (let* ((mate--harness nil)
+         (global '(cape-file cape-dabbrev cape-dict tags-completion-at-point-function))
+         (saved (default-value 'completion-at-point-functions)))
+    (unwind-protect
+        (save-window-excursion
+          (setq-default completion-at-point-functions global)
+          (delete-other-windows)
+          (split-window)
+          (mate)
+          (should (equal completion-at-point-functions
+                         '(pcomplete-completions-at-point
+                           cape-file tags-completion-at-point-function)))
+          (should (equal (default-value 'completion-at-point-functions) global)))
+      (setq-default completion-at-point-functions saved)
+      (when (buffer-live-p mate--harness)
+        (let ((kill-buffer-query-functions nil)) (kill-buffer mate--harness))))))
+
 (ert-deftest mate-prompt-includes-selection ()
   (mate-test-with-buffer "alpha beta gamma"
     (should-not (string-match-p "<selection>" (mate--prompt (current-buffer) "x")))
