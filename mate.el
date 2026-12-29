@@ -52,7 +52,9 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'comint)
 (require 'map)
+(require 'pcomplete)
 (require 'seq)
 (require 'subr-x)
 (require 'eshell)
@@ -6220,18 +6222,40 @@ with no request to stop, it is cleared (see `mate--clear-input')."
                    (lookup-key evil-motion-state-map (kbd "TAB")))))
       (when (commandp def) (call-interactively def)))))
 
+(defun mate--complete ()
+  "Complete at point in the prompt, for `completion-at-point-functions'.
+After `!', complete as Eshell does: commands, then their arguments.  A
+request is prose, so there only file names are completed, and its first
+word only when it looks like a path."
+  (let ((start (mate--input-start)) (pos (point)))
+    (when (> pos start)
+      (let ((beg (save-excursion (goto-char start)
+                                 (skip-chars-forward " \t\n" pos) (point))))
+        (cond
+         ((eq (char-after beg) ?!)
+          (when (> pos (1+ beg))
+            ;; Eshell parses the command from `eshell-bol' on; without
+            ;; this the `!' would be part of the command's name.
+            (cl-letf (((symbol-function 'eshell-bol)
+                       (lambda () (goto-char (1+ beg)))))
+              (pcomplete-completions-at-point))))
+         ((string-match-p "[ \t\n/]" (buffer-substring-no-properties beg pos))
+          (comint-filename-completion)))))))
+
 (defun mate--no-word-completion ()
   "Stop offering plain words as completions in this buffer.
 Requests are prose, so words from a dictionary or from other buffers
 only get in the way.  Other sources, such as file names, stay, and so
-does the global value of `completion-at-point-functions'."
+does the global value of `completion-at-point-functions'.  Eshell's own
+completion is replaced by `mate--complete'."
   (setq-local completion-at-point-functions
               (seq-difference
                ;; t in the local value stands for the global one.
                (seq-mapcat (lambda (f)
-                             (if (eq f t)
-                                 (ensure-list (default-value 'completion-at-point-functions))
-                               (list f)))
+                             (pcase f
+                               ('t (ensure-list (default-value 'completion-at-point-functions)))
+                               ('pcomplete-completions-at-point (list #'mate--complete))
+                               (_ (list f))))
                            (ensure-list completion-at-point-functions))
                '(cape-dabbrev cape-dict dabbrev-capf ispell-completion-at-point)
                #'eq)))

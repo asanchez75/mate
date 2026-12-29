@@ -290,12 +290,40 @@ harness; other sources stay, and other buffers keep them all."
           (split-window)
           (mate)
           (should (equal completion-at-point-functions
-                         '(pcomplete-completions-at-point
+                         '(mate--complete
                            cape-file tags-completion-at-point-function)))
           (should (equal (default-value 'completion-at-point-functions) global)))
       (setq-default completion-at-point-functions saved)
       (when (buffer-live-p mate--harness)
         (let ((kill-buffer-query-functions nil)) (kill-buffer mate--harness))))))
+
+(ert-deftest mate-completes-commands-only-after-bang ()
+  "A request completes file names only; a `!' line completes commands too."
+  (let* ((mate--harness nil)
+         (dir (file-name-as-directory (make-temp-file "mate-complete" t)))
+         (default-directory dir))
+    (write-region "" nil (expand-file-name "zzfile.txt" dir) nil 'quiet)
+    (unwind-protect
+        (save-window-excursion
+          (delete-other-windows)
+          (split-window)
+          (mate)
+          (setq default-directory dir)
+          (cl-flet ((offers (input)
+                      (mate--show-input input)
+                      (when-let* ((r (mate--complete)))
+                        (all-completions (buffer-substring-no-properties (nth 0 r) (nth 1 r))
+                                         (nth 2 r)))))
+            (dolist (input '("" "!" "buffer-nam" "ok buffer-nam" "fix; buffer-nam"
+                             "\\!buffer-nam" "zzf"))
+              (should-not (offers input)))
+            (should (member "buffer-name" (offers "!buffer-nam")))
+            (should (member "buffer-name" (offers "! buffer-nam")))
+            (dolist (input '("fix zzf" "./zzf" "!cat zzf"))
+              (should (equal (offers input) '("zzfile.txt"))))))
+      (when (buffer-live-p mate--harness)
+        (let ((kill-buffer-query-functions nil)) (kill-buffer mate--harness)))
+      (delete-directory dir t))))
 
 (ert-deftest mate-prompt-includes-selection ()
   (mate-test-with-buffer "alpha beta gamma"

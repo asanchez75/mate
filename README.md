@@ -195,6 +195,7 @@ while it works.
 `!cmd` lines run in a hidden Eshell buffer in the canvas's directory, without asking.
 Their output's tail goes to the AI with your next request (`mate-shell-share`). They
 are refused while the AI works. `\!` sends a request starting with `!`.
+Completion offers commands and their arguments after `!`; in a request, only file names.
 
 ## Going back in a conversation
 
